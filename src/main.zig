@@ -83,6 +83,9 @@ const MouseTrackState = struct {
     held_btn: ?u8 = null,
     dragging_divider: ?usize = null,
     dragging_scrollbar: bool = false,
+    cursor_default: ?*sdl.SDL_Cursor = null,
+    cursor_pointer: ?*sdl.SDL_Cursor = null,
+    cursor_is_pointer: bool = false,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -146,7 +149,14 @@ pub fn main(init: std.process.Init) !void {
     var mouse_x: f32 = -1;
     var mouse_y: f32 = -1;
     var dragging_selection = false;
-    var mouse_track: MouseTrackState = .{};
+    var mouse_track: MouseTrackState = .{
+        .cursor_default = sdl.SDL_CreateSystemCursor(sdl.SDL_SYSTEM_CURSOR_DEFAULT),
+        .cursor_pointer = sdl.SDL_CreateSystemCursor(sdl.SDL_SYSTEM_CURSOR_POINTER),
+    };
+    defer {
+        if (mouse_track.cursor_default) |c| sdl.SDL_DestroyCursor(c);
+        if (mouse_track.cursor_pointer) |c| sdl.SDL_DestroyCursor(c);
+    }
     var last_click_ms: i64 = 0;
     var last_click_tab_id: u64 = 0;
     var last_tick_ms: i64 = session_mod.nowMs(io);
@@ -298,6 +308,11 @@ fn handleEvent(
             const gui = (mod & sdl.SDL_KMOD_GUI) != 0;
             const is_macos = (builtin.os.tag == .macos);
             const app_mod = if (is_macos) gui else (ctrl and shift);
+
+            // Live Ctrl/Cmd hover underline when pressing modifier over a URL
+            if (key == sdl.SDLK_LCTRL or key == sdl.SDLK_RCTRL or key == sdl.SDLK_LGUI or key == sdl.SDLK_RGUI) {
+                return updateHoveredLink(ws, rend, mouse_x.*, mouse_y.*, mouse_track);
+            }
 
             // Dismiss open color popover on Escape
             if (ws.color_picker_target != .none and key == sdl.SDLK_ESCAPE) {
@@ -676,6 +691,14 @@ fn handleEvent(
             return false;
         },
 
+        sdl.SDL_EVENT_KEY_UP => {
+            const key = ev.key.key;
+            if (key == sdl.SDLK_LCTRL or key == sdl.SDLK_RCTRL or key == sdl.SDLK_LGUI or key == sdl.SDLK_RGUI) {
+                return updateHoveredLink(ws, rend, mouse_x.*, mouse_y.*, mouse_track);
+            }
+            return false;
+        },
+
         sdl.SDL_EVENT_DROP_FILE => {
             const raw = ev.drop.data;
             if (raw != null) {
@@ -756,7 +779,10 @@ fn handleEvent(
                 }
             }
 
-            // 4. VT Mouse Hover / Drag forwarding (required for Claude Code + image-preview@better-claude!)
+            // 4. Ctrl+Hover (Cmd+Hover on macOS) URL highlight + pointer cursor
+            _ = updateHoveredLink(ws, rend, mouse_x.*, mouse_y.*, mouse_track);
+
+            // 5. VT Mouse Hover / Drag forwarding (required for Claude Code + image-preview@better-claude!)
             if (rend.layout.term_rect.contains(mouse_x.*, mouse_y.*) and ws.color_picker_target == .none) {
                 const mod = sdl.SDL_GetModState();
                 if ((mod & sdl.SDL_KMOD_SHIFT) == 0) {
@@ -963,6 +989,23 @@ fn handleEvent(
                     ws.focusPaneIndex(pidx);
 
                     const mod = sdl.SDL_GetModState();
+                    const link_mod = if (builtin.os.tag == .macos)
+                        (mod & sdl.SDL_KMOD_GUI) != 0
+                    else
+                        (mod & sdl.SDL_KMOD_CTRL) != 0;
+
+                    // Ctrl+Click (Cmd+Click on macOS) opens URLs / OSC 8 hyperlinks directly!
+                    if (btn == sdl.SDL_BUTTON_LEFT and link_mod) {
+                        if (ws.activeSession()) |active| {
+                            const cell = pixelToCell(rend.layout.panes[pidx], rend.layout, mouse_x.*, mouse_y.*);
+                            var url_buf: [512]u8 = undefined;
+                            if (active.urlAtViewportCell(cell.col, cell.row, &url_buf)) |link| {
+                                _ = sdl.SDL_OpenURL(link.url.ptr);
+                                return true;
+                            }
+                        }
+                    }
+
                     const shift_bypass = (mod & sdl.SDL_KMOD_SHIFT) != 0;
 
                     if (!shift_bypass) {
@@ -1233,6 +1276,59 @@ fn appendTextToBuf(buf: []u8, len: *usize, txt: []const u8) void {
     const n = @min(avail, txt.len);
     @memcpy(buf[len.* .. len.* + n], txt[0..n]);
     len.* += n;
+}
+
+fn updateHoveredLink(
+    ws: *workspace_mod.Workspace,
+    rend: *renderer_mod.Renderer,
+    mx: f32,
+    my: f32,
+    mouse_track: *MouseTrackState,
+) bool {
+    const had_link = rend.hovered_link != null;
+    const mod = sdl.SDL_GetModState();
+    const link_mod = if (builtin.os.tag == .macos)
+        (mod & sdl.SDL_KMOD_GUI) != 0
+    else
+        (mod & sdl.SDL_KMOD_CTRL) != 0;
+
+    if (link_mod and !ws.history_palette_open and ws.color_picker_target == .none and rend.layout.term_rect.contains(mx, my)) {
+        if (rend.paneIndexAt(mx, my)) |pidx| {
+            if (ws.activeTab()) |tab| {
+                if (pidx < tab.panes.items.len) {
+                    const pl = rend.layout.panes[pidx];
+                    if (pl.grid_rect.contains(mx, my)) {
+                        const cell = pixelToCell(pl, rend.layout, mx, my);
+                        var url_buf: [512]u8 = undefined;
+                        if (tab.panes.items[pidx].urlAtViewportCell(cell.col, cell.row, &url_buf)) |link| {
+                            var hl: renderer_mod.HoveredLink = .{
+                                .pane_idx = pidx,
+                                .start_row = link.start_row,
+                                .start_col = link.start_col,
+                                .end_row = link.end_row,
+                                .end_col = link.end_col,
+                                .url_len = @min(link.url.len, 512),
+                            };
+                            @memcpy(hl.url_buf[0..hl.url_len], link.url[0..hl.url_len]);
+                            rend.hovered_link = hl;
+                            if (!mouse_track.cursor_is_pointer) {
+                                if (mouse_track.cursor_pointer) |c| _ = sdl.SDL_SetCursor(c);
+                                mouse_track.cursor_is_pointer = true;
+                            }
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    rend.hovered_link = null;
+    if (mouse_track.cursor_is_pointer) {
+        if (mouse_track.cursor_default) |c| _ = sdl.SDL_SetCursor(c);
+        mouse_track.cursor_is_pointer = false;
+    }
+    return had_link;
 }
 
 fn acceptAutocompleteSuggestion(ws: *workspace_mod.Workspace, idx: usize) void {

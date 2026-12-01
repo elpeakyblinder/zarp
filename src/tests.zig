@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const config = @import("config.zig");
 const git_info = @import("git_info.zig");
 const history_mod = @import("history.zig");
+const url_detect = @import("url_detect.zig");
 
 test "git_info normalizes OSC 7 file:// URIs" {
     var buf: [256]u8 = undefined;
@@ -64,4 +65,20 @@ test "history ranks same-project commands ahead of global commands" {
     try std.testing.expect(out[0].from_same_project);
     try std.testing.expect(out[1].from_same_project);
     try std.testing.expect(!out[2].from_same_project);
+}
+
+test "url_detect extracts plain URLs, localhost, and rejects unsafe schemes" {
+    const line1 = "  Local:   http://localhost:5173/dashboard?tab=1, ready!";
+    const sp1 = url_detect.findUrlAtIndex(line1, 18) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("http://localhost:5173/dashboard?tab=1", line1[sp1.start..sp1.end]);
+
+    const line2 = "See (https://en.wikipedia.org/wiki/Zig_(language)).";
+    const sp2 = url_detect.findUrlAtIndex(line2, 12) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("https://en.wikipedia.org/wiki/Zig_(language)", line2[sp2.start..sp2.end]);
+
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("http://localhost:3000/api", url_detect.normalizeSafeUrl("localhost:3000/api", &buf).?);
+    try std.testing.expectEqualStrings("https://www.github.com/ziglang", url_detect.normalizeSafeUrl("www.github.com/ziglang", &buf).?);
+    try std.testing.expect(url_detect.normalizeSafeUrl("file:///C:/Windows/System32/cmd.exe", &buf) == null);
+    try std.testing.expect(url_detect.normalizeSafeUrl("javascript:alert(1)", &buf) == null);
 }

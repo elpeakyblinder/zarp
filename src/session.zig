@@ -4,6 +4,7 @@ const ghostty_vt = @import("ghostty-vt");
 const config = @import("config.zig");
 const git_info = @import("git_info.zig");
 const pty_mod = @import("pty.zig");
+const url_detect = @import("url_detect.zig");
 
 pub const TaskStatus = enum {
     idle,
@@ -445,6 +446,117 @@ pub const Session = struct {
             return null;
         }
         return txt;
+    }
+
+    pub const DetectedLink = struct {
+        url: [:0]const u8,
+        start_row: i32,
+        start_col: i32,
+        end_row: i32,
+        end_col: i32,
+    };
+
+    /// Resolves either an OSC 8 hyperlink or a plain-text URL (even soft-wrapped across rows!)
+    /// under viewport cell `(col, row)`. Strictly validates safe schemes (`http/https/mailto`).
+    pub fn urlAtViewportCell(self: *Session, col: i32, row: i32, out_url: []u8) ?DetectedLink {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const screen = self.terminal.screens.active;
+        const cols: i32 = @intCast(screen.pages.cols);
+        const rows: i32 = @intCast(screen.pages.rows);
+        if (cols <= 0 or rows <= 0 or col < 0 or row < 0 or col >= cols or row >= rows) return null;
+
+        const target_pin = screen.pages.pin(.{ .viewport = .{
+            .x = @intCast(col),
+            .y = @intCast(row),
+        } }) orelse return null;
+        const rac = target_pin.rowAndCell();
+
+        // 1. Native OSC 8 hyperlink on the hovered cell (Claude Code, gh, Vite, Deno, etc.)
+        if (rac.cell.hyperlink) {
+            const page = target_pin.node.page();
+            if (page.lookupHyperlink(rac.cell)) |hl_id| {
+                const uri = page.hyperlink_set.get(page.memory, hl_id).uri.slice(page.memory);
+                if (url_detect.normalizeSafeUrl(uri, out_url)) |safe| {
+                    const row_cells = target_pin.cells(.all);
+                    var c0: usize = @intCast(col);
+                    while (c0 > 0) {
+                        const prev_c = &row_cells[c0 - 1];
+                        if (!prev_c.hyperlink) break;
+                        const pid = page.lookupHyperlink(prev_c) orelse break;
+                        if (pid != hl_id) break;
+                        c0 -= 1;
+                    }
+                    var c1: usize = @intCast(col);
+                    while (c1 + 1 < row_cells.len) {
+                        const next_c = &row_cells[c1 + 1];
+                        if (!next_c.hyperlink) break;
+                        const nid = page.lookupHyperlink(next_c) orelse break;
+                        if (nid != hl_id) break;
+                        c1 += 1;
+                    }
+                    return .{
+                        .url = safe,
+                        .start_row = row,
+                        .start_col = @intCast(c0),
+                        .end_row = row,
+                        .end_col = @intCast(c1),
+                    };
+                }
+            }
+        }
+
+        // 2. Plain-text URL across soft-wrapped logical rows (up to 4 rows up / 4 rows down)
+        var first_row: i32 = row;
+        var up_steps: usize = 0;
+        while (first_row > 0 and up_steps < 4) : (up_steps += 1) {
+            const rp = screen.pages.pin(.{ .viewport = .{ .x = 0, .y = @intCast(first_row) } }) orelse break;
+            if (!rp.rowAndCell().row.wrap_continuation) break;
+            first_row -= 1;
+        }
+        var last_row: i32 = row;
+        var dn_steps: usize = 0;
+        while (last_row + 1 < rows and dn_steps < 4) : (dn_steps += 1) {
+            const rp = screen.pages.pin(.{ .viewport = .{ .x = 0, .y = @intCast(last_row) } }) orelse break;
+            if (!rp.rowAndCell().row.wrap) break;
+            last_row += 1;
+        }
+
+        var line_buf: [2048]u8 = undefined;
+        var row_map: [2048]i32 = undefined;
+        var col_map: [2048]i32 = undefined;
+        var line_len: usize = 0;
+        var target_idx: ?usize = null;
+
+        var ry = first_row;
+        while (ry <= last_row) : (ry += 1) {
+            const rp = screen.pages.pin(.{ .viewport = .{ .x = 0, .y = @intCast(ry) } }) orelse break;
+            const cells = rp.cells(.all);
+            for (cells, 0..) |cell, cx| {
+                if (line_len >= line_buf.len) break;
+                if (ry == row and @as(i32, @intCast(cx)) == col) {
+                    target_idx = line_len;
+                }
+                const cp = cell.codepoint();
+                const ch: u8 = if (cp >= 0x20 and cp < 0x7f) @intCast(cp) else ' ';
+                line_buf[line_len] = ch;
+                row_map[line_len] = ry;
+                col_map[line_len] = @intCast(cx);
+                line_len += 1;
+            }
+        }
+
+        const idx = target_idx orelse return null;
+        const span = url_detect.findUrlAtIndex(line_buf[0..line_len], idx) orelse return null;
+        const safe = url_detect.normalizeSafeUrl(line_buf[span.start..span.end], out_url) orelse return null;
+        return .{
+            .url = safe,
+            .start_row = row_map[span.start],
+            .start_col = col_map[span.start],
+            .end_row = row_map[span.end - 1],
+            .end_col = col_map[span.end - 1],
+        };
     }
 
     // ---- Ghostty VT Stream Effects Callbacks (called with `self.mutex` held) ----

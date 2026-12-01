@@ -97,6 +97,20 @@ pub const CachedKittyTex = struct {
     height: u32,
 };
 
+pub const HoveredLink = struct {
+    pane_idx: usize = 0,
+    start_row: i32 = 0,
+    start_col: i32 = 0,
+    end_row: i32 = 0,
+    end_col: i32 = 0,
+    url_buf: [512]u8 = undefined,
+    url_len: usize = 0,
+
+    pub fn urlSlice(self: *const HoveredLink) []const u8 {
+        return self.url_buf[0..self.url_len];
+    }
+};
+
 const PaneRenderSlot = struct {
     state: ghostty_vt.RenderState = .empty,
     session_id: u64 = 0,
@@ -138,6 +152,7 @@ pub const Renderer = struct {
     hist_palette_rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
     hover_hint: []const u8 = "",
     hover_hint_y: f32 = 0,
+    hovered_link: ?HoveredLink = null,
 
     cached_term_px: u16 = 0,
     term_metrics: font_mod.FontMetrics = .{ .cell_w = 8, .cell_h = 16, .ascender = 12, .descender = 4 },
@@ -383,6 +398,11 @@ pub const Renderer = struct {
             self.renderDragGhost(ws, m, mouse_y);
         }
 
+        // 9. Ctrl+Click URL hover preview bar (bottom-left of terminal viewport)
+        if (self.hovered_link) |*hl| {
+            self.renderLinkPreviewPill(ws, m, hl.urlSlice());
+        }
+
         _ = sdl.SDL_RenderPresent(self.sdl_renderer);
     }
 
@@ -404,7 +424,7 @@ pub const Renderer = struct {
             const pane_sess = tab.panes.items[pi];
             const pl = m.panes[pi];
             const is_focused = (pi == tab.active_pane_idx);
-            self.renderSinglePane(&self.pane_slots[pi], ws, pane_sess, pl, m, is_focused, count > 1, now_ms);
+            self.renderSinglePane(&self.pane_slots[pi], ws, pane_sess, pi, pl, m, is_focused, count > 1, now_ms);
 
             // Sleek 22px flat architectural split-pane bar (ONLY when split; zero overlap with row 0!)
             if (count > 1) {
@@ -485,6 +505,7 @@ pub const Renderer = struct {
         slot: *PaneRenderSlot,
         ws: *workspace_mod.Workspace,
         sess: *session_mod.Session,
+        pane_idx: usize,
         pl: PaneLayout,
         m: LayoutMetrics,
         is_focused: bool,
@@ -659,6 +680,25 @@ pub const Renderer = struct {
         }
 
         self.flushGlyphBatch();
+
+        // Ctrl+Click hovered URL underline highlight (works across soft-wrapped rows!)
+        if (self.hovered_link) |hl| {
+            if (hl.pane_idx == pane_idx) {
+                const ul_h = @max(1.5, @round(1.5 * s));
+                const baseline_off = m.ascender + @round((m.cell_h - (m.ascender + self.term_metrics.descender)) * 0.5) + 2.0 * s;
+                var ry = hl.start_row;
+                while (ry <= hl.end_row) : (ry += 1) {
+                    if (ry < 0 or ry >= @as(i32, @intCast(num_rows))) continue;
+                    const c0: i32 = if (ry == hl.start_row) hl.start_col else 0;
+                    const c1: i32 = if (ry == hl.end_row) hl.end_col else @as(i32, @intCast(num_cols)) - 1;
+                    if (c1 < c0) continue;
+                    const ux = pl.grid_rect.x + @as(f32, @floatFromInt(c0)) * m.cell_w;
+                    const uy = pl.grid_rect.y + @as(f32, @floatFromInt(ry)) * m.cell_h + baseline_off;
+                    const uw = @as(f32, @floatFromInt(c1 - c0 + 1)) * m.cell_w;
+                    self.fillRect(.{ .x = ux, .y = uy, .w = uw, .h = ul_h }, config.Theme.pane_focus_bar);
+                }
+            }
+        }
 
         if (self.kitty_placements.items.len > 0) {
             self.drawKittyLayer(sess.id, pl, m, .above_text);
@@ -1511,6 +1551,27 @@ pub const Renderer = struct {
         self.fillRect(ghost, pal.row_active.withAlpha(220));
         self.drawBorder1px(ghost, pal.border_active);
         self.drawTextTruncated(name, ghost.x + 10 * s, ghost.y + 9 * s, ghost.w - 20 * s, sm_px, true, config.Theme.text_primary);
+    }
+
+    fn renderLinkPreviewPill(self: *Renderer, ws: *workspace_mod.Workspace, m: LayoutMetrics, url: []const u8) void {
+        if (url.len == 0) return;
+        const s = m.dpi_scale;
+        const xs_px: u16 = @intFromFloat(@round((ws.cfg.ui_font_size - 2.0) * s));
+        var label_buf: [560]u8 = undefined;
+        const prefix = if (@import("builtin").os.tag == .macos) "Cmd+Click  " else "Ctrl+Click  ";
+        const label = std.fmt.bufPrint(&label_buf, "{s}{s}", .{ prefix, url }) catch url;
+        const max_w = @max(120.0, m.term_rect.w - 24 * s);
+        const tw = @min(max_w - 16 * s, self.atlas.measureTextWidth(label, xs_px, false));
+        const box = Rect{
+            .x = m.term_rect.x + 8 * s,
+            .y = m.term_rect.y + m.term_rect.h - 24 * s,
+            .w = tw + 16 * s,
+            .h = 20 * s,
+        };
+        self.fillRect(box, config.Theme.popover_bg);
+        self.drawBorder1px(box, config.Theme.popover_border);
+        const ty = box.y + (box.h - @as(f32, @floatFromInt(xs_px))) * 0.5 - 1;
+        self.drawTextTruncated(label, box.x + 8 * s, ty, box.w - 16 * s, xs_px, false, config.Theme.pane_focus_bar);
     }
 
     fn renderButtonHint(self: *Renderer, ws: *workspace_mod.Workspace, m: LayoutMetrics) void {

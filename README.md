@@ -98,6 +98,7 @@ zig build -Doptimize=ReleaseFast
 | Reorder tabs | Drag and drop in sidebar | Drag and drop |
 | Next / previous tab | `Ctrl + Tab` / `Ctrl + Shift + Tab` | Same |
 | Jump to tab 1–9 | `Ctrl + 1..9` | `Cmd + 1..9` |
+| Open URL / hyperlink | `Ctrl + Click` | `Cmd + Click` |
 | Copy selection | `Ctrl + C` (with selection) / `Ctrl + Shift + C` | `Cmd + C` |
 | Paste text or image (Claude Code) | `Ctrl + V` / `Ctrl + Shift + V` / right-click | `Cmd + V` / `Ctrl + V` |
 | Delete word backward / forward | `Ctrl + Backspace` / `Ctrl + Delete` | `Ctrl/Opt + Backspace` / `Ctrl + Delete` |
