@@ -224,3 +224,35 @@ pub fn baseName(path: []const u8) []const u8 {
     }
     return path[0..end];
 }
+
+fn trimTrailingSlash(p: []const u8) []const u8 {
+    var end = p.len;
+    while (end > 1 and (p[end - 1] == '\\' or p[end - 1] == '/')) {
+        if (builtin.os.tag == .windows and end == 3 and p[1] == ':') break;
+        end -= 1;
+    }
+    return p[0..end];
+}
+
+pub fn pathsEqual(a: []const u8, b: []const u8) bool {
+    const ta = trimTrailingSlash(a);
+    const tb = trimTrailingSlash(b);
+    return if (builtin.os.tag == .windows)
+        std.ascii.eqlIgnoreCase(ta, tb)
+    else
+        std.mem.eql(u8, ta, tb);
+}
+
+/// Returns true if `child` is identical to `parent` or resides strictly inside `parent`.
+pub fn isSameOrSubPath(child: []const u8, parent: []const u8) bool {
+    const tc = trimTrailingSlash(child);
+    const tp = trimTrailingSlash(parent);
+    if (tp.len == 0 or tc.len < tp.len) return false;
+    const prefix_matches = if (builtin.os.tag == .windows)
+        std.ascii.eqlIgnoreCase(tc[0..tp.len], tp)
+    else
+        std.mem.eql(u8, tc[0..tp.len], tp);
+    if (!prefix_matches) return false;
+    if (tc.len == tp.len) return true;
+    return tc[tp.len] == '\\' or tc[tp.len] == '/';
+}

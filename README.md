@@ -84,7 +84,8 @@ zig build -Doptimize=ReleaseFast
 | Split pane (top / bottom) | `Ctrl + Shift + Space` | `Ctrl + Shift + Space` |
 | Switch focus between split panes | `Alt + Arrows` or click | `Alt + Arrows` or click |
 | Close individual split pane | Pane `×` button, `Ctrl + Shift + W`, or `exit` | Pane `×`, `Cmd + W`, or `exit` |
-| New tab (same project) | `Ctrl + Shift + T` | `Cmd + T` |
+| New standalone group / console | Top `+` button or `Ctrl + Shift + T` | Top `+` button or `Cmd + T` |
+| New tab inside same group | Group header `+` button | Group header `+` button |
 | Fuzzy command history palette | `Ctrl + R` (`Tab`: project / global) | `Ctrl + R` / `Cmd + R` |
 | Accept inline autocomplete | `→` (at end), `Alt + Enter`, or click | `→`, `Alt + Enter`, or click |
 | Pick inline suggestion | `Alt + ↑` / `Alt + ↓` (`Esc` hides) | `Alt + ↑` / `Alt + ↓` |

@@ -31,6 +31,19 @@ test "git_info baseName extracts final folder name" {
     try std.testing.expectEqualStrings("zarp", git_info.baseName("/Users/dev/projects/zarp"));
 }
 
+test "git_info isSameOrSubPath prevents sibling folder false matches" {
+    if (builtin.os.tag == .windows) {
+        try std.testing.expect(git_info.isSameOrSubPath("C:\\dev\\acme-api\\src", "C:\\dev\\acme-api"));
+        try std.testing.expect(git_info.isSameOrSubPath("C:\\dev\\ACME-API\\", "C:\\dev\\acme-api"));
+        try std.testing.expect(!git_info.isSameOrSubPath("C:\\dev\\acme-api-v2", "C:\\dev\\acme-api"));
+        try std.testing.expect(!git_info.isSameOrSubPath("C:\\dev\\billing-app", "C:\\dev\\acme-api"));
+    } else {
+        try std.testing.expect(git_info.isSameOrSubPath("/dev/acme-api/src", "/dev/acme-api"));
+        try std.testing.expect(!git_info.isSameOrSubPath("/dev/acme-api-v2", "/dev/acme-api"));
+        try std.testing.expect(!git_info.isSameOrSubPath("/dev/billing-app", "/dev/acme-api"));
+    }
+}
+
 test "config GroupColor cycles and parses cleanly" {
     try std.testing.expectEqual(config.GroupColor.crimson, config.GroupColor.neutral.next());
     try std.testing.expectEqual(config.GroupColor.emerald, config.GroupColor.fromString("emerald"));

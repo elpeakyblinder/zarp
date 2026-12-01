@@ -52,6 +52,8 @@ pub const Tab = struct {
     tag_len: usize = 0,
 
     color_override: ?config.GroupColor = null,
+    /// Set to true only if the user explicitly dragged this tab into a different group.
+    manual_group: bool = false,
 
     split_dir: SplitDir = .horizontal,
     panes: std.ArrayList(*session_mod.Session) = .empty,
@@ -340,11 +342,7 @@ pub const Workspace = struct {
             norm;
 
         for (self.groups.items) |g| {
-            const eq = if (builtin.os.tag == .windows)
-                std.ascii.eqlIgnoreCase(g.pathSlice(), group_key)
-            else
-                std.mem.eql(u8, g.pathSlice(), group_key);
-            if (eq) return g.id;
+            if (git_info.pathsEqual(g.pathSlice(), group_key)) return g.id;
         }
 
         const gid = self.next_group_id;
@@ -360,6 +358,22 @@ pub const Workspace = struct {
         g.setPath(group_key);
         try self.groups.append(self.gpa, g);
         return gid;
+    }
+
+    /// Creates a brand-new standalone group (never merges into an existing group)
+    /// and opens a fresh shell in `home_dir`, ready for the user to `cd` into any project.
+    pub fn newGroupTab(self: *Workspace, cols: u16, rows: u16) !*Tab {
+        const gid = self.next_group_id;
+        self.next_group_id += 1;
+
+        var g: ProjectGroup = .{
+            .id = gid,
+            .color = .neutral,
+        };
+        g.setPath(self.home_dir);
+        try self.groups.append(self.gpa, g);
+
+        return self.newTab(cols, rows, self.home_dir, "", "", "", gid, null, null, true);
     }
 
     pub fn newTab(
@@ -637,6 +651,7 @@ pub const Workspace = struct {
         };
 
         if (old_gid != tab.group_id) {
+            tab.manual_group = true;
             self.pruneEmptyGroup(old_gid);
         }
         self.saveStateAtomic();
@@ -796,29 +811,69 @@ pub const Workspace = struct {
                 }
             }
 
-            // If this tab is the only tab in its group and its active pane `cd`'d to a new folder/repo,
-            // keep the group path header synced cleanly.
-            var grp_tabs: usize = 0;
-            for (self.tabs.items) |other| {
-                if (other.group_id == tab.group_id) grp_tabs += 1;
-            }
-            if (grp_tabs == 1) {
+            // Keep every tab aligned with its active project/folder group!
+            // - Stays in its group when moving into subfolders of the same project (except leaving `~` home).
+            // - Automatically moves out into its own (or existing matching) project group when `cd`ing to a different repo/folder.
+            if (!tab.manual_group) {
                 if (tab.activePane()) |ap| {
-                    if (self.findGroup(tab.group_id)) |g| {
-                        var target_buf: [512]u8 = undefined;
-                        var target_len: usize = 0;
-                        ap.mutex.lockUncancelable(self.io);
-                        const desired = if (ap.git.is_repo and ap.git.repo_root_len > 0)
-                            ap.git.repoRootSlice()
-                        else
-                            ap.cwdSlice();
-                        target_len = @min(desired.len, target_buf.len);
-                        @memcpy(target_buf[0..target_len], desired[0..target_len]);
-                        ap.mutex.unlock(self.io);
+                    var target_buf: [512]u8 = undefined;
+                    var target_len: usize = 0;
+                    ap.mutex.lockUncancelable(self.io);
+                    const desired_raw = if (ap.git.is_repo and ap.git.repo_root_len > 0)
+                        ap.git.repoRootSlice()
+                    else
+                        ap.cwdSlice();
+                    target_len = @min(desired_raw.len, target_buf.len);
+                    @memcpy(target_buf[0..target_len], desired_raw[0..target_len]);
+                    ap.mutex.unlock(self.io);
 
-                        if (target_len > 0 and !std.mem.eql(u8, g.pathSlice(), target_buf[0..target_len])) {
-                            g.setPath(target_buf[0..target_len]);
-                            self.state_dirty = true;
+                    const desired = target_buf[0..target_len];
+                    if (desired.len > 0) {
+                        if (self.findGroup(tab.group_id)) |g| {
+                            const cur_gpath = g.pathSlice();
+                            const cur_is_home = git_info.pathsEqual(cur_gpath, self.home_dir);
+                            const stays_in_group = if (cur_is_home)
+                                git_info.pathsEqual(desired, cur_gpath)
+                            else
+                                git_info.isSameOrSubPath(desired, cur_gpath);
+
+                            if (!stays_in_group) {
+                                var grp_tabs: usize = 0;
+                                for (self.tabs.items) |other| {
+                                    if (other.group_id == tab.group_id) grp_tabs += 1;
+                                }
+
+                                // Check if another group already owns `desired`
+                                var matching_gid: ?u32 = null;
+                                for (self.groups.items) |other_g| {
+                                    if (other_g.id != tab.group_id and git_info.pathsEqual(other_g.pathSlice(), desired)) {
+                                        matching_gid = other_g.id;
+                                        break;
+                                    }
+                                }
+
+                                if (matching_gid) |mgid| {
+                                    const old_gid = tab.group_id;
+                                    tab.group_id = mgid;
+                                    for (tab.panes.items) |p| p.group_id = mgid;
+                                    self.pruneEmptyGroup(old_gid);
+                                    self.state_dirty = true;
+                                } else if (grp_tabs == 1) {
+                                    // Sole tab in this group: update group header path in place (keeps position & color)
+                                    g.setPath(desired);
+                                    if (cur_is_home and g.color == .neutral) {
+                                        g.color = config.GroupColor.fromHash(desired);
+                                    }
+                                    self.state_dirty = true;
+                                } else {
+                                    // Multiple tabs were sharing the old group -> break this tab out into its own group!
+                                    if (self.findOrCreateGroup(desired, null)) |new_gid| {
+                                        tab.group_id = new_gid;
+                                        for (tab.panes.items) |p| p.group_id = new_gid;
+                                        self.state_dirty = true;
+                                    } else |_| {}
+                                }
+                            }
                         }
                     }
                 }

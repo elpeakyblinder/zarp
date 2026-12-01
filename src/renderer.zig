@@ -136,6 +136,8 @@ pub const Renderer = struct {
     ac_anchor_y: f32 = 0,
     ac_pane_rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
     hist_palette_rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    hover_hint: []const u8 = "",
+    hover_hint_y: f32 = 0,
 
     cached_term_px: u16 = 0,
     term_metrics: font_mod.FontMetrics = .{ .cell_w = 8, .cell_h = 16, .ascender = 12, .descender = 4 },
@@ -328,6 +330,7 @@ pub const Renderer = struct {
     ) void {
         const m = self.computeLayout(ws, fb_w, fb_h, dpi_scale);
         self.hits.clearRetainingCapacity();
+        self.hover_hint = "";
 
         self.setDrawColor(config.Theme.app_bg);
         _ = sdl.SDL_RenderClear(self.sdl_renderer);
@@ -352,8 +355,10 @@ pub const Renderer = struct {
         }
 
         // 4. Floating Hover Tooltip (suppressed during drag or color picker)
-        if (ws.cfg.sidebar_visible and ws.hovered_tab_id != 0 and ws.edit_mode == .none and ws.dragging_tab_id == 0 and ws.color_picker_target == .none) {
-            if (now_ms - ws.hover_start_ms >= 240) {
+        if (ws.cfg.sidebar_visible and ws.edit_mode == .none and ws.dragging_tab_id == 0 and ws.color_picker_target == .none and !ws.history_palette_open) {
+            if (self.hover_hint.len > 0) {
+                self.renderButtonHint(ws, m);
+            } else if (ws.hovered_tab_id != 0 and (now_ms - ws.hover_start_ms) >= 240) {
                 self.renderHoverTooltip(ws, m, mouse_y);
             }
         }
@@ -917,12 +922,20 @@ pub const Renderer = struct {
         }
 
         const new_hov = new_btn_rect.contains(mouse_x, mouse_y);
-        if (new_hov) self.drawRoundedRect(new_btn_rect, 3 * s, config.Theme.hairline_strong);
+        if (new_hov) {
+            self.drawRoundedRect(new_btn_rect, 3 * s, config.Theme.hairline_strong);
+            self.hover_hint = "New group (Ctrl+Shift+T)";
+            self.hover_hint_y = new_btn_rect.y;
+        }
         self.drawTextCentered("+", new_btn_rect, ui_px + 2, true, if (new_hov) config.Theme.text_primary else config.Theme.text_secondary);
         self.pushHit(new_btn_rect, .new_tab_btn, 0, 0);
 
         const col_hov = collapse_rect.contains(mouse_x, mouse_y);
-        if (col_hov) self.drawRoundedRect(collapse_rect, 3 * s, config.Theme.hairline_strong);
+        if (col_hov) {
+            self.drawRoundedRect(collapse_rect, 3 * s, config.Theme.hairline_strong);
+            self.hover_hint = "Hide sidebar (Ctrl+Shift+B)";
+            self.hover_hint_y = collapse_rect.y;
+        }
         self.drawTextCentered("<", collapse_rect, sm_px, true, if (col_hov) config.Theme.text_primary else config.Theme.text_muted);
         self.pushHit(collapse_rect, .collapse_sidebar_btn, 0, 0);
 
@@ -974,7 +987,11 @@ pub const Renderer = struct {
 
             const grp_plus = Rect{ .x = hdr_rect.x + hdr_rect.w - 16 * s, .y = hdr_rect.y + 2 * s, .w = 16 * s, .h = 16 * s };
             const grp_plus_hov = list_clip.contains(mouse_x, mouse_y) and grp_plus.contains(mouse_x, mouse_y);
-            if (grp_plus_hov) self.drawRoundedRect(grp_plus, 2 * s, config.Theme.hairline_strong);
+            if (grp_plus_hov) {
+                self.drawRoundedRect(grp_plus, 2 * s, config.Theme.hairline_strong);
+                self.hover_hint = "New tab in this group";
+                self.hover_hint_y = grp_plus.y;
+            }
             self.drawTextCentered("+", grp_plus, sm_px, true, if (grp_plus_hov) config.Theme.text_primary else config.Theme.text_muted);
 
             const label_x = sw_r.x + sw_r.w + 6 * s;
@@ -1494,6 +1511,22 @@ pub const Renderer = struct {
         self.fillRect(ghost, pal.row_active.withAlpha(220));
         self.drawBorder1px(ghost, pal.border_active);
         self.drawTextTruncated(name, ghost.x + 10 * s, ghost.y + 9 * s, ghost.w - 20 * s, sm_px, true, config.Theme.text_primary);
+    }
+
+    fn renderButtonHint(self: *Renderer, ws: *workspace_mod.Workspace, m: LayoutMetrics) void {
+        if (self.hover_hint.len == 0) return;
+        const s = m.dpi_scale;
+        const xs_px: u16 = @intFromFloat(@round((ws.cfg.ui_font_size - 2.0) * s));
+        const tw = self.atlas.measureTextWidth(self.hover_hint, xs_px, false);
+        const bw = tw + 14 * s;
+        const bh = 22 * s;
+        const bx = m.sidebar_rect.w + 6 * s;
+        const by = std.math.clamp(self.hover_hint_y, 6 * s, m.fb_h - bh - 6 * s);
+        const box = Rect{ .x = bx, .y = by, .w = bw, .h = bh };
+        self.fillRect(.{ .x = box.x + 2 * s, .y = box.y + 2 * s, .w = box.w, .h = box.h }, .{ .r = 0, .g = 0, .b = 0, .a = 130 });
+        self.fillRect(box, config.Theme.popover_bg);
+        self.drawBorder1px(box, config.Theme.popover_border);
+        self.drawTextCentered(self.hover_hint, box, xs_px, false, config.Theme.text_secondary);
     }
 
     fn renderHoverTooltip(self: *Renderer, ws: *workspace_mod.Workspace, m: LayoutMetrics, mouse_y: f32) void {

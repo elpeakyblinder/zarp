@@ -561,10 +561,10 @@ fn handleEvent(
                 }
             }
 
-            // Ctrl+Shift+T / Cmd+T: New tab (in active project directory & group)
+            // Ctrl+Shift+T / Cmd+T: New standalone group (like Warp's top +)
             if (app_mod and key == sdl.SDLK_T) {
                 const m = rend.layout;
-                _ = ws.newTab(m.cols, m.rows, null, "", "", "", null, null, null, true) catch {};
+                _ = ws.newGroupTab(m.cols, m.rows) catch {};
                 return true;
             }
             // Ctrl+Shift+W / Cmd+W: Close active split pane (or tab if single pane)
@@ -863,7 +863,7 @@ fn handleEvent(
                     },
                     .new_tab_btn => {
                         const m = rend.layout;
-                        _ = ws.newTab(m.cols, m.rows, null, "", "", "", null, null, null, true) catch {};
+                        _ = ws.newGroupTab(m.cols, m.rows) catch {};
                         return true;
                     },
                     .collapse_sidebar_btn => {
