@@ -97,11 +97,11 @@ zig build -Doptimize=ReleaseFast
 | Reorder tabs | Drag and drop in sidebar | Drag and drop |
 | Next / previous tab | `Ctrl + Tab` / `Ctrl + Shift + Tab` | Same |
 | Jump to tab 1–9 | `Ctrl + 1..9` | `Cmd + 1..9` |
-| Copy selection | `Ctrl + Shift + C` | `Cmd + C` |
-| Paste text or image (Claude Code) | `Ctrl + V` / `Alt + V` / `Ctrl + Shift + V` | `Cmd + V` / `Ctrl + V` |
+| Copy selection | `Ctrl + C` (with selection) / `Ctrl + Shift + C` | `Cmd + C` |
+| Paste text or image (Claude Code) | `Ctrl + V` / `Ctrl + Shift + V` / right-click | `Cmd + V` / `Ctrl + V` |
 | Delete word backward / forward | `Ctrl + Backspace` / `Ctrl + Delete` | `Ctrl/Opt + Backspace` / `Ctrl + Delete` |
 | Clear entire line | `Ctrl + Shift + Backspace` (or `Ctrl + A` → `Backspace`) | `Cmd + Backspace` / `Ctrl + U` |
-| Font zoom | `Ctrl + =` / `Ctrl + -` / `Ctrl + 0` | `Cmd + =` / `Cmd + -` / `Cmd + 0` |
+| Font zoom | `Ctrl + Mouse Wheel` or `Ctrl + =` / `-` / `0` | `Cmd + Wheel` or `Cmd + =` / `-` / `0` |
 | Scrollback | Mouse wheel or `Shift + PgUp/PgDn` | Trackpad/wheel or `Shift + PgUp/PgDn` |
 
 ---

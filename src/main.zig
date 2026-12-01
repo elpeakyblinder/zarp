@@ -355,6 +355,14 @@ fn handleEvent(
                         }
                         return false;
                     },
+                    sdl.SDLK_V => {
+                        if ((if (is_macos) gui else ctrl) and !alt) {
+                            pasteClipboardIntoBuf(&ws.history_query, &ws.history_query_len);
+                            ws.refreshHistoryPalette();
+                            return true;
+                        }
+                        return false;
+                    },
                     sdl.SDLK_BACKSPACE => {
                         if (ctrl) {
                             ws.history_query_len = 0;
@@ -398,6 +406,14 @@ fn handleEvent(
                         ws.edit_tab_id = 0;
                         return true;
                     },
+                    sdl.SDLK_V => {
+                        if ((if (is_macos) gui else ctrl) and !alt) {
+                            const max_len: usize = if (ws.edit_mode == .edit_tag) 22 else ws.edit_buf.len;
+                            pasteClipboardIntoBuf(ws.edit_buf[0..max_len], &ws.edit_len);
+                            return true;
+                        }
+                        return false;
+                    },
                     sdl.SDLK_BACKSPACE => {
                         if (ctrl) {
                             ws.edit_len = 0;
@@ -427,6 +443,14 @@ fn handleEvent(
                         }
                         ws.search_focused = false;
                         return true;
+                    },
+                    sdl.SDLK_V => {
+                        if ((if (is_macos) gui else ctrl) and !alt) {
+                            pasteClipboardIntoBuf(&ws.search_query, &ws.search_len);
+                            ws.sidebar_scroll_y = 0;
+                            return true;
+                        }
+                        return false;
                     },
                     sdl.SDLK_BACKSPACE => {
                         if (ctrl) {
@@ -575,35 +599,36 @@ fn handleEvent(
                 ws.selectTabByIndex(idx);
                 return true;
             }
-            // Copy: Ctrl+Shift+C / Cmd+C
+            // Copy: Ctrl+Shift+C / Cmd+C (always) OR smart Ctrl+C on Windows/Linux when text is selected!
+            // (When nothing is selected, Ctrl+C falls through and sends SIGINT ^C normally.)
             if (app_mod and key == sdl.SDLK_C) {
                 if (ws.activeSession()) |active| {
                     if (active.copySelectionText(gpa) catch null) |txt| {
                         defer gpa.free(txt);
-                        if (gpa.dupeSentinel(u8, txt, 0)) |z| {
-                            defer gpa.free(z);
-                            _ = sdl.SDL_SetClipboardText(z.ptr);
-                        } else |_| {}
+                        _ = sdl.SDL_SetClipboardText(txt.ptr);
                         active.sel_active = false;
+                        active.dirty.store(true, .release);
+                    }
+                }
+                return true;
+            }
+            if (!is_macos and ctrl and !shift and !alt and key == sdl.SDLK_C) {
+                if (ws.activeSession()) |active| {
+                    if (active.sel_active) {
+                        if (active.copySelectionText(gpa) catch null) |txt| {
+                            defer gpa.free(txt);
+                            _ = sdl.SDL_SetClipboardText(txt.ptr);
+                        }
+                        active.sel_active = false;
+                        active.dirty.store(true, .release);
                         return true;
                     }
                 }
-                return true;
             }
-            // Paste: Ctrl+Shift+V / Cmd+V (smart text + Claude Code image paste!)
-            if (app_mod and key == sdl.SDLK_V) {
+            // Paste: Ctrl+Shift+V / Cmd+V AND Windows Ctrl+V (pastes BOTH text & Claude Code images!)
+            if ((app_mod and key == sdl.SDLK_V) or (!is_macos and ctrl and !shift and !alt and key == sdl.SDLK_V)) {
                 pasteClipboard(ws, io);
                 return true;
-            }
-            // Windows ergonomic Claude image paste: Ctrl+V when clipboard contains an image
-            if (!is_macos and ctrl and !shift and !alt and key == sdl.SDLK_V) {
-                if (!sdl.SDL_HasClipboardText() and hasClipboardImage()) {
-                    if (ws.activeSession()) |active| {
-                        active.sel_active = false;
-                        active.writeInput("\x1bv");
-                    }
-                    return true;
-                }
             }
             // Font zoom: Ctrl+= / Ctrl+- / Ctrl+0 (Cmd on macOS)
             if ((if (is_macos) gui else ctrl) and (key == sdl.SDLK_EQUALS or key == sdl.SDLK_KP_PLUS)) {
@@ -1041,6 +1066,25 @@ fn handleEvent(
 
         sdl.SDL_EVENT_MOUSE_WHEEL => {
             const dy = ev.wheel.y;
+            const wheel_mod = sdl.SDL_GetModState();
+            const is_macos = (builtin.os.tag == .macos);
+            const zoom_mod = if (is_macos)
+                (wheel_mod & (sdl.SDL_KMOD_GUI | sdl.SDL_KMOD_CTRL)) != 0
+            else
+                (wheel_mod & sdl.SDL_KMOD_CTRL) != 0;
+
+            // Ctrl + Mouse Wheel (Cmd/Ctrl + Wheel on macOS): smooth font zoom!
+            if (zoom_mod and dy != 0) {
+                const step: f32 = if (dy > 0) 1.0 else -1.0;
+                const next_sz = std.math.clamp(ws.cfg.term_font_size + step, 10.0, 28.0);
+                if (next_sz != ws.cfg.term_font_size) {
+                    ws.cfg.term_font_size = next_sz;
+                    rend.cached_term_px = 0;
+                    ws.state_dirty = true;
+                }
+                return true;
+            }
+
             if (ws.history_palette_open and rend.hist_palette_rect.contains(mouse_x.*, mouse_y.*)) {
                 if (ws.history_count > 1) {
                     if (dy > 0) {
@@ -1135,6 +1179,7 @@ fn pasteClipboard(ws: *workspace_mod.Workspace, io: std.Io) void {
         return;
     }
 
+    active.sel_active = false;
     active.mutex.lockUncancelable(io);
     const bracketed = active.terminal.modes.get(.bracketed_paste);
     active.mutex.unlock(io);
@@ -1142,6 +1187,20 @@ fn pasteClipboard(ws: *workspace_mod.Workspace, io: std.Io) void {
     if (bracketed) active.writeInput("\x1b[200~");
     active.writeInput(slice);
     if (bracketed) active.writeInput("\x1b[201~");
+}
+
+fn pasteClipboardIntoBuf(buf: []u8, len: *usize) void {
+    const raw = sdl.SDL_GetClipboardText();
+    if (raw == null) return;
+    defer sdl.SDL_free(raw);
+    const slice = std.mem.span(raw);
+    // Keep single-line inputs clean by replacing newlines with spaces
+    for (slice) |b| {
+        if (len.* >= buf.len) break;
+        if (b == '\r') continue;
+        buf[len.*] = if (b == '\n') ' ' else b;
+        len.* += 1;
+    }
 }
 
 fn startEdit(ws: *workspace_mod.Workspace, tab: *workspace_mod.Tab, mode: workspace_mod.InlineEditMode, io: std.Io) void {

@@ -412,8 +412,9 @@ pub const Session = struct {
         self.last_notification_len = n;
     }
 
-    /// Extract selected viewport text (if mouse drag selection is active).
-    pub fn copySelectionText(self: *Session, gpa: std.mem.Allocator) !?[]u8 {
+    /// Extract selected viewport text using Ghostty's native Selection formatter
+    /// (unwraps soft-wrapped lines, handles wide glyphs, and trims trailing spaces).
+    pub fn copySelectionText(self: *Session, gpa: std.mem.Allocator) !?[:0]const u8 {
         if (!self.sel_active) return null;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -427,35 +428,23 @@ pub const Session = struct {
             std.mem.swap(i32, &c0, &c1);
         }
 
-        // Dump visible viewport string and slice selected rows/cols cleanly
-        const plain = try self.terminal.plainString(gpa);
-        defer gpa.free(plain);
+        const screen = self.terminal.screens.active;
+        const max_x: u16 = if (screen.pages.cols > 0) screen.pages.cols - 1 else 0;
+        const max_y: u16 = if (screen.pages.rows > 0) screen.pages.rows - 1 else 0;
+        const x0: u16 = @intCast(std.math.clamp(c0, 0, @as(i32, max_x)));
+        const y0: u16 = @intCast(std.math.clamp(r0, 0, @as(i32, max_y)));
+        const x1: u16 = @intCast(std.math.clamp(c1, 0, @as(i32, max_x)));
+        const y1: u16 = @intCast(std.math.clamp(r1, 0, @as(i32, max_y)));
 
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(gpa);
-
-        var row_idx: i32 = 0;
-        var lines = std.mem.splitScalar(u8, plain, '\n');
-        while (lines.next()) |line| : (row_idx += 1) {
-            if (row_idx < r0 or row_idx > r1) continue;
-            if (out.items.len > 0) try out.append(gpa, '\n');
-
-            const start_col: usize = if (row_idx == r0) @intCast(@max(@as(i32, 0), c0)) else 0;
-            const end_col: usize = if (row_idx == r1) @intCast(@max(@as(i32, 0), c1) + 1) else std.math.maxInt(usize);
-
-            var col: usize = 0;
-            var it = (std.unicode.Utf8View.initUnchecked(line)).iterator();
-            while (it.nextCodepointSlice()) |cp_slice| : (col += 1) {
-                if (col >= start_col and col < end_col) {
-                    try out.appendSlice(gpa, cp_slice);
-                }
-            }
-        }
-        if (out.items.len == 0) {
-            out.deinit(gpa);
+        const start_pin = screen.pages.pin(.{ .viewport = .{ .x = x0, .y = y0 } }) orelse return null;
+        const end_pin = screen.pages.pin(.{ .viewport = .{ .x = x1, .y = y1 } }) orelse return null;
+        const sel = ghostty_vt.Selection.init(start_pin, end_pin, false);
+        const txt = try screen.selectionString(gpa, .{ .sel = sel, .trim = true });
+        if (txt.len == 0) {
+            gpa.free(txt);
             return null;
         }
-        return try out.toOwnedSlice(gpa);
+        return txt;
     }
 
     // ---- Ghostty VT Stream Effects Callbacks (called with `self.mutex` held) ----
