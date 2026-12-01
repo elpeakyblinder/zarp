@@ -1,0 +1,122 @@
+const std = @import("std");
+const builtin = @import("builtin");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{
+        .default_target = if (builtin.os.tag == .windows) .{ .abi = .gnu } else .{},
+    });
+    const optimize = b.standardOptimizeOption(.{});
+    const attach_console = b.option(bool, "console", "Keep console window attached on Windows (for debug logging)") orelse (optimize == .debug);
+
+    const exe_mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+
+    // 1. Ghostty VT engine (libghostty-vt 1.0.2)
+    if (b.lazyDependency("ghostty", .{
+        .target = target,
+        .optimize = optimize,
+    })) |ghostty_dep| {
+        exe_mod.addImport("ghostty-vt", ghostty_dep.module("ghostty-vt"));
+    }
+
+    // 2. SDL3 (Metal on macOS M2, Direct3D12/11/Vulkan on Windows)
+    if (b.lazyDependency("sdl", .{
+        .target = target,
+        .optimize = optimize,
+    })) |sdl_dep| {
+        const sdl_lib = sdl_dep.artifact("SDL3");
+        exe_mod.linkLibrary(sdl_lib);
+
+        const sdl_tc = b.addTranslateC(.{
+            .root_source_file = b.path("src/c_sdl.h"),
+            .target = target,
+            .optimize = optimize,
+        });
+        sdl_tc.addIncludePath(sdl_lib.getEmittedIncludeTree());
+        exe_mod.addImport("sdl", sdl_tc.createModule());
+    }
+
+    // 3. FreeType (sharp cross-platform glyph rasterization)
+    if (b.lazyDependency("freetype", .{
+        .target = target,
+        .optimize = optimize,
+    })) |ft_dep| {
+        const ft_lib = ft_dep.artifact("freetype");
+        exe_mod.linkLibrary(ft_lib);
+
+        const ft_tc = b.addTranslateC(.{
+            .root_source_file = b.path("src/c_ft.h"),
+            .target = target,
+            .optimize = optimize,
+        });
+        ft_tc.addIncludePath(ft_lib.getEmittedIncludeTree());
+        exe_mod.addImport("freetype", ft_tc.createModule());
+    }
+
+    // 4. Embedded JetBrains Mono + Nerd Fonts Symbols
+    if (b.lazyDependency("jetbrains_mono", .{})) |jb_dep| {
+        exe_mod.addAnonymousImport("font_mono_regular", .{
+            .root_source_file = jb_dep.path("fonts/ttf/JetBrainsMono-Regular.ttf"),
+        });
+        exe_mod.addAnonymousImport("font_mono_bold", .{
+            .root_source_file = jb_dep.path("fonts/ttf/JetBrainsMono-Bold.ttf"),
+        });
+    }
+    if (b.lazyDependency("nerd_symbols", .{})) |ns_dep| {
+        exe_mod.addAnonymousImport("font_nerd_symbols", .{
+            .root_source_file = ns_dep.path("SymbolsNerdFontMono-Regular.ttf"),
+        });
+    }
+
+    // 5. Embedded shell integration scripts & flat minimalist app icon
+    exe_mod.addAnonymousImport("zarp_ps1", .{
+        .root_source_file = b.path("shell-integration/zarp.ps1"),
+    });
+    exe_mod.addAnonymousImport("zarp_zsh", .{
+        .root_source_file = b.path("shell-integration/zarp.zsh"),
+    });
+    exe_mod.addAnonymousImport("app_icon_png", .{
+        .root_source_file = b.path("assets/zarp.png"),
+    });
+
+    if (target.result.os.tag == .windows) {
+        exe_mod.linkSystemLibrary("kernel32", .{});
+        exe_mod.linkSystemLibrary("user32", .{});
+        exe_mod.addWin32ResourceFile(.{ .file = b.path("assets/zarp.rc") });
+    } else if (target.result.os.tag == .linux) {
+        exe_mod.linkSystemLibrary("util", .{});
+    }
+
+    const exe = b.addExecutable(.{
+        .name = "zarp",
+        .root_module = exe_mod,
+    });
+
+    if (target.result.os.tag == .windows and !attach_console) {
+        exe.subsystem = .windows;
+    }
+
+    b.installArtifact(exe);
+
+    const run_cmd = b.addRunArtifact(exe);
+    run_cmd.step.dependOn(b.getInstallStep());
+    run_cmd.addPassthruArgs();
+
+    const run_step = b.step("run", "Build and launch Zarp terminal");
+    run_step.dependOn(&run_cmd.step);
+
+    // Unit tests for non-GUI modules (git_info, config, etc.)
+    const test_mod = b.createModule(.{
+        .root_source_file = b.path("src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const unit_tests = b.addTest(.{ .root_module = test_mod });
+    const run_tests = b.addRunArtifact(unit_tests);
+    const test_step = b.step("test", "Run unit tests");
+    test_step.dependOn(&run_tests.step);
+}

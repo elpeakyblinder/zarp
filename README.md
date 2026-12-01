@@ -1,0 +1,118 @@
+<p align="left">
+  <img src="assets/zarp.svg" width="56" height="56" alt="Zarp icon" />
+</p>
+
+# Zarp
+
+**Warp-inspired, ultra-lightweight terminal emulator written in Zig 0.17** — built for heavy multi-project workflows (**20+ concurrent tabs**, split panes, multiple repos, and AI coding agents like **Claude Code**).
+
+[![CI](https://github.com/elpeakyblinder/zarp/actions/workflows/ci.yml/badge.svg)](https://github.com/elpeakyblinder/zarp/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Zig 0.17](https://img.shields.io/badge/zig-0.17.1-f7a41d.svg)](https://ziglang.org)
+[![Website](https://img.shields.io/badge/web-zarp.guijosa.dev-111111.svg)](https://zarp.guijosa.dev)
+
+Powered by **`libghostty-vt`**, GPU-rendered via **SDL3** (**Direct3D 12/11** on Windows, **Metal** on macOS Apple Silicon), with embedded **JetBrains Mono + Nerd Fonts Symbols** via FreeType. Single self-contained binary (`~9.5 MB`), zero runtime dependencies.
+
+---
+
+## Why Zarp?
+
+Most modern terminals either feel heavy when you keep 20+ tabs open across multiple repositories, or drop your entire workspace layout when you close the window or reboot.
+
+Zarp keeps the fast sidebar + split-pane UX while staying strictly native, flat, and lightweight:
+
+- **Only-visible GPU architecture**: only the visible panes of the active tab hold a `ghostty_vt.RenderState`. All 19+ background tabs run VT parsing in memory with bounded scrollback (`2 MB` / `6,000` lines per pane) and **0% GPU work**.
+- **Atomic crash-safe workspace persistence**: automatically saves groups, exact tab order, split layouts, pane weights, working directories (`cwd`), custom names, tags, and colors via atomic rename (`workspace.json.tmp` → `workspace.json` + `.bak`). Closing Zarp or rebooting never wipes your tabs.
+- **Split panes per project**: `Ctrl + Space` splits left/right and `Ctrl + Shift + Space` splits top/bottom inside the same project directory, with draggable dividers, a clean `22px` header with `×` close button when split, and automatic pane close on `exit`.
+- **Warp-style autocomplete + per-project history**:
+  - Automatically persists commands per project in `history.tsv` and seeds on first launch from PowerShell (`ConsoleHost_history.txt`) or Zsh (`~/.zsh_history`).
+  - **Context-aware `↑` / `↓`**: every new pane preloads recent commands from its folder and filters by prefix.
+  - **Live inline ghost-text + compact dropdown**: ranks same-project commands (`proj`) first without interfering with TUI apps or Claude Code (`→` / `Alt + Enter` / click to accept, `Alt + ↑/↓` to pick, `Esc` to dismiss).
+  - **Fuzzy history picker (`Ctrl + R` / `Cmd + R`)**: toggle `Tab` between `This project` and `All history`, `Enter` to run, `Shift + Enter` to insert.
+- **High-density linear sidebar**:
+  - Automatic project grouping with zero-spawn `.git/HEAD` branch reading (supports repos and worktrees without spawning `git`).
+  - Drag-and-drop tab reordering within or across groups, custom tags (`F3`), inline rename (`F2` / double-click), 7-color palette picker, instant filter (`Ctrl + K` / `Cmd + K`), and clamped scroll with a draggable `3px` scrollbar.
+- **Pure terminal output + fast line editing**: zero decorative block cards; full `Ctrl + A` select-all, `Ctrl + Backspace` / `Ctrl + Delete` word deletion, `Ctrl + Shift + Backspace` / `Cmd + Backspace` clear-line.
+- **First-class Claude Code & terminal image support**:
+  - Smart clipboard image paste (`Ctrl + V` / `Alt + V` / `Ctrl + Shift + V` on Windows; `Cmd + V` / `Ctrl + V` on macOS) + Drag & Drop image paths.
+  - Full SGR (`1000/1002/1003/1006`) mouse hover/click reporting (works seamlessly with `image-preview@better-claude`; hold `Shift` for native text selection).
+  - Native GPU **Kitty Graphics Protocol** + Unicode placeholders (`U+10EEEE`) and pixel-exact seamless **Unicode Block Elements (`U+2580..U+259F`)**.
+
+---
+
+## Installation
+
+### Prebuilt Binaries
+
+Download the latest release from [GitHub Releases](https://github.com/elpeakyblinder/zarp/releases) or [zarp.guijosa.dev](https://zarp.guijosa.dev):
+
+- **Windows (`x86_64`)**: extract `zarp-windows-x86_64.zip` and run `zarp.exe`.
+- **macOS (`Apple Silicon arm64`)**: extract `zarp-macos-arm64.tar.gz`, drag `Zarp.app` to `/Applications`.
+  - *(Because open-source builds are unsigned, macOS Gatekeeper may ask on first launch — run `xattr -dr com.apple.quarantine /Applications/Zarp.app` once to open it.)*
+
+### Build from Source
+
+Requires **Zig 0.17.0+** (no Visual Studio, CMake, or Node.js needed).
+
+#### Windows
+
+```powershell
+zig build -Doptimize=ReleaseFast
+.\zig-out\bin\zarp.exe
+```
+
+#### macOS (Apple Silicon M1/M2/M3/M4)
+
+```bash
+zig build -Doptimize=ReleaseFast
+./zig-out/bin/zarp
+```
+
+*(Optional on macOS Zsh — enable `OSC 7` directory reporting, per-project Up-Arrow history, and inline autocomplete by adding this line to `~/.zshrc`)*:
+
+```zsh
+[[ -f "$HOME/.config/zarp/zarp.zsh" ]] && source "$HOME/.config/zarp/zarp.zsh"
+```
+
+---
+
+## Keyboard Shortcuts
+
+| Action | Windows / Linux | macOS |
+| :--- | :--- | :--- |
+| Split pane (left / right) | `Ctrl + Space` | `Ctrl + Space` |
+| Split pane (top / bottom) | `Ctrl + Shift + Space` | `Ctrl + Shift + Space` |
+| Switch focus between split panes | `Alt + Arrows` or click | `Alt + Arrows` or click |
+| Close individual split pane | Pane `×` button, `Ctrl + Shift + W`, or `exit` | Pane `×`, `Cmd + W`, or `exit` |
+| New tab (same project) | `Ctrl + Shift + T` | `Cmd + T` |
+| Fuzzy command history palette | `Ctrl + R` (`Tab`: project / global) | `Ctrl + R` / `Cmd + R` |
+| Accept inline autocomplete | `→` (at end), `Alt + Enter`, or click | `→`, `Alt + Enter`, or click |
+| Pick inline suggestion | `Alt + ↑` / `Alt + ↓` (`Esc` hides) | `Alt + ↑` / `Alt + ↓` |
+| Prefix / per-project history | `↑` / `↓` at prompt (`Tab` menu) | `↑` / `↓` at prompt |
+| Search tabs | `Ctrl + Shift + F` / `Ctrl + K` | `Cmd + K` |
+| Toggle sidebar | `Ctrl + Shift + B` | `Cmd + B` |
+| Rename tab | `F2` or double-click | `F2` or double-click |
+| Edit tab tag / label | `F3` or `#` on hover | `F3` or `#` |
+| Pick color (group or tab) | Click color square or right-click tab | Same |
+| Reorder tabs | Drag and drop in sidebar | Drag and drop |
+| Next / previous tab | `Ctrl + Tab` / `Ctrl + Shift + Tab` | Same |
+| Jump to tab 1–9 | `Ctrl + 1..9` | `Cmd + 1..9` |
+| Copy selection | `Ctrl + Shift + C` | `Cmd + C` |
+| Paste text or image (Claude Code) | `Ctrl + V` / `Alt + V` / `Ctrl + Shift + V` | `Cmd + V` / `Ctrl + V` |
+| Delete word backward / forward | `Ctrl + Backspace` / `Ctrl + Delete` | `Ctrl/Opt + Backspace` / `Ctrl + Delete` |
+| Clear entire line | `Ctrl + Shift + Backspace` (or `Ctrl + A` → `Backspace`) | `Cmd + Backspace` / `Ctrl + U` |
+| Font zoom | `Ctrl + =` / `Ctrl + -` / `Ctrl + 0` | `Cmd + =` / `Cmd + -` / `Cmd + 0` |
+| Scrollback | Mouse wheel or `Shift + PgUp/PgDn` | Trackpad/wheel or `Shift + PgUp/PgDn` |
+
+---
+
+## Contributing & Governance
+
+- Contributions are welcome — read [CONTRIBUTING.md](CONTRIBUTING.md) for architecture notes, build steps, and PR guidelines.
+- Security issues should be reported privately via [SECURITY.md](SECURITY.md).
+- Community interactions follow our [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+- Release history lives in [CHANGELOG.md](CHANGELOG.md).
+
+## License
+
+Released under the [MIT License](LICENSE) © 2026 Carlos Guijosa.

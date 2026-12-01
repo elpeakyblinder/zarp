@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- Matte obsidian flat base with architectural corner radius (zero gradients, zero glow) -->
+  <rect x="12" y="12" width="232" height="232" rx="32" fill="#111216"/>
+  <rect x="15" y="15" width="226" height="226" rx="29" fill="none" stroke="#2A2D37" stroke-width="6"/>
+
+  <!-- Optically centered geometric flat Z mark (40px symmetric horizontal margins) -->
+  <polygon points="52,68 172,68 172,94 92,162 172,162 172,188 52,188 52,162 132,94 52,94" fill="#ECEEF3"/>
+
+  <!-- Single sharp Zig-amber terminal block cursor accent -->
+  <rect x="184" y="162" width="20" height="26" fill="#F4A93B"/>
+</svg>

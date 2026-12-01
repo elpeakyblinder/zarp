@@ -1,0 +1,2124 @@
+const std = @import("std");
+const ghostty_vt = @import("ghostty-vt");
+const config = @import("config.zig");
+const git_info = @import("git_info.zig");
+const session_mod = @import("session.zig");
+const workspace_mod = @import("workspace.zig");
+const font_mod = @import("font_atlas.zig");
+
+pub const sdl = font_mod.sdl;
+
+pub const Rect = struct {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+
+    pub fn contains(self: Rect, px: f32, py: f32) bool {
+        return px >= self.x and px <= self.x + self.w and py >= self.y and py <= self.y + self.h;
+    }
+
+    pub fn toSDL(self: Rect) sdl.SDL_FRect {
+        return .{ .x = self.x, .y = self.y, .w = self.w, .h = self.h };
+    }
+
+    pub fn toClipSDL(self: Rect) sdl.SDL_Rect {
+        return .{
+            .x = @intFromFloat(@max(0.0, @floor(self.x))),
+            .y = @intFromFloat(@max(0.0, @floor(self.y))),
+            .w = @intFromFloat(@max(0.0, @ceil(self.w))),
+            .h = @intFromFloat(@max(0.0, @ceil(self.h))),
+        };
+    }
+};
+
+pub const HitKind = enum {
+    search_box,
+    search_clear,
+    new_tab_btn,
+    collapse_sidebar_btn,
+    expand_sidebar_btn,
+    group_header,
+    group_color_swatch,
+    group_new_tab,
+    tab_row,
+    tab_tag_btn,
+    tab_color_btn,
+    tab_close,
+    color_swatch_pick,
+    split_divider,
+    pane_close,
+    sidebar_scrollbar,
+    ac_item,
+    hist_item,
+    hist_scope_toggle,
+};
+
+pub const HitRegion = struct {
+    rect: Rect,
+    kind: HitKind,
+    id: u64 = 0,     // tab_id, group_id, or divider_index
+    extra: u32 = 0,  // group_id for tab_row, color enum index for color_swatch_pick
+};
+
+pub const PaneLayout = struct {
+    rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    grid_rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    cols: u16 = 80,
+    rows: u16 = 24,
+};
+
+pub const LayoutMetrics = struct {
+    fb_w: f32 = 1280,
+    fb_h: f32 = 800,
+    dpi_scale: f32 = 1.0,
+    sidebar_rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    term_rect: Rect = .{ .x = 0, .y = 0, .w = 800, .h = 600 },
+    statusbar_rect: Rect = .{ .x = 0, .y = 0, .w = 800, .h = 24 },
+    pane_count: usize = 1,
+    panes: [workspace_mod.MAX_PANES]PaneLayout = .{ .{}, .{}, .{}, .{} },
+    dividers: [workspace_mod.MAX_PANES]Rect = .{
+        .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+        .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+        .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+        .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    },
+    cols: u16 = 80,
+    rows: u16 = 24,
+    cell_w: f32 = 8,
+    cell_h: f32 = 16,
+    ascender: f32 = 12,
+};
+
+pub const CachedKittyTex = struct {
+    texture: *sdl.SDL_Texture,
+    generation: u64,
+    width: u32,
+    height: u32,
+};
+
+const PaneRenderSlot = struct {
+    state: ghostty_vt.RenderState = .empty,
+    session_id: u64 = 0,
+};
+
+pub const Renderer = struct {
+    gpa: std.mem.Allocator,
+    sdl_renderer: *sdl.SDL_Renderer,
+    atlas: font_mod.FontAtlas,
+
+    // Small crisp SDF textures (3px corner radius aesthetic — no puffy bubbles!)
+    rounded_tex: *sdl.SDL_Texture,
+    rounded_border_tex: *sdl.SDL_Texture,
+    circle_tex: *sdl.SDL_Texture,
+
+    // Multi-pane Ghostty RenderState pool: ONLY active tab's 1..4 visible panes use GPU!
+    // All 19+ background tabs consume ZERO GPU memory and ZERO render work.
+    pane_slots: [workspace_mod.MAX_PANES]PaneRenderSlot = .{ .{}, .{}, .{}, .{} },
+
+    // Kitty Graphics Protocol GPU texture cache
+    kitty_textures: std.AutoHashMapUnmanaged(u64, CachedKittyTex) = .empty,
+    kitty_placements: std.ArrayList(ghostty_vt.RenderState.ImagePlacement) = .empty,
+    kitty_rgba_scratch: std.ArrayList(u8) = .empty,
+
+    // Reused GPU batching buffers
+    glyph_verts: std.ArrayList(sdl.SDL_Vertex) = .empty,
+    glyph_indices: std.ArrayList(c_int) = .empty,
+
+    hits: std.ArrayList(HitRegion) = .empty,
+    layout: LayoutMetrics = .{},
+    sidebar_content_h: f32 = 0,
+    sidebar_max_scroll: f32 = 0,
+    sidebar_list_rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+
+    // Anchor position of the focused pane's cursor for Warp-style inline autocomplete dropdown
+    ac_anchor_x: f32 = 0,
+    ac_anchor_y: f32 = 0,
+    ac_pane_rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    hist_palette_rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+
+    cached_term_px: u16 = 0,
+    term_metrics: font_mod.FontMetrics = .{ .cell_w = 8, .cell_h = 16, .ascender = 12, .descender = 4 },
+
+    pub fn init(gpa: std.mem.Allocator, sdl_renderer: *sdl.SDL_Renderer) !Renderer {
+        var atlas = try font_mod.FontAtlas.init(gpa, sdl_renderer);
+        errdefer atlas.deinit();
+
+        const rounded_tex = try buildRoundedBoxTexture(sdl_renderer, 64, 16.0, false);
+        errdefer sdl.SDL_DestroyTexture(rounded_tex);
+
+        const rounded_border_tex = try buildRoundedBoxTexture(sdl_renderer, 64, 16.0, true);
+        errdefer sdl.SDL_DestroyTexture(rounded_border_tex);
+
+        const circle_tex = try buildCircleTexture(sdl_renderer, 32);
+        errdefer sdl.SDL_DestroyTexture(circle_tex);
+
+        return .{
+            .gpa = gpa,
+            .sdl_renderer = sdl_renderer,
+            .atlas = atlas,
+            .rounded_tex = rounded_tex,
+            .rounded_border_tex = rounded_border_tex,
+            .circle_tex = circle_tex,
+        };
+    }
+
+    pub fn deinit(self: *Renderer) void {
+        var kit = self.kitty_textures.valueIterator();
+        while (kit.next()) |entry| {
+            sdl.SDL_DestroyTexture(entry.texture);
+        }
+        self.kitty_textures.deinit(self.gpa);
+        self.kitty_placements.deinit(self.gpa);
+        self.kitty_rgba_scratch.deinit(self.gpa);
+        for (&self.pane_slots) |*slot| {
+            slot.state.deinit(self.gpa);
+        }
+        self.glyph_verts.deinit(self.gpa);
+        self.glyph_indices.deinit(self.gpa);
+        self.hits.deinit(self.gpa);
+        sdl.SDL_DestroyTexture(self.circle_tex);
+        sdl.SDL_DestroyTexture(self.rounded_border_tex);
+        sdl.SDL_DestroyTexture(self.rounded_tex);
+        self.atlas.deinit();
+    }
+
+    pub fn computeLayout(
+        self: *Renderer,
+        ws: *workspace_mod.Workspace,
+        fb_w: i32,
+        fb_h: i32,
+        dpi_scale: f32,
+    ) LayoutMetrics {
+        const s = @max(1.0, dpi_scale);
+        const w: f32 = @floatFromInt(@max(1, fb_w));
+        const h: f32 = @floatFromInt(@max(1, fb_h));
+
+        const term_px: u16 = @intFromFloat(@round(ws.cfg.term_font_size * s));
+        if (term_px != self.cached_term_px) {
+            self.cached_term_px = term_px;
+            self.term_metrics = self.atlas.measureMetrics(term_px);
+        }
+
+        const sidebar_w: f32 = if (ws.cfg.sidebar_visible)
+            @min(@round(ws.cfg.sidebar_width * s), w * 0.40)
+        else
+            0.0;
+        const status_h: f32 = @round(24.0 * s);
+        const pad_x: f32 = @round(12.0 * s);
+        const pad_y: f32 = @round(8.0 * s);
+
+        const term_x = sidebar_w;
+        const term_w = @max(120.0, w - sidebar_w);
+        const term_h = @max(80.0, h - status_h);
+
+        var m = LayoutMetrics{
+            .fb_w = w,
+            .fb_h = h,
+            .dpi_scale = s,
+            .sidebar_rect = .{ .x = 0, .y = 0, .w = sidebar_w, .h = h },
+            .term_rect = .{ .x = term_x, .y = 0, .w = term_w, .h = term_h },
+            .statusbar_rect = .{ .x = term_x, .y = term_h, .w = term_w, .h = status_h },
+            .cell_w = self.term_metrics.cell_w,
+            .cell_h = self.term_metrics.cell_h,
+            .ascender = self.term_metrics.ascender,
+        };
+
+        const full_cols: u16 = @intCast(@max(@as(i32, 16), @as(i32, @intFromFloat(@floor(@max(64.0, term_w - pad_x * 2) / m.cell_w)))));
+        const full_rows: u16 = @intCast(@max(@as(i32, 4), @as(i32, @intFromFloat(@floor(@max(48.0, term_h - pad_y * 2) / m.cell_h)))));
+        m.cols = full_cols;
+        m.rows = full_rows;
+
+        if (ws.activeTab()) |tab| {
+            const count = @min(tab.panes.items.len, workspace_mod.MAX_PANES);
+            m.pane_count = @max(@as(usize, 1), count);
+            const div_px: f32 = @max(1.0, @round(1.0 * s));
+
+            if (count <= 1) {
+                const gx = term_x + pad_x;
+                const gy = pad_y;
+                const gw = @max(64.0, term_w - pad_x * 2.0);
+                const gh = @max(48.0, term_h - pad_y * 2.0);
+                m.panes[0] = .{
+                    .rect = m.term_rect,
+                    .grid_rect = .{ .x = gx, .y = gy, .w = gw, .h = gh },
+                    .cols = full_cols,
+                    .rows = full_rows,
+                };
+            } else {
+                tab.normalizeWeights();
+                const total_div = div_px * @as(f32, @floatFromInt(count - 1));
+                const avail = if (tab.split_dir == .horizontal) @max(64.0, term_w - total_div) else @max(48.0, term_h - total_div);
+                var cursor: f32 = if (tab.split_dir == .horizontal) term_x else 0.0;
+
+                for (0..count) |i| {
+                    const span = if (i + 1 == count)
+                        (if (tab.split_dir == .horizontal) (term_x + term_w) - cursor else term_h - cursor)
+                    else
+                        @round(avail * tab.pane_weights[i]);
+
+                    const pr = if (tab.split_dir == .horizontal)
+                        Rect{ .x = cursor, .y = 0, .w = @max(40.0, span), .h = term_h }
+                    else
+                        Rect{ .x = term_x, .y = cursor, .w = term_w, .h = @max(32.0, span) };
+
+                    const split_hdr_h: f32 = @round(22.0 * s);
+                    const gx = pr.x + pad_x;
+                    const gy = pr.y + split_hdr_h + 4.0 * s;
+                    const gw = @max(32.0, pr.w - pad_x * 2.0);
+                    const gh = @max(24.0, pr.h - split_hdr_h - 4.0 * s - pad_y);
+
+                    m.panes[i] = .{
+                        .rect = pr,
+                        .grid_rect = .{ .x = gx, .y = gy, .w = gw, .h = gh },
+                        .cols = @intCast(@max(@as(i32, 10), @as(i32, @intFromFloat(@floor(gw / m.cell_w))))),
+                        .rows = @intCast(@max(@as(i32, 4), @as(i32, @intFromFloat(@floor(gh / m.cell_h))))),
+                    };
+
+                    if (i + 1 < count) {
+                        const hit_pad = 4.0 * s;
+                        m.dividers[i] = if (tab.split_dir == .horizontal)
+                            Rect{ .x = cursor + span - hit_pad, .y = 0, .w = div_px + hit_pad * 2.0, .h = term_h }
+                        else
+                            Rect{ .x = term_x, .y = cursor + span - hit_pad, .w = term_w, .h = div_px + hit_pad * 2.0 };
+                    }
+                    cursor += span + div_px;
+                }
+            }
+        } else {
+            m.pane_count = 1;
+            m.panes[0] = .{
+                .rect = m.term_rect,
+                .grid_rect = .{ .x = term_x + pad_x, .y = pad_y, .w = term_w - pad_x * 2, .h = term_h - pad_y * 2 },
+                .cols = full_cols,
+                .rows = full_rows,
+            };
+        }
+
+        self.layout = m;
+        return m;
+    }
+
+    pub fn paneIndexAt(self: *const Renderer, px: f32, py: f32) ?usize {
+        for (0..self.layout.pane_count) |i| {
+            if (self.layout.panes[i].rect.contains(px, py)) return i;
+        }
+        return null;
+    }
+
+    pub fn hitTest(self: *const Renderer, px: f32, py: f32) ?HitRegion {
+        var i = self.hits.items.len;
+        while (i > 0) {
+            i -= 1;
+            const h = self.hits.items[i];
+            if (h.rect.contains(px, py)) return h;
+        }
+        return null;
+    }
+
+    pub fn renderFrame(
+        self: *Renderer,
+        ws: *workspace_mod.Workspace,
+        fb_w: i32,
+        fb_h: i32,
+        dpi_scale: f32,
+        mouse_x: f32,
+        mouse_y: f32,
+        now_ms: i64,
+    ) void {
+        const m = self.computeLayout(ws, fb_w, fb_h, dpi_scale);
+        self.hits.clearRetainingCapacity();
+
+        self.setDrawColor(config.Theme.app_bg);
+        _ = sdl.SDL_RenderClear(self.sdl_renderer);
+
+        // 1. Multi-pane Terminal Viewport (pure, clean raw terminal output!)
+        self.renderTerminalArea(ws, m, mouse_x, mouse_y, now_ms);
+
+        // 2. Flat 24px Engineering Bottom Status Bar
+        self.renderStatusBar(ws, m);
+
+        // 3. Sharp Linear Warp-style Sidebar
+        if (ws.cfg.sidebar_visible) {
+            self.renderSidebar(ws, m, mouse_x, mouse_y, now_ms);
+        } else {
+            const s = m.dpi_scale;
+            const btn = Rect{ .x = 6 * s, .y = 6 * s, .w = 22 * s, .h = 22 * s };
+            const hovered = btn.contains(mouse_x, mouse_y);
+            self.fillRect(btn, if (hovered) config.Theme.hairline_strong else config.Theme.sidebar_bg);
+            self.drawBorder1px(btn, config.Theme.hairline);
+            self.drawTextCentered(">", btn, @intFromFloat(@round(12 * s)), true, config.Theme.text_secondary);
+            self.pushHit(btn, .expand_sidebar_btn, 0, 0);
+        }
+
+        // 4. Floating Hover Tooltip (suppressed during drag or color picker)
+        if (ws.cfg.sidebar_visible and ws.hovered_tab_id != 0 and ws.edit_mode == .none and ws.dragging_tab_id == 0 and ws.color_picker_target == .none) {
+            if (now_ms - ws.hover_start_ms >= 240) {
+                self.renderHoverTooltip(ws, m, mouse_y);
+            }
+        }
+
+        // 5. Warp-style Inline Autocomplete Dropdown (floats cleanly below cursor at shell prompt)
+        if (!ws.history_palette_open and !ws.ac_dismissed and ws.ac_count > 0 and ws.ac_prefix_len > 0) {
+            self.renderAutocompleteDropdown(ws, m, mouse_x, mouse_y);
+        }
+
+        // 6. Ctrl+R Fuzzy Command History Palette
+        if (ws.history_palette_open) {
+            self.renderHistoryPalette(ws, m, mouse_x, mouse_y, now_ms);
+        }
+
+        // 7. Floating Inline 7-Color Swatch Popover (top-most layer)
+        if (ws.color_picker_target != .none) {
+            self.renderColorPickerPopover(ws, m, mouse_x, mouse_y);
+        }
+
+        // 8. Floating Ghost Row while drag-reordering a tab
+        if (ws.dragging_tab_id != 0) {
+            self.renderDragGhost(ws, m, mouse_y);
+        }
+
+        _ = sdl.SDL_RenderPresent(self.sdl_renderer);
+    }
+
+    fn renderTerminalArea(
+        self: *Renderer,
+        ws: *workspace_mod.Workspace,
+        m: LayoutMetrics,
+        mouse_x: f32,
+        mouse_y: f32,
+        now_ms: i64,
+    ) void {
+        self.fillRect(m.term_rect, config.Theme.term_bg);
+
+        const tab = ws.activeTab() orelse return;
+        const s = m.dpi_scale;
+        const count = @min(tab.panes.items.len, workspace_mod.MAX_PANES);
+
+        for (0..count) |pi| {
+            const pane_sess = tab.panes.items[pi];
+            const pl = m.panes[pi];
+            const is_focused = (pi == tab.active_pane_idx);
+            self.renderSinglePane(&self.pane_slots[pi], ws, pane_sess, pl, m, is_focused, count > 1, now_ms);
+
+            // Sleek 22px flat architectural split-pane bar (ONLY when split; zero overlap with row 0!)
+            if (count > 1) {
+                const hdr_h = @round(22.0 * s);
+                const hdr = Rect{ .x = pl.rect.x, .y = pl.rect.y, .w = pl.rect.w, .h = hdr_h };
+                self.fillRect(hdr, config.Theme.statusbar_bg);
+                self.fillRect(.{ .x = hdr.x, .y = hdr.y + hdr.h - 1, .w = hdr.w, .h = 1 }, config.Theme.hairline);
+                if (is_focused) {
+                    self.fillRect(.{ .x = hdr.x, .y = hdr.y, .w = hdr.w, .h = @max(2.0, @round(2.0 * s)) }, config.Theme.pane_focus_bar);
+                }
+
+                const xs_px: u16 = @intFromFloat(@round((ws.cfg.ui_font_size - 2.5) * s));
+                const btn_sz = 16.0 * s;
+                const close_r = Rect{
+                    .x = hdr.x + hdr.w - btn_sz - 4 * s,
+                    .y = hdr.y + (hdr.h - btn_sz) * 0.5,
+                    .w = btn_sz,
+                    .h = btn_sz,
+                };
+                const hov = close_r.contains(mouse_x, mouse_y);
+                if (hov) {
+                    self.drawRoundedRect(close_r, 2 * s, config.GroupColor.crimson.palette().row_active);
+                }
+                self.drawTextCentered(
+                    "x",
+                    close_r,
+                    xs_px,
+                    true,
+                    if (hov) config.Theme.text_primary else if (is_focused) config.Theme.text_secondary else config.Theme.text_muted,
+                );
+                self.pushHit(close_r, .pane_close, tab.id, @intCast(pi));
+
+                // Left pane label: "1  <name>"
+                var lbl_buf: [96]u8 = undefined;
+                var name_copy: [64]u8 = undefined;
+                var name_len: usize = 0;
+                {
+                    pane_sess.mutex.lockUncancelable(ws.io);
+                    const dn = pane_sess.displayName();
+                    name_len = @min(dn.len, name_copy.len);
+                    @memcpy(name_copy[0..name_len], dn[0..name_len]);
+                    pane_sess.mutex.unlock(ws.io);
+                }
+                const lbl = std.fmt.bufPrint(&lbl_buf, "{d}  {s}", .{ pi + 1, name_copy[0..name_len] }) catch "";
+                const ty = hdr.y + (hdr.h - @as(f32, @floatFromInt(xs_px))) * 0.5 - 0.5;
+                self.drawTextTruncated(
+                    lbl,
+                    hdr.x + 8 * s,
+                    ty,
+                    @max(24.0, close_r.x - (hdr.x + 12 * s)),
+                    xs_px,
+                    is_focused,
+                    if (is_focused) config.Theme.text_secondary else config.Theme.text_muted,
+                );
+            }
+        }
+
+        // Draw crisp 1px split dividers & register drag handles
+        if (count > 1) {
+            for (0..count - 1) |di| {
+                const hit_r = m.dividers[di];
+                const hov = hit_r.contains(mouse_x, mouse_y);
+                const line_col = if (hov) config.Theme.pane_focus_bar else config.Theme.pane_divider;
+                if (tab.split_dir == .horizontal) {
+                    const cx = @floor(hit_r.x + hit_r.w * 0.5);
+                    self.fillRect(.{ .x = cx, .y = 0, .w = @max(1.0, @round(1.0 * s)), .h = m.term_rect.h }, line_col);
+                } else {
+                    const cy = @floor(hit_r.y + hit_r.h * 0.5);
+                    self.fillRect(.{ .x = m.term_rect.x, .y = cy, .w = m.term_rect.w, .h = @max(1.0, @round(1.0 * s)) }, line_col);
+                }
+                self.pushHit(hit_r, .split_divider, di, 0);
+            }
+        }
+    }
+
+    fn renderSinglePane(
+        self: *Renderer,
+        slot: *PaneRenderSlot,
+        ws: *workspace_mod.Workspace,
+        sess: *session_mod.Session,
+        pl: PaneLayout,
+        m: LayoutMetrics,
+        is_focused: bool,
+        is_split: bool,
+        now_ms: i64,
+    ) void {
+        const io = ws.io;
+        const s = m.dpi_scale;
+
+        if (slot.session_id != sess.id) {
+            slot.state.deinit(self.gpa);
+            slot.state = .empty;
+            slot.session_id = sess.id;
+        }
+
+        var update_ok = true;
+        self.kitty_placements.clearRetainingCapacity();
+        {
+            sess.mutex.lockUncancelable(io);
+            defer sess.mutex.unlock(io);
+            slot.state.beginUpdate(self.gpa, &sess.terminal) catch {
+                update_ok = false;
+            };
+            if (update_ok) {
+                var pit = slot.state.imagePlacementIterator();
+                while (pit.next()) |placement| {
+                    self.kitty_placements.append(self.gpa, placement) catch break;
+                    self.ensureKittyTexture(sess, placement);
+                }
+            }
+        }
+        if (!update_ok) return;
+        slot.state.endUpdate();
+        sess.dirty.store(false, .release);
+
+        if (self.kitty_placements.items.len > 1) {
+            std.mem.sort(ghostty_vt.RenderState.ImagePlacement, self.kitty_placements.items, {}, struct {
+                fn lessThan(_: void, a: ghostty_vt.RenderState.ImagePlacement, b: ghostty_vt.RenderState.ImagePlacement) bool {
+                    return a.z < b.z;
+                }
+            }.lessThan);
+        }
+
+        const clip = pl.rect.toClipSDL();
+        _ = sdl.SDL_SetRenderClipRect(self.sdl_renderer, &clip);
+        defer _ = sdl.SDL_SetRenderClipRect(self.sdl_renderer, null);
+
+        // Very faint tint on unfocused split panes for instant focus readability
+        if (is_split and !is_focused) {
+            self.fillRect(pl.rect, .{ .r = 0, .g = 0, .b = 0, .a = 28 });
+        }
+
+        if (self.kitty_placements.items.len > 0) {
+            self.drawKittyLayer(sess.id, pl, m, .below_background);
+        }
+
+        const term_px: u16 = self.cached_term_px;
+        const rows_slice = slot.state.row_data.slice();
+        const row_cells_list = rows_slice.items(.cells);
+        const num_rows: usize = @min(slot.state.rows, rows_slice.len);
+        const num_cols: usize = slot.state.cols;
+        const palette = &slot.state.colors.palette;
+        const def_fg = rgbToRgba(slot.state.colors.foreground);
+        const def_bg = rgbToRgba(slot.state.colors.background);
+
+        self.glyph_verts.clearRetainingCapacity();
+        self.glyph_indices.clearRetainingCapacity();
+
+        var sel_r0 = sess.sel_start_row;
+        var sel_c0 = sess.sel_start_col;
+        var sel_r1 = sess.sel_end_row;
+        var sel_c1 = sess.sel_end_col;
+        if (sel_r0 > sel_r1 or (sel_r0 == sel_r1 and sel_c0 > sel_c1)) {
+            std.mem.swap(i32, &sel_r0, &sel_r1);
+            std.mem.swap(i32, &sel_c0, &sel_c1);
+        }
+
+        var y: usize = 0;
+        while (y < num_rows) : (y += 1) {
+            const row_y = pl.grid_rect.y + @as(f32, @floatFromInt(y)) * m.cell_h;
+            const cells_slice = row_cells_list[y].slice();
+            const raw_cells = cells_slice.items(.raw);
+            const styles = cells_slice.items(.style);
+            const col_count = @min(num_cols, raw_cells.len);
+
+            // Pass A: Pure cell backgrounds + selection (NO block chrome, 100% pure lines!)
+            var x: usize = 0;
+            while (x < col_count) : (x += 1) {
+                const raw = raw_cells[x];
+                const style = if (raw.style_id != 0) styles[x] else ghostty_vt.Style{};
+
+                var bg_opt: ?config.RGBA = null;
+                if (style.bg(&raw, palette)) |bg_rgb| {
+                    bg_opt = rgbToRgba(bg_rgb);
+                }
+                if (style.flags.inverse) {
+                    bg_opt = resolveFg(style, palette, def_fg);
+                }
+
+                if (bg_opt) |bg| {
+                    if (bg.r != def_bg.r or bg.g != def_bg.g or bg.b != def_bg.b) {
+                        const cell_x = pl.grid_rect.x + @as(f32, @floatFromInt(x)) * m.cell_w;
+                        const span: f32 = if (raw.wide == .wide) 2.0 else 1.0;
+                        self.fillRect(.{ .x = cell_x, .y = row_y, .w = m.cell_w * span + 0.5, .h = m.cell_h + 0.5 }, bg);
+                    }
+                }
+
+                if (sess.sel_active) {
+                    const iy: i32 = @intCast(y);
+                    const ix: i32 = @intCast(x);
+                    const in_sel = (iy > sel_r0 and iy < sel_r1) or
+                        (iy == sel_r0 and iy == sel_r1 and ix >= sel_c0 and ix <= sel_c1) or
+                        (iy == sel_r0 and iy < sel_r1 and ix >= sel_c0) or
+                        (iy == sel_r1 and iy > sel_r0 and ix <= sel_c1);
+                    if (in_sel) {
+                        self.fillRect(.{
+                            .x = pl.grid_rect.x + @as(f32, @floatFromInt(x)) * m.cell_w,
+                            .y = row_y,
+                            .w = m.cell_w + 0.5,
+                            .h = m.cell_h + 0.5,
+                        }, config.Theme.selection_bg);
+                    }
+                }
+            }
+
+            // Pass B: Batched text glyphs + gapless Unicode Block Elements
+            x = 0;
+            while (x < col_count) : (x += 1) {
+                const raw = raw_cells[x];
+                if (raw.wide == .spacer_tail or raw.wide == .spacer_head) continue;
+                if (raw.content_tag != .codepoint and raw.content_tag != .codepoint_grapheme) continue;
+
+                const cp = raw.content.codepoint.data;
+                if (cp == 0 or cp == ' ') continue;
+
+                const style = if (raw.style_id != 0) styles[x] else ghostty_vt.Style{};
+                if (style.flags.invisible) continue;
+
+                var fg = if (style.flags.inverse)
+                    if (style.bg(&raw, palette)) |bg_rgb| rgbToRgba(bg_rgb) else def_bg
+                else
+                    resolveFg(style, palette, def_fg);
+
+                if (style.flags.faint) fg.a = 155;
+
+                const cell_x = pl.grid_rect.x + @as(f32, @floatFromInt(x)) * m.cell_w;
+                const baseline_y = row_y + m.ascender + @round((m.cell_h - (m.ascender + self.term_metrics.descender)) * 0.5);
+
+                if (cp >= 0x2580 and cp <= 0x259F) {
+                    if (self.drawBlockElement(cp, cell_x, row_y, m.cell_w, m.cell_h, fg)) continue;
+                }
+
+                if (self.atlas.getGlyph(cp, term_px, style.flags.bold)) |g| {
+                    if (g.has_pixels) {
+                        self.pushGlyphQuad(@round(cell_x + g.bearing_x), @round(baseline_y - g.bearing_y), g.w, g.h, g.tu0, g.tv0, g.tu1, g.tv1, fg);
+                    }
+                }
+
+                if (style.flags.underline != .none) {
+                    const span: f32 = if (raw.wide == .wide) 2.0 else 1.0;
+                    self.fillRect(.{ .x = cell_x, .y = baseline_y + 2.0 * s, .w = m.cell_w * span, .h = @max(1.0, @round(1.0 * s)) }, fg);
+                }
+                if (style.flags.strikethrough) {
+                    const span: f32 = if (raw.wide == .wide) 2.0 else 1.0;
+                    self.fillRect(.{ .x = cell_x, .y = row_y + m.cell_h * 0.5, .w = m.cell_w * span, .h = @max(1.0, @round(1.0 * s)) }, fg);
+                }
+            }
+        }
+
+        if (self.kitty_placements.items.len > 0) {
+            self.drawKittyLayer(sess.id, pl, m, .below_text);
+        }
+
+        self.flushGlyphBatch();
+
+        if (self.kitty_placements.items.len > 0) {
+            self.drawKittyLayer(sess.id, pl, m, .above_text);
+        }
+
+        // Cursor (solid/blinking in focused pane, hollow dim outline in unfocused split pane)
+        const cursor = slot.state.cursor;
+        if (cursor.visible) {
+            if (cursor.viewport) |vp| {
+                const cx = pl.grid_rect.x + @as(f32, @floatFromInt(vp.x)) * m.cell_w;
+                const cy = pl.grid_rect.y + @as(f32, @floatFromInt(vp.y)) * m.cell_h;
+                const cur_col = if (slot.state.colors.cursor) |c| rgbToRgba(c) else config.Theme.cursor_bg;
+                if (!is_focused) {
+                    self.drawBorder1px(.{ .x = cx, .y = cy, .w = m.cell_w, .h = m.cell_h }, cur_col.withAlpha(90));
+                } else {
+                    // Warp-style inline ghost text completion right at the prompt cursor!
+                    self.updateAndDrawInlineAutocomplete(ws, slot, sess, pl, m, vp.x, vp.y, cx, cy);
+
+                    const blink_on = !cursor.blinking or (@mod(@divTrunc(now_ms, 530), 2) == 0);
+                    if (blink_on) {
+                        switch (cursor.visual_style) {
+                            .bar => self.fillRect(.{ .x = cx, .y = cy + 1, .w = @max(2.0, @round(2.0 * s)), .h = m.cell_h - 2 }, cur_col),
+                            .underline => self.fillRect(.{ .x = cx, .y = cy + m.cell_h - @max(2.0, @round(2.0 * s)), .w = m.cell_w, .h = @max(2.0, @round(2.0 * s)) }, cur_col),
+                            .block, .block_hollow => self.fillRect(.{ .x = cx, .y = cy, .w = m.cell_w, .h = m.cell_h }, cur_col.withAlpha(140)),
+                        }
+                    }
+                }
+            }
+        } else if (is_focused) {
+            ws.ac_count = 0;
+            ws.ac_prefix_len = 0;
+        }
+    }
+
+    /// Reads the live typed input on the active shell prompt row directly from Ghostty's RenderState
+    /// (zero keystroke desync!), queries per-project + global history, and draws inline ghost text.
+    fn updateAndDrawInlineAutocomplete(
+        self: *Renderer,
+        ws: *workspace_mod.Workspace,
+        slot: *const PaneRenderSlot,
+        sess: *session_mod.Session,
+        pl: PaneLayout,
+        m: LayoutMetrics,
+        cur_x: u16,
+        cur_y: u16,
+        cursor_px_x: f32,
+        cursor_px_y: f32,
+    ) void {
+        if (slot.state.screen != .primary or ws.history_palette_open) {
+            ws.ac_count = 0;
+            ws.ac_prefix_len = 0;
+            return;
+        }
+
+        var at_prompt = false;
+        var cwd_buf: [512]u8 = undefined;
+        var cwd_len: usize = 0;
+        {
+            sess.mutex.lockUncancelable(ws.io);
+            at_prompt = sess.at_prompt;
+            cwd_len = sess.cwd_len;
+            @memcpy(cwd_buf[0..cwd_len], sess.cwd[0..cwd_len]);
+            sess.mutex.unlock(ws.io);
+        }
+
+        if (!at_prompt) {
+            ws.ac_count = 0;
+            ws.ac_prefix_len = 0;
+            return;
+        }
+
+        const rows_slice = slot.state.row_data.slice();
+        if (cur_y >= rows_slice.len) {
+            ws.ac_count = 0;
+            ws.ac_prefix_len = 0;
+            return;
+        }
+
+        const cells_slice = rows_slice.items(.cells)[cur_y].slice();
+        const raw_cells = cells_slice.items(.raw);
+
+        // Extract characters marked as `.input` (after OSC 133;B) on the cursor row up to cursor.
+        var input_buf: [256]u8 = undefined;
+        var input_len: usize = 0;
+        var seen_input = false;
+        var any_non_space_after_cursor = false;
+
+        for (raw_cells, 0..) |raw, col| {
+            if (raw.semantic_content != .input) continue;
+            seen_input = true;
+            const cp: u21 = if (raw.content_tag == .codepoint or raw.content_tag == .codepoint_grapheme)
+                raw.content.codepoint.data
+            else
+                ' ';
+            const ch: u21 = if (cp == 0) ' ' else cp;
+            if (col >= cur_x) {
+                if (ch != ' ') any_non_space_after_cursor = true;
+                continue;
+            }
+            var utf8_tmp: [4]u8 = undefined;
+            const ulen = std.unicode.utf8Encode(ch, &utf8_tmp) catch 0;
+            if (input_len + ulen <= input_buf.len) {
+                @memcpy(input_buf[input_len .. input_len + ulen], utf8_tmp[0..ulen]);
+                input_len += ulen;
+            }
+        }
+
+        // Fallback for Windows ConPTY when PSReadLine repaints cells without semantic_content tags:
+        // scan row up to cursor for standard prompt delimiter (`> `, `$ `, `% `) ONLY while at_prompt.
+        if (!seen_input) {
+            var line_buf: [512]u8 = undefined;
+            var line_len: usize = 0;
+            for (raw_cells, 0..) |raw, col| {
+                const cp: u21 = if (raw.content_tag == .codepoint or raw.content_tag == .codepoint_grapheme)
+                    raw.content.codepoint.data
+                else
+                    ' ';
+                const ch: u21 = if (cp == 0) ' ' else cp;
+                if (col >= cur_x) {
+                    if (ch != ' ') any_non_space_after_cursor = true;
+                    continue;
+                }
+                var utf8_tmp: [4]u8 = undefined;
+                const ulen = std.unicode.utf8Encode(ch, &utf8_tmp) catch 0;
+                if (line_len + ulen <= line_buf.len) {
+                    @memcpy(line_buf[line_len .. line_len + ulen], utf8_tmp[0..ulen]);
+                    line_len += ulen;
+                }
+            }
+            const before_cur = line_buf[0..line_len];
+            var prompt_end: ?usize = null;
+            if (std.mem.lastIndexOf(u8, before_cur, "> ")) |pos| {
+                prompt_end = pos + 2;
+            } else if (std.mem.lastIndexOf(u8, before_cur, "$ ")) |pos| {
+                prompt_end = pos + 2;
+            } else if (std.mem.lastIndexOf(u8, before_cur, "% ")) |pos| {
+                prompt_end = pos + 2;
+            }
+            if (prompt_end) |pe| {
+                const slice = before_cur[pe..];
+                const n = @min(slice.len, input_buf.len);
+                @memcpy(input_buf[0..n], slice[0..n]);
+                input_len = n;
+                seen_input = true;
+            }
+        }
+
+        if (!seen_input) {
+            ws.ac_count = 0;
+            ws.ac_prefix_len = 0;
+            return;
+        }
+
+        // Preserve exact prefix up to cursor (including a typed trailing space like `git `),
+        // but ignore empty or whitespace-only prompts.
+        const raw_prefix = std.mem.trimStart(u8, input_buf[0..input_len], " \t");
+        if (std.mem.trim(u8, raw_prefix, " \t").len == 0) {
+            ws.ac_count = 0;
+            ws.ac_prefix_len = 0;
+            ws.ac_dismissed = false;
+            return;
+        }
+
+        // Reset dismissal if the user kept typing/editing a different prefix
+        const prev = ws.ac_prefix[0..ws.ac_prefix_len];
+        if (!std.mem.eql(u8, prev, raw_prefix)) {
+            ws.ac_dismissed = false;
+            ws.ac_selected_idx = 0;
+        }
+
+        @memcpy(ws.ac_prefix[0..raw_prefix.len], raw_prefix);
+        ws.ac_prefix_len = raw_prefix.len;
+        ws.ac_cursor_at_end = !any_non_space_after_cursor;
+
+        ws.ac_count = ws.history.query(raw_prefix, cwd_buf[0..cwd_len], true, false, &ws.ac_suggestions);
+        if (ws.ac_count == 0 or ws.ac_dismissed) return;
+        if (ws.ac_selected_idx >= ws.ac_count) ws.ac_selected_idx = 0;
+
+        self.ac_anchor_x = cursor_px_x;
+        self.ac_anchor_y = cursor_px_y + m.cell_h;
+        self.ac_pane_rect = pl.rect;
+
+        // Draw muted inline ghost completion right after the cursor when cursor is at end of typed line
+        const best = ws.ac_suggestions[ws.ac_selected_idx].cmd;
+        if (ws.ac_cursor_at_end and best.len > raw_prefix.len and std.ascii.eqlIgnoreCase(best[0..raw_prefix.len], raw_prefix)) {
+            const suffix = best[raw_prefix.len..];
+            const avail_w = (pl.grid_rect.x + pl.grid_rect.w) - cursor_px_x;
+            if (avail_w > m.cell_w) {
+                const ghost_col = config.RGBA{ .r = 96, .g = 104, .b = 122, .a = 215 };
+                const baseline_y = cursor_px_y + m.ascender + @round((m.cell_h - (m.ascender + self.term_metrics.descender)) * 0.5);
+                var gx = cursor_px_x;
+                var i: usize = 0;
+                self.glyph_verts.clearRetainingCapacity();
+                self.glyph_indices.clearRetainingCapacity();
+                while (i < suffix.len and gx + m.cell_w <= pl.grid_rect.x + pl.grid_rect.w) {
+                    const clen = std.unicode.utf8ByteSequenceLength(suffix[i]) catch 1;
+                    const end = @min(i + clen, suffix.len);
+                    const cp = std.unicode.utf8Decode(suffix[i..end]) catch '?';
+                    if (self.atlas.getGlyph(cp, self.cached_term_px, false)) |g| {
+                        if (g.has_pixels) {
+                            self.pushGlyphQuad(@round(gx + g.bearing_x), @round(baseline_y - g.bearing_y), g.w, g.h, g.tu0, g.tv0, g.tu1, g.tv1, ghost_col);
+                        }
+                    }
+                    gx += m.cell_w;
+                    i = end;
+                }
+                self.flushGlyphBatch();
+            }
+        }
+    }
+
+    fn renderSidebar(
+        self: *Renderer,
+        ws: *workspace_mod.Workspace,
+        m: LayoutMetrics,
+        mouse_x: f32,
+        mouse_y: f32,
+        now_ms: i64,
+    ) void {
+        const s = m.dpi_scale;
+        const sb = m.sidebar_rect;
+        const pad = 8.0 * s;
+
+        self.fillRect(sb, config.Theme.sidebar_bg);
+        self.fillRect(.{ .x = sb.x + sb.w - 1, .y = sb.y, .w = 1, .h = sb.h }, config.Theme.hairline);
+
+        const ui_px: u16 = @intFromFloat(@round(ws.cfg.ui_font_size * s));
+        const sm_px: u16 = @intFromFloat(@round((ws.cfg.ui_font_size - 1.5) * s));
+        const xs_px: u16 = @intFromFloat(@round((ws.cfg.ui_font_size - 2.5) * s));
+
+        // ---- Flat Linear Top Bar (no bulky bordered pills!) ----
+        const top_h = 34.0 * s;
+        self.fillRect(.{ .x = 0, .y = top_h - 1, .w = sb.w - 1, .h = 1 }, config.Theme.hairline);
+
+        const btn_sz = 24.0 * s;
+        const btn_y = (top_h - btn_sz) * 0.5;
+        const collapse_rect = Rect{ .x = sb.w - pad - btn_sz, .y = btn_y, .w = btn_sz, .h = btn_sz };
+        const new_btn_rect = Rect{ .x = collapse_rect.x - 4 * s - btn_sz, .y = btn_y, .w = btn_sz, .h = btn_sz };
+        const search_rect = Rect{ .x = pad, .y = 3 * s, .w = @max(60.0, new_btn_rect.x - 6 * s - pad), .h = top_h - 6 * s };
+
+        if (ws.search_focused) {
+            self.fillRect(.{ .x = search_rect.x, .y = top_h - 2 * s, .w = search_rect.w, .h = 2 * s }, config.Theme.pane_focus_bar);
+        }
+        self.pushHit(search_rect, .search_box, 0, 0);
+
+        const q = ws.searchSlice();
+        const search_text_y = search_rect.y + (search_rect.h - @as(f32, @floatFromInt(sm_px))) * 0.5 - 1;
+        if (q.len == 0) {
+            self.drawTextTruncated("Search tabs...", search_rect.x + 4 * s, search_text_y, search_rect.w - 8 * s, sm_px, false, config.Theme.text_muted);
+        } else {
+            self.drawTextTruncated(q, search_rect.x + 4 * s, search_text_y, search_rect.w - 22 * s, sm_px, false, config.Theme.text_primary);
+            const clear_r = Rect{ .x = search_rect.x + search_rect.w - 18 * s, .y = search_rect.y + 4 * s, .w = 16 * s, .h = search_rect.h - 8 * s };
+            self.drawTextCentered("x", clear_r, xs_px, true, config.Theme.text_secondary);
+            self.pushHit(clear_r, .search_clear, 0, 0);
+        }
+
+        if (ws.search_focused and @mod(@divTrunc(now_ms, 500), 2) == 0) {
+            const tw = self.atlas.measureTextWidth(q, sm_px, false);
+            const cx = @min(search_rect.x + 4 * s + tw + 1, search_rect.x + search_rect.w - 18 * s);
+            self.fillRect(.{ .x = cx, .y = search_rect.y + 5 * s, .w = @max(1.5, 1.5 * s), .h = search_rect.h - 10 * s }, config.Theme.text_primary);
+        }
+
+        const new_hov = new_btn_rect.contains(mouse_x, mouse_y);
+        if (new_hov) self.drawRoundedRect(new_btn_rect, 3 * s, config.Theme.hairline_strong);
+        self.drawTextCentered("+", new_btn_rect, ui_px + 2, true, if (new_hov) config.Theme.text_primary else config.Theme.text_secondary);
+        self.pushHit(new_btn_rect, .new_tab_btn, 0, 0);
+
+        const col_hov = collapse_rect.contains(mouse_x, mouse_y);
+        if (col_hov) self.drawRoundedRect(collapse_rect, 3 * s, config.Theme.hairline_strong);
+        self.drawTextCentered("<", collapse_rect, sm_px, true, if (col_hov) config.Theme.text_primary else config.Theme.text_muted);
+        self.pushHit(collapse_rect, .collapse_sidebar_btn, 0, 0);
+
+        // ---- Scrollable Linear Project Groups & High-Density Tab Rows ----
+        const list_top = top_h + 6.0 * s;
+        const list_clip = Rect{ .x = 0, .y = list_top, .w = sb.w - 1, .h = @max(10.0, sb.h - list_top - 4 * s) };
+        self.sidebar_list_rect = list_clip;
+
+        // Pre-clamp scroll BEFORE laying out rows so there is ZERO 1-frame bounce/jump!
+        ws.sidebar_scroll_y = std.math.clamp(ws.sidebar_scroll_y, 0.0, self.sidebar_max_scroll);
+
+        const sdl_clip = list_clip.toClipSDL();
+        _ = sdl.SDL_SetRenderClipRect(self.sdl_renderer, &sdl_clip);
+        defer _ = sdl.SDL_SetRenderClipRect(self.sdl_renderer, null);
+
+        var cur_y = list_top - ws.sidebar_scroll_y;
+        const scrollbar_reserve = if (self.sidebar_max_scroll > 0.5) 7.0 * s else 0.0;
+        const inner_w = sb.w - pad * 2.0 - scrollbar_reserve;
+
+        var new_hovered_tab_id: u64 = 0;
+        var drop_indicator_y: ?f32 = null;
+        var active_row_top_content: ?f32 = null;
+        var active_row_bot_content: ?f32 = null;
+
+        if (ws.dragging_tab_id != 0) {
+            ws.drag_drop_target_tab_id = 0;
+            ws.drag_drop_target_group_id = 0;
+        }
+
+        for (ws.groups.items) |group| {
+            var match_count: usize = 0;
+            for (ws.tabs.items) |tab| {
+                if (tab.group_id == group.id and ws.matchesSearch(tab)) match_count += 1;
+            }
+            if (match_count == 0) continue;
+
+            const gpal = group.color.palette();
+
+            // Linear Group Header Bar (`■ ~\projects\my-app\...  +`)
+            const hdr_h = 20.0 * s;
+            const hdr_rect = Rect{ .x = pad, .y = cur_y, .w = inner_w, .h = hdr_h };
+
+            var short_buf: [512]u8 = undefined;
+            const short_path = git_info.shortenHome(group.pathSlice(), ws.home_dir, &short_buf);
+
+            const sw_r = Rect{ .x = hdr_rect.x + 2 * s, .y = hdr_rect.y + 6 * s, .w = 8 * s, .h = 8 * s };
+            self.drawRoundedRect(sw_r, 2 * s, gpal.accent);
+            self.pushClippedHit(.{ .x = hdr_rect.x, .y = hdr_rect.y, .w = 14 * s, .h = hdr_h }, list_clip, .group_color_swatch, group.id, 0);
+
+            const grp_plus = Rect{ .x = hdr_rect.x + hdr_rect.w - 16 * s, .y = hdr_rect.y + 2 * s, .w = 16 * s, .h = 16 * s };
+            const grp_plus_hov = list_clip.contains(mouse_x, mouse_y) and grp_plus.contains(mouse_x, mouse_y);
+            if (grp_plus_hov) self.drawRoundedRect(grp_plus, 2 * s, config.Theme.hairline_strong);
+            self.drawTextCentered("+", grp_plus, sm_px, true, if (grp_plus_hov) config.Theme.text_primary else config.Theme.text_muted);
+
+            const label_x = sw_r.x + sw_r.w + 6 * s;
+            const label_w = @max(20.0, grp_plus.x - label_x - 4 * s);
+            self.drawPathTruncated(short_path, label_x, hdr_rect.y + 3 * s, label_w, xs_px, config.Theme.text_path);
+            self.pushClippedHit(.{ .x = label_x, .y = hdr_rect.y, .w = label_w, .h = hdr_h }, list_clip, .group_header, group.id, 0);
+            self.pushClippedHit(grp_plus, list_clip, .group_new_tab, group.id, 0);
+
+            cur_y += hdr_h + 2 * s;
+
+            if (group.collapsed) {
+                cur_y += 6 * s;
+                continue;
+            }
+
+            const row_h = 38.0 * s;
+            const group_box_h = @as(f32, @floatFromInt(match_count)) * row_h;
+            const group_box = Rect{ .x = pad, .y = cur_y, .w = inner_w, .h = group_box_h };
+            self.drawRoundedRect(group_box, 3.0 * s, gpal.group_bg);
+
+            var row_y = cur_y;
+            var visible_idx: usize = 0;
+            var active_row_border_rect: ?Rect = null;
+            var active_row_border_col: config.RGBA = config.Theme.hairline_strong;
+            for (ws.tabs.items) |tab| {
+                if (tab.group_id != group.id or !ws.matchesSearch(tab)) continue;
+
+                const row_rect = Rect{ .x = group_box.x, .y = row_y, .w = group_box.w, .h = row_h };
+                const tcol = ws.effectiveColor(tab);
+                const tpal = tcol.palette();
+
+                const is_active = (tab.id == ws.active_tab_id);
+                if (is_active) {
+                    active_row_top_content = (row_y + ws.sidebar_scroll_y) - list_top;
+                    active_row_bot_content = active_row_top_content.? + row_h;
+                }
+                const is_dragged = (tab.id == ws.dragging_tab_id);
+                const is_hovered = list_clip.contains(mouse_x, mouse_y) and row_rect.contains(mouse_x, mouse_y);
+                if (is_hovered) new_hovered_tab_id = tab.id;
+
+                if (ws.dragging_tab_id != 0 and is_hovered and !is_dragged) {
+                    const mid_y = row_rect.y + row_rect.h * 0.5;
+                    ws.drag_drop_target_tab_id = tab.id;
+                    ws.drag_drop_target_group_id = group.id;
+                    ws.drag_drop_after = (mouse_y >= mid_y);
+                    drop_indicator_y = if (ws.drag_drop_after) row_rect.y + row_rect.h else row_rect.y;
+                }
+
+                const row_bg = if (is_active)
+                    tpal.row_active
+                else if (is_hovered)
+                    tpal.row_hover
+                else if (tab.color_override != null)
+                    tpal.row_bg
+                else
+                    gpal.row_bg;
+
+                self.fillRect(row_rect, if (is_dragged) row_bg.withAlpha(110) else row_bg);
+
+                if (visible_idx > 0) {
+                    self.fillRect(.{ .x = row_rect.x + 1, .y = row_rect.y, .w = row_rect.w - 2, .h = 1 }, gpal.divider);
+                }
+
+                if (is_active) {
+                    active_row_border_rect = row_rect;
+                    active_row_border_col = tpal.border_active;
+                }
+
+                var name_buf: [128]u8 = undefined;
+                const display_name = tab.displayName(ws.io, &name_buf);
+                var branch_buf: [96]u8 = undefined;
+                var branch_len: usize = 0;
+                var is_claude = false;
+                var unread = false;
+                var status: session_mod.TaskStatus = .idle;
+                for (tab.panes.items, 0..) |p, pi| {
+                    p.mutex.lockUncancelable(ws.io);
+                    if (pi == tab.active_pane_idx) {
+                        const br = p.git.branchSlice();
+                        branch_len = @min(br.len, branch_buf.len);
+                        @memcpy(branch_buf[0..branch_len], br[0..branch_len]);
+                    }
+                    if (p.is_claude) is_claude = true;
+                    if (p.unread) unread = true;
+                    if (p.status == .waiting_input) {
+                        status = .waiting_input;
+                    } else if (p.status == .done and status != .waiting_input) {
+                        status = .done;
+                    } else if (p.status == .running and status == .idle) {
+                        status = .running;
+                    }
+                    p.mutex.unlock(ws.io);
+                }
+
+                const icon_sz = 20.0 * s;
+                const icon_rect = Rect{
+                    .x = row_rect.x + 8 * s,
+                    .y = row_rect.y + (row_h - icon_sz) * 0.5,
+                    .w = icon_sz,
+                    .h = icon_sz,
+                };
+                if (is_claude) {
+                    self.drawRoundedRect(icon_rect, 3 * s, config.Theme.claude_accent);
+                    self.drawTextCentered("*", icon_rect, ui_px, true, config.Theme.app_bg);
+                } else {
+                    self.drawRoundedRect(icon_rect, 3 * s, config.Theme.app_bg.withAlpha(170));
+                    self.drawTextCentered(">_", icon_rect, xs_px, true, config.Theme.text_secondary);
+                }
+
+                if (status == .done or status == .running or status == .waiting_input) {
+                    const bsz = 6.0 * s;
+                    const badge = Rect{ .x = icon_rect.x + icon_sz - bsz + 2 * s, .y = icon_rect.y + icon_sz - bsz + 2 * s, .w = bsz, .h = bsz };
+                    const bcol = switch (status) {
+                        .done => config.Theme.status_done_fg,
+                        .running => config.Theme.status_run_fg,
+                        .waiting_input => config.Theme.status_wait_fg,
+                        else => config.Theme.text_muted,
+                    };
+                    self.fillRect(badge, bcol);
+                }
+
+                const close_rect = Rect{ .x = row_rect.x + row_rect.w - 19 * s, .y = row_rect.y + (row_h - 16 * s) * 0.5, .w = 16 * s, .h = 16 * s };
+                const col_btn_rect = Rect{ .x = close_rect.x - 16 * s, .y = close_rect.y, .w = 15 * s, .h = 16 * s };
+                const tag_btn_rect = Rect{ .x = col_btn_rect.x - 16 * s, .y = close_rect.y, .w = 15 * s, .h = 16 * s };
+
+                const text_x = icon_rect.x + icon_sz + 7 * s;
+                const right_limit = if (is_hovered and ws.dragging_tab_id == 0) tag_btn_rect.x - 4 * s else row_rect.x + row_rect.w - 14 * s;
+                var line1_w = @max(24.0, right_limit - text_x);
+
+                if (tab.panes.items.len > 1 and !is_hovered) {
+                    var sp_buf: [8]u8 = undefined;
+                    const sp_lbl = std.fmt.bufPrint(&sp_buf, "{d}P", .{tab.panes.items.len}) catch "2P";
+                    const sp_w = self.atlas.measureTextWidth(sp_lbl, xs_px, true) + 6 * s;
+                    const sp_r = Rect{ .x = right_limit - sp_w, .y = row_rect.y + 4 * s, .w = sp_w, .h = 14 * s };
+                    self.drawRoundedRect(sp_r, 2 * s, tpal.tag_bg);
+                    self.drawTextCentered(sp_lbl, sp_r, xs_px, true, tpal.accent);
+                    line1_w = @max(20.0, sp_r.x - text_x - 4 * s);
+                }
+
+                const tag_txt = tab.tagSlice();
+                if (ws.edit_tab_id == tab.id and ws.edit_mode == .edit_tag) {
+                    const er = Rect{ .x = text_x - 2 * s, .y = row_rect.y + 3 * s, .w = line1_w + 4 * s, .h = 17 * s };
+                    self.fillRect(er, config.Theme.app_bg);
+                    self.drawBorder1px(er, config.Theme.pane_focus_bar);
+                    var pbuf: [112]u8 = undefined;
+                    const pstr = std.fmt.bufPrint(&pbuf, "#{s}", .{ws.edit_buf[0..ws.edit_len]}) catch "#";
+                    self.drawTextTruncated(pstr, text_x + 1 * s, row_rect.y + 5 * s, line1_w, xs_px, true, tpal.accent);
+                } else if (ws.edit_tab_id == tab.id and ws.edit_mode == .rename_tab) {
+                    const er = Rect{ .x = text_x - 2 * s, .y = row_rect.y + 3 * s, .w = line1_w + 4 * s, .h = 17 * s };
+                    self.fillRect(er, config.Theme.app_bg);
+                    self.drawBorder1px(er, config.Theme.pane_focus_bar);
+                    self.drawTextTruncated(ws.edit_buf[0..ws.edit_len], text_x + 1 * s, row_rect.y + 5 * s, line1_w, sm_px, false, config.Theme.text_primary);
+                } else {
+                    if (tag_txt.len > 0 and !is_hovered) {
+                        const tw = @min(62 * s, self.atlas.measureTextWidth(tag_txt, xs_px, true) + 8 * s);
+                        const tag_r = Rect{ .x = text_x + line1_w - tw, .y = row_rect.y + 4 * s, .w = tw, .h = 14 * s };
+                        self.drawRoundedRect(tag_r, 2 * s, tpal.tag_bg);
+                        self.drawTextCentered(tag_txt, tag_r, xs_px, true, tpal.accent);
+                        line1_w = @max(18.0, tag_r.x - text_x - 4 * s);
+                    }
+                    self.drawTextTruncated(
+                        display_name,
+                        text_x,
+                        row_rect.y + 4 * s,
+                        line1_w,
+                        sm_px,
+                        is_active,
+                        if (is_active) config.Theme.text_primary else config.Theme.text_secondary,
+                    );
+                }
+
+                const line2_w = @max(24.0, right_limit - text_x);
+                if (branch_len > 0) {
+                    var br_line: [110]u8 = undefined;
+                    const br_str = std.fmt.bufPrint(&br_line, "\xee\x82\xa0 {s}", .{branch_buf[0..branch_len]}) catch branch_buf[0..branch_len];
+                    self.drawTextTruncated(br_str, text_x, row_rect.y + 21 * s, line2_w, xs_px, false, config.Theme.text_muted);
+                } else {
+                    const status_hint = switch (status) {
+                        .running => "running",
+                        .done => "done",
+                        .waiting_input => "waiting",
+                        .exited => "exited",
+                        .idle => if (tab.panes.items.len > 1) "split" else "shell",
+                    };
+                    self.drawTextTruncated(status_hint, text_x, row_rect.y + 21 * s, line2_w, xs_px, false, config.Theme.text_muted);
+                }
+
+                self.pushClippedHit(row_rect, list_clip, .tab_row, tab.id, group.id);
+
+                if (is_hovered and ws.dragging_tab_id == 0) {
+                    const tag_hov = tag_btn_rect.contains(mouse_x, mouse_y);
+                    if (tag_hov) self.fillRect(tag_btn_rect, config.Theme.hairline_strong);
+                    self.drawTextCentered("#", tag_btn_rect, xs_px, true, if (tag_hov) config.Theme.text_primary else config.Theme.text_muted);
+                    self.pushClippedHit(tag_btn_rect, list_clip, .tab_tag_btn, tab.id, 0);
+
+                    const col_hov_btn = col_btn_rect.contains(mouse_x, mouse_y);
+                    if (col_hov_btn) self.fillRect(col_btn_rect, config.Theme.hairline_strong);
+                    const mini_sw = Rect{ .x = col_btn_rect.x + 4 * s, .y = col_btn_rect.y + 4 * s, .w = 7 * s, .h = 7 * s };
+                    self.fillRect(mini_sw, tpal.accent);
+                    self.pushClippedHit(col_btn_rect, list_clip, .tab_color_btn, tab.id, 0);
+
+                    const x_hov = close_rect.contains(mouse_x, mouse_y);
+                    if (x_hov) self.fillRect(close_rect, config.Theme.hairline_strong);
+                    self.drawTextCentered("x", close_rect, xs_px, true, if (x_hov) config.Theme.text_primary else config.Theme.text_muted);
+                    self.pushClippedHit(close_rect, list_clip, .tab_close, tab.id, 0);
+                } else if (unread) {
+                    const dot = Rect{ .x = row_rect.x + row_rect.w - 10 * s, .y = row_rect.y + (row_h - 6 * s) * 0.5, .w = 6 * s, .h = 6 * s };
+                    self.drawCircle(dot, config.Theme.unread_dot);
+                }
+
+                row_y += row_h;
+                visible_idx += 1;
+            }
+
+            self.drawBorder1px(group_box, gpal.divider);
+            if (active_row_border_rect) |ar| {
+                self.drawBorder1px(ar, active_row_border_col);
+            }
+            cur_y += group_box_h + 9 * s;
+        }
+
+        if (drop_indicator_y) |iy| {
+            self.fillRect(.{ .x = pad, .y = iy - 1.0 * s, .w = inner_w, .h = @max(2.0, @round(2.0 * s)) }, config.Theme.drag_insert_line);
+        }
+
+        self.sidebar_content_h = @max(0.0, (cur_y + ws.sidebar_scroll_y) - list_top);
+        self.sidebar_max_scroll = @max(0.0, self.sidebar_content_h - list_clip.h);
+
+        // Smoothly bring newly selected tab into view if requested
+        if (ws.ensure_active_tab_visible) {
+            ws.ensure_active_tab_visible = false;
+            if (active_row_top_content) |top_c| {
+                const bot_c = active_row_bot_content.?;
+                if (top_c < ws.sidebar_scroll_y) {
+                    ws.sidebar_scroll_y = @max(0.0, top_c - 8 * s);
+                } else if (bot_c > ws.sidebar_scroll_y + list_clip.h) {
+                    ws.sidebar_scroll_y = @min(self.sidebar_max_scroll, bot_c - list_clip.h + 8 * s);
+                }
+            }
+        }
+        ws.sidebar_scroll_y = std.math.clamp(ws.sidebar_scroll_y, 0.0, self.sidebar_max_scroll);
+
+        // Slim 3px linear scrollbar thumb (draggable!) whenever content overflows
+        if (self.sidebar_max_scroll > 0.5) {
+            const track = Rect{
+                .x = sb.w - 6 * s,
+                .y = list_clip.y + 2 * s,
+                .w = 5 * s,
+                .h = @max(16.0, list_clip.h - 4 * s),
+            };
+            const visible_ratio = std.math.clamp(list_clip.h / self.sidebar_content_h, 0.08, 1.0);
+            const thumb_h = @max(22 * s, track.h * visible_ratio);
+            const scroll_ratio = ws.sidebar_scroll_y / self.sidebar_max_scroll;
+            const thumb_y = track.y + (track.h - thumb_h) * scroll_ratio;
+            const thumb = Rect{ .x = sb.w - 4.5 * s, .y = thumb_y, .w = 3 * s, .h = thumb_h };
+            const sb_hov = track.contains(mouse_x, mouse_y);
+            self.fillRect(thumb, if (sb_hov) config.Theme.text_secondary else config.Theme.hairline_strong);
+            self.pushHit(track, .sidebar_scrollbar, 0, 0);
+        }
+
+        if (new_hovered_tab_id != ws.hovered_tab_id) {
+            ws.hovered_tab_id = new_hovered_tab_id;
+            ws.hover_start_ms = now_ms;
+        }
+    }
+
+    fn renderAutocompleteDropdown(
+        self: *Renderer,
+        ws: *workspace_mod.Workspace,
+        m: LayoutMetrics,
+        mouse_x: f32,
+        mouse_y: f32,
+    ) void {
+        const s = m.dpi_scale;
+        const sm_px: u16 = @intFromFloat(@round((ws.cfg.ui_font_size - 1.0) * s));
+        const xs_px: u16 = @intFromFloat(@round((ws.cfg.ui_font_size - 2.5) * s));
+
+        const row_h = 24.0 * s;
+        const foot_h = 18.0 * s;
+        const box_w = @min(440.0 * s, @max(220.0 * s, self.ac_pane_rect.w - 24 * s));
+        const box_h = @as(f32, @floatFromInt(ws.ac_count)) * row_h + foot_h + 6 * s;
+
+        // Place below cursor if space, otherwise flip cleanly above cursor
+        const min_x = self.ac_pane_rect.x + 8 * s;
+        const max_x = @max(min_x, self.ac_pane_rect.x + self.ac_pane_rect.w - box_w - 8 * s);
+        const bx = std.math.clamp(self.ac_anchor_x - 24 * s, min_x, max_x);
+        const by = if (self.ac_anchor_y + box_h + 6 * s <= m.term_rect.h)
+            self.ac_anchor_y + 3 * s
+        else
+            @max(8 * s, self.ac_anchor_y - m.cell_h - box_h - 3 * s);
+
+        const box = Rect{ .x = bx, .y = by, .w = box_w, .h = box_h };
+        self.fillRect(.{ .x = box.x + 2 * s, .y = box.y + 3 * s, .w = box.w, .h = box.h }, .{ .r = 0, .g = 0, .b = 0, .a = 150 });
+        self.fillRect(box, config.Theme.popover_bg);
+        self.drawBorder1px(box, config.Theme.popover_border);
+
+        var ry = box.y + 3 * s;
+        for (0..ws.ac_count) |i| {
+            const sug = ws.ac_suggestions[i];
+            const rr = Rect{ .x = box.x + 3 * s, .y = ry, .w = box.w - 6 * s, .h = row_h };
+            const is_sel = (i == ws.ac_selected_idx);
+            const is_hov = rr.contains(mouse_x, mouse_y);
+
+            if (is_sel) {
+                self.fillRect(rr, config.GroupColor.cobalt.palette().row_active);
+                self.drawBorder1px(rr, config.GroupColor.cobalt.palette().border_active);
+            } else if (is_hov) {
+                self.fillRect(rr, config.Theme.hairline);
+            }
+
+            var text_max_w = rr.w - 16 * s;
+            if (sug.from_same_project) {
+                const bw = 38.0 * s;
+                const br = Rect{ .x = rr.x + rr.w - bw - 6 * s, .y = rr.y + 4 * s, .w = bw, .h = row_h - 8 * s };
+                self.drawRoundedRect(br, 2 * s, config.Theme.status_done_bg);
+                self.drawTextCentered("proj", br, xs_px, true, config.Theme.status_done_fg);
+                text_max_w = @max(40.0, br.x - (rr.x + 8 * s) - 6 * s);
+            }
+
+            self.drawTextTruncated(
+                sug.cmd,
+                rr.x + 8 * s,
+                rr.y + 5 * s,
+                text_max_w,
+                sm_px,
+                is_sel,
+                if (is_sel) config.Theme.text_primary else config.Theme.text_secondary,
+            );
+            self.pushHit(rr, .ac_item, i, 0);
+            ry += row_h;
+        }
+
+        // Crisp footer hint strip
+        self.fillRect(.{ .x = box.x + 1, .y = ry + 1, .w = box.w - 2, .h = 1 }, config.Theme.hairline);
+        self.drawTextTruncated(
+            "Right/Click accept  |  Alt+Up/Down pick  |  Ctrl+R history  |  Esc hide",
+            box.x + 8 * s,
+            ry + 4 * s,
+            box.w - 16 * s,
+            xs_px,
+            false,
+            config.Theme.text_muted,
+        );
+    }
+
+    fn renderHistoryPalette(
+        self: *Renderer,
+        ws: *workspace_mod.Workspace,
+        m: LayoutMetrics,
+        mouse_x: f32,
+        mouse_y: f32,
+        now_ms: i64,
+    ) void {
+        const s = m.dpi_scale;
+        const sm_px: u16 = @intFromFloat(@round((ws.cfg.ui_font_size - 0.5) * s));
+        const xs_px: u16 = @intFromFloat(@round((ws.cfg.ui_font_size - 2.0) * s));
+
+        const pal_w = @min(560.0 * s, m.term_rect.w - 32 * s);
+        const row_h = 26.0 * s;
+        const max_rows = @max(@as(usize, 1), ws.history_count);
+        const head_h = 34.0 * s;
+        const foot_h = 22.0 * s;
+        const pal_h = head_h + @as(f32, @floatFromInt(max_rows)) * row_h + foot_h + 8 * s;
+
+        const px = m.term_rect.x + (m.term_rect.w - pal_w) * 0.5;
+        const py = @max(18 * s, (m.term_rect.h - pal_h) * 0.28);
+        const box = Rect{ .x = px, .y = py, .w = pal_w, .h = pal_h };
+        self.hist_palette_rect = box;
+
+        self.fillRect(.{ .x = box.x + 3 * s, .y = box.y + 5 * s, .w = box.w, .h = box.h }, .{ .r = 0, .g = 0, .b = 0, .a = 165 });
+        self.fillRect(box, config.Theme.popover_bg);
+        self.drawBorder1px(box, config.Theme.pane_focus_bar);
+
+        // Input header + scope toggle chip ([This project] / [All history])
+        const scope_lbl = if (ws.history_project_only) "This project" else "All history";
+        const scope_w = self.atlas.measureTextWidth(scope_lbl, xs_px, true) + 14 * s;
+        const scope_r = Rect{ .x = box.x + box.w - scope_w - 8 * s, .y = box.y + 7 * s, .w = scope_w, .h = 20 * s };
+        const scope_hov = scope_r.contains(mouse_x, mouse_y);
+        self.drawRoundedRect(
+            scope_r,
+            2 * s,
+            if (ws.history_project_only) config.Theme.status_done_bg else if (scope_hov) config.Theme.hairline_strong else config.Theme.hairline,
+        );
+        self.drawTextCentered(
+            scope_lbl,
+            scope_r,
+            xs_px,
+            true,
+            if (ws.history_project_only) config.Theme.status_done_fg else config.Theme.text_secondary,
+        );
+        self.pushHit(scope_r, .hist_scope_toggle, 0, 0);
+
+        const q = ws.history_query[0..ws.history_query_len];
+        const qx = box.x + 10 * s;
+        const qy = box.y + 10 * s;
+        const qw = @max(40.0, scope_r.x - qx - 8 * s);
+        if (q.len == 0) {
+            self.drawTextTruncated("Search command history...", qx, qy, qw, sm_px, false, config.Theme.text_muted);
+        } else {
+            self.drawTextTruncated(q, qx, qy, qw, sm_px, false, config.Theme.text_primary);
+        }
+        if (@mod(@divTrunc(now_ms, 500), 2) == 0) {
+            const tw = self.atlas.measureTextWidth(q, sm_px, false);
+            self.fillRect(.{ .x = @min(qx + tw + 1, qx + qw), .y = box.y + 8 * s, .w = @max(1.5, 1.5 * s), .h = 18 * s }, config.Theme.text_primary);
+        }
+
+        self.fillRect(.{ .x = box.x + 1, .y = box.y + head_h, .w = box.w - 2, .h = 1 }, config.Theme.hairline);
+
+        var ry = box.y + head_h + 4 * s;
+        if (ws.history_count == 0) {
+            self.drawTextTruncated("No matching commands yet — run commands and they'll save automatically.", box.x + 10 * s, ry + 6 * s, box.w - 20 * s, xs_px, false, config.Theme.text_muted);
+            ry += row_h;
+        } else {
+            for (0..ws.history_count) |i| {
+                const item = ws.history_results[i];
+                const rr = Rect{ .x = box.x + 4 * s, .y = ry, .w = box.w - 8 * s, .h = row_h };
+                const is_sel = (i == ws.history_selected_idx);
+                const is_hov = rr.contains(mouse_x, mouse_y);
+                if (is_sel) {
+                    self.fillRect(rr, config.GroupColor.cobalt.palette().row_active);
+                    self.drawBorder1px(rr, config.GroupColor.cobalt.palette().border_active);
+                } else if (is_hov) {
+                    self.fillRect(rr, config.Theme.hairline);
+                }
+
+                var right_x = rr.x + rr.w - 8 * s;
+                if (item.count > 1) {
+                    var cb: [16]u8 = undefined;
+                    const cs = std.fmt.bufPrint(&cb, "x{d}", .{item.count}) catch "";
+                    const cw = self.atlas.measureTextWidth(cs, xs_px, false);
+                    self.drawTextTruncated(cs, right_x - cw, rr.y + 6 * s, cw + 4, xs_px, false, config.Theme.text_muted);
+                    right_x -= cw + 8 * s;
+                }
+                if (item.from_same_project) {
+                    const bw = 38.0 * s;
+                    const br = Rect{ .x = right_x - bw, .y = rr.y + 5 * s, .w = bw, .h = row_h - 10 * s };
+                    self.drawRoundedRect(br, 2 * s, config.Theme.status_done_bg);
+                    self.drawTextCentered("proj", br, xs_px, true, config.Theme.status_done_fg);
+                    right_x = br.x - 6 * s;
+                }
+
+                self.drawTextTruncated(
+                    item.cmd,
+                    rr.x + 8 * s,
+                    rr.y + 6 * s,
+                    @max(40.0, right_x - (rr.x + 8 * s)),
+                    sm_px,
+                    is_sel,
+                    if (is_sel) config.Theme.text_primary else config.Theme.text_secondary,
+                );
+                self.pushHit(rr, .hist_item, i, 0);
+                ry += row_h;
+            }
+        }
+
+        self.fillRect(.{ .x = box.x + 1, .y = ry + 2 * s, .w = box.w - 2, .h = 1 }, config.Theme.hairline);
+        self.drawTextTruncated(
+            "Enter run  |  Shift+Enter insert  |  Tab scope  |  Esc close",
+            box.x + 10 * s,
+            ry + 6 * s,
+            box.w - 20 * s,
+            xs_px,
+            false,
+            config.Theme.text_muted,
+        );
+    }
+
+    fn renderColorPickerPopover(
+        self: *Renderer,
+        ws: *workspace_mod.Workspace,
+        m: LayoutMetrics,
+        mouse_x: f32,
+        mouse_y: f32,
+    ) void {
+        const s = m.dpi_scale;
+        const sw_sz = 16.0 * s;
+        const gap = 5.0 * s;
+        const pad = 7.0 * s;
+        const count = config.GroupColor.all.len;
+        const pop_w = pad * 2.0 + @as(f32, @floatFromInt(count)) * sw_sz + @as(f32, @floatFromInt(count - 1)) * gap;
+        const pop_h = sw_sz + pad * 2.0;
+
+        const px = std.math.clamp(ws.color_picker_anchor_x, 8 * s, m.fb_w - pop_w - 8 * s);
+        const py = std.math.clamp(ws.color_picker_anchor_y, 8 * s, m.fb_h - pop_h - 8 * s);
+        const box = Rect{ .x = px, .y = py, .w = pop_w, .h = pop_h };
+
+        self.fillRect(.{ .x = box.x + 2 * s, .y = box.y + 3 * s, .w = box.w, .h = box.h }, .{ .r = 0, .g = 0, .b = 0, .a = 140 });
+        self.fillRect(box, config.Theme.popover_bg);
+        self.drawBorder1px(box, config.Theme.popover_border);
+
+        var sx = box.x + pad;
+        for (config.GroupColor.all) |col| {
+            const sr = Rect{ .x = sx, .y = box.y + pad, .w = sw_sz, .h = sw_sz };
+            const hov = sr.contains(mouse_x, mouse_y);
+            self.drawRoundedRect(sr, 2 * s, col.palette().accent);
+            if (hov) self.drawBorder1px(sr, config.Theme.text_primary);
+            self.pushHit(sr, .color_swatch_pick, ws.color_picker_id, @intFromEnum(col));
+            sx += sw_sz + gap;
+        }
+    }
+
+    fn renderDragGhost(self: *Renderer, ws: *workspace_mod.Workspace, m: LayoutMetrics, mouse_y: f32) void {
+        const tab = ws.findTab(ws.dragging_tab_id) orelse return;
+        const s = m.dpi_scale;
+        const sm_px: u16 = @intFromFloat(@round((ws.cfg.ui_font_size - 1.5) * s));
+        var nbuf: [128]u8 = undefined;
+        const name = tab.displayName(ws.io, &nbuf);
+        const pal = ws.effectiveColor(tab).palette();
+
+        const gh = 32.0 * s;
+        const ghost = Rect{
+            .x = 10 * s,
+            .y = std.math.clamp(mouse_y - gh * 0.5, 36 * s, m.fb_h - gh - 6 * s),
+            .w = m.sidebar_rect.w - 20 * s,
+            .h = gh,
+        };
+        self.fillRect(ghost, pal.row_active.withAlpha(220));
+        self.drawBorder1px(ghost, pal.border_active);
+        self.drawTextTruncated(name, ghost.x + 10 * s, ghost.y + 9 * s, ghost.w - 20 * s, sm_px, true, config.Theme.text_primary);
+    }
+
+    fn renderHoverTooltip(self: *Renderer, ws: *workspace_mod.Workspace, m: LayoutMetrics, mouse_y: f32) void {
+        const tab = ws.findTab(ws.hovered_tab_id) orelse return;
+        const sess = tab.activePane() orelse return;
+        const s = m.dpi_scale;
+        const sm_px: u16 = @intFromFloat(@round((ws.cfg.ui_font_size - 1.0) * s));
+        const xs_px: u16 = @intFromFloat(@round((ws.cfg.ui_font_size - 2.0) * s));
+
+        var cwd_buf: [512]u8 = undefined;
+        var cwd_len: usize = 0;
+        var title_buf: [160]u8 = undefined;
+        var title_len: usize = 0;
+        var branch_buf: [96]u8 = undefined;
+        var branch_len: usize = 0;
+        var is_claude = false;
+        var status: session_mod.TaskStatus = .idle;
+        {
+            sess.mutex.lockUncancelable(ws.io);
+            cwd_len = sess.cwd_len;
+            @memcpy(cwd_buf[0..cwd_len], sess.cwd[0..cwd_len]);
+            const msg = if (sess.last_notification_len > 0)
+                sess.last_notification[0..sess.last_notification_len]
+            else if (tab.custom_name_len > 0)
+                tab.customNameSlice()
+            else
+                sess.displayName();
+            title_len = @min(msg.len, title_buf.len);
+            @memcpy(title_buf[0..title_len], msg[0..title_len]);
+            const br = sess.git.branchSlice();
+            branch_len = @min(br.len, branch_buf.len);
+            @memcpy(branch_buf[0..branch_len], br[0..branch_len]);
+            is_claude = sess.is_claude;
+            status = sess.status;
+            sess.mutex.unlock(ws.io);
+        }
+
+        const tip_w = 264.0 * s;
+        const tip_h = (if (is_claude) @as(f32, 102.0) else 84.0) * s;
+        const tip_x = m.sidebar_rect.w + 6.0 * s;
+        const tip_y = std.math.clamp(mouse_y - 20.0 * s, 10.0 * s, m.fb_h - tip_h - 10.0 * s);
+        const card = Rect{ .x = tip_x, .y = tip_y, .w = tip_w, .h = tip_h };
+
+        self.fillRect(.{ .x = card.x + 2 * s, .y = card.y + 3 * s, .w = card.w, .h = card.h }, .{ .r = 0, .g = 0, .b = 0, .a = 135 });
+        self.fillRect(card, config.Theme.popover_bg);
+        self.drawBorder1px(card, config.Theme.popover_border);
+
+        const pad = 10.0 * s;
+        var cy = card.y + 8.0 * s;
+
+        const pill_label = switch (status) {
+            .done => "Done",
+            .running => "Running",
+            .waiting_input => "Waiting input",
+            .exited => "Exited",
+            .idle => "Ready",
+        };
+        const pill_bg = switch (status) {
+            .done => config.Theme.status_done_bg,
+            .running => config.Theme.status_run_bg,
+            .waiting_input => config.Theme.status_wait_bg,
+            else => config.Theme.hairline,
+        };
+        const pill_fg = switch (status) {
+            .done => config.Theme.status_done_fg,
+            .running => config.Theme.status_run_fg,
+            .waiting_input => config.Theme.status_wait_fg,
+            else => config.Theme.text_secondary,
+        };
+        const pw = self.atlas.measureTextWidth(pill_label, xs_px, true) + 12 * s;
+        const pr = Rect{ .x = card.x + pad, .y = cy, .w = pw, .h = 16 * s };
+        self.drawRoundedRect(pr, 2 * s, pill_bg);
+        self.drawTextCentered(pill_label, pr, xs_px, true, pill_fg);
+
+        if (tab.panes.items.len > 1) {
+            var pb: [16]u8 = undefined;
+            const ps = std.fmt.bufPrint(&pb, "{d} panes", .{tab.panes.items.len}) catch "";
+            self.drawTextTruncated(ps, pr.x + pr.w + 8 * s, cy + 2 * s, 80 * s, xs_px, false, config.Theme.text_muted);
+        }
+        cy += 21 * s;
+
+        var short_buf: [512]u8 = undefined;
+        const sp = git_info.shortenHome(cwd_buf[0..cwd_len], ws.home_dir, &short_buf);
+        self.drawPathTruncated(sp, card.x + pad, cy, tip_w - pad * 2, xs_px, config.Theme.text_path);
+        cy += 15 * s;
+
+        if (branch_len > 0) {
+            var br_line: [110]u8 = undefined;
+            const br_str = std.fmt.bufPrint(&br_line, "\xee\x82\xa0 {s}", .{branch_buf[0..branch_len]}) catch branch_buf[0..branch_len];
+            self.drawTextTruncated(br_str, card.x + pad, cy, tip_w - pad * 2, xs_px, false, config.Theme.branch_gold);
+            cy += 15 * s;
+        }
+
+        self.drawTextTruncated(title_buf[0..title_len], card.x + pad, cy, tip_w - pad * 2, sm_px, true, config.Theme.text_primary);
+        cy += 17 * s;
+
+        if (is_claude) {
+            self.drawTextTruncated("* Claude Code", card.x + pad, cy, tip_w - pad * 2, xs_px, true, config.Theme.claude_accent);
+        }
+    }
+
+    fn renderStatusBar(self: *Renderer, ws: *workspace_mod.Workspace, m: LayoutMetrics) void {
+        const s = m.dpi_scale;
+        const bar = m.statusbar_rect;
+        const xs_px: u16 = @intFromFloat(@round((ws.cfg.ui_font_size - 2.0) * s));
+
+        self.fillRect(bar, config.Theme.statusbar_bg);
+        self.fillRect(.{ .x = bar.x, .y = bar.y, .w = bar.w, .h = 1 }, config.Theme.hairline);
+
+        const active = ws.activeSession() orelse return;
+        const tab = ws.activeTab() orelse return;
+        var cwd_buf: [512]u8 = undefined;
+        var cwd_len: usize = 0;
+        var branch_buf: [96]u8 = undefined;
+        var branch_len: usize = 0;
+        var exit_code: ?i32 = null;
+        var duration_ms: u64 = 0;
+        {
+            active.mutex.lockUncancelable(ws.io);
+            cwd_len = active.cwd_len;
+            @memcpy(cwd_buf[0..cwd_len], active.cwd[0..cwd_len]);
+            const br = active.git.branchSlice();
+            branch_len = @min(br.len, branch_buf.len);
+            @memcpy(branch_buf[0..branch_len], br[0..branch_len]);
+            exit_code = active.last_exit_code;
+            duration_ms = active.last_duration_ms;
+            active.mutex.unlock(ws.io);
+        }
+
+        const ty = bar.y + (bar.h - @as(f32, @floatFromInt(xs_px))) * 0.5 - 1;
+        var cx = bar.x + 10.0 * s;
+
+        // Flat linear CWD path (right-biased so folder name is always crisp)
+        var short_buf: [512]u8 = undefined;
+        const sp = git_info.shortenHome(cwd_buf[0..cwd_len], ws.home_dir, &short_buf);
+        const max_cwd_w = @min(bar.w * 0.38, self.atlas.measureTextWidth(sp, xs_px, false) + 4 * s);
+        self.drawPathTruncated(sp, cx, ty, @max(40 * s, max_cwd_w), xs_px, config.Theme.text_secondary);
+        cx += @max(40 * s, max_cwd_w) + 10 * s;
+
+        // Branch segment
+        if (branch_len > 0) {
+            self.fillRect(.{ .x = cx - 5 * s, .y = bar.y + 5 * s, .w = 1, .h = bar.h - 10 * s }, config.Theme.hairline);
+            var br_line: [110]u8 = undefined;
+            const br_str = std.fmt.bufPrint(&br_line, "\xee\x82\xa0 {s}", .{branch_buf[0..branch_len]}) catch branch_buf[0..branch_len];
+            const bw = @min(140 * s, self.atlas.measureTextWidth(br_str, xs_px, false) + 4 * s);
+            self.drawTextTruncated(br_str, cx, ty, bw, xs_px, false, config.Theme.branch_gold);
+            cx += bw + 10 * s;
+        }
+
+        // Exit status (subtle flat text, no pill clutter)
+        if (exit_code) |code| {
+            self.fillRect(.{ .x = cx - 5 * s, .y = bar.y + 5 * s, .w = 1, .h = bar.h - 10 * s }, config.Theme.hairline);
+            var st_buf: [48]u8 = undefined;
+            const st_str = if (duration_ms >= 1000)
+                std.fmt.bufPrint(&st_buf, "{s} {d} ({d:.1}s)", .{ if (code == 0) "ok" else "err", code, @as(f64, @floatFromInt(duration_ms)) / 1000.0 }) catch "ok"
+            else
+                std.fmt.bufPrint(&st_buf, "{s} {d}", .{ if (code == 0) "ok" else "err", code }) catch "ok";
+            const sw = self.atlas.measureTextWidth(st_str, xs_px, true) + 4 * s;
+            self.drawTextTruncated(st_str, cx, ty, sw, xs_px, true, if (code == 0) config.Theme.status_done_fg else config.Theme.status_err_fg);
+            cx += sw + 10 * s;
+        }
+
+        // Right side: crisp linear telemetry & split/tag/history hints
+        var info_buf: [112]u8 = undefined;
+        const tab_word = if (ws.tabs.items.len == 1) "tab" else "tabs";
+        const info_str = if (tab.panes.items.len > 1)
+            std.fmt.bufPrint(&info_buf, "{d} {s}  |  pane {d}/{d}  |  Ctrl+R history  |  Ctrl+Space split", .{ ws.tabs.items.len, tab_word, tab.active_pane_idx + 1, tab.panes.items.len }) catch ""
+        else
+            std.fmt.bufPrint(&info_buf, "{d} {s}  |  Ctrl+R history  |  Ctrl+Space split  |  F3 tag", .{ ws.tabs.items.len, tab_word }) catch "";
+
+        const info_w = self.atlas.measureTextWidth(info_str, xs_px, false);
+        const info_x = bar.x + bar.w - 10 * s - info_w;
+        if (info_x > cx + 8 * s) {
+            self.drawTextTruncated(info_str, info_x, ty, info_w + 16 * s, xs_px, false, config.Theme.text_muted);
+        }
+    }
+
+    // ---- Kitty Graphics Protocol + Seamless Block Elements ----
+
+    fn ensureKittyTexture(
+        self: *Renderer,
+        active: *session_mod.Session,
+        p: ghostty_vt.RenderState.ImagePlacement,
+    ) void {
+        const cache_key = (active.id << 32) | @as(u64, p.image_id);
+        if (self.kitty_textures.get(cache_key)) |existing| {
+            if (existing.generation == p.image_generation) return;
+        }
+
+        const img = active.terminal.screens.active.kitty_images.imageById(p.image_id) orelse return;
+        const pixels = switch (img.data) {
+            .complete => |slice| slice,
+            .pending => return,
+        };
+        if (img.width == 0 or img.height == 0 or pixels.len == 0) return;
+
+        const w: c_int = @intCast(img.width);
+        const h: c_int = @intCast(img.height);
+        const pixel_count: usize = @as(usize, img.width) * @as(usize, img.height);
+
+        const rgba_slice: []const u8 = switch (img.format) {
+            .rgba => blk: {
+                if (pixels.len < pixel_count * 4) return;
+                break :blk pixels[0 .. pixel_count * 4];
+            },
+            .rgb => blk: {
+                if (pixels.len < pixel_count * 3) return;
+                self.kitty_rgba_scratch.resize(self.gpa, pixel_count * 4) catch return;
+                var i: usize = 0;
+                while (i < pixel_count) : (i += 1) {
+                    self.kitty_rgba_scratch.items[i * 4 + 0] = pixels[i * 3 + 0];
+                    self.kitty_rgba_scratch.items[i * 4 + 1] = pixels[i * 3 + 1];
+                    self.kitty_rgba_scratch.items[i * 4 + 2] = pixels[i * 3 + 2];
+                    self.kitty_rgba_scratch.items[i * 4 + 3] = 255;
+                }
+                break :blk self.kitty_rgba_scratch.items;
+            },
+            .gray => blk: {
+                if (pixels.len < pixel_count) return;
+                self.kitty_rgba_scratch.resize(self.gpa, pixel_count * 4) catch return;
+                var i: usize = 0;
+                while (i < pixel_count) : (i += 1) {
+                    const v = pixels[i];
+                    self.kitty_rgba_scratch.items[i * 4 + 0] = v;
+                    self.kitty_rgba_scratch.items[i * 4 + 1] = v;
+                    self.kitty_rgba_scratch.items[i * 4 + 2] = v;
+                    self.kitty_rgba_scratch.items[i * 4 + 3] = 255;
+                }
+                break :blk self.kitty_rgba_scratch.items;
+            },
+            .gray_alpha => blk: {
+                if (pixels.len < pixel_count * 2) return;
+                self.kitty_rgba_scratch.resize(self.gpa, pixel_count * 4) catch return;
+                var i: usize = 0;
+                while (i < pixel_count) : (i += 1) {
+                    const v = pixels[i * 2 + 0];
+                    const a = pixels[i * 2 + 1];
+                    self.kitty_rgba_scratch.items[i * 4 + 0] = v;
+                    self.kitty_rgba_scratch.items[i * 4 + 1] = v;
+                    self.kitty_rgba_scratch.items[i * 4 + 2] = v;
+                    self.kitty_rgba_scratch.items[i * 4 + 3] = a;
+                }
+                break :blk self.kitty_rgba_scratch.items;
+            },
+            else => return,
+        };
+
+        const tex = sdl.SDL_CreateTexture(self.sdl_renderer, sdl.SDL_PIXELFORMAT_RGBA32, sdl.SDL_TEXTUREACCESS_STATIC, w, h) orelse return;
+        _ = sdl.SDL_SetTextureBlendMode(tex, sdl.SDL_BLENDMODE_BLEND);
+        _ = sdl.SDL_SetTextureScaleMode(tex, sdl.SDL_SCALEMODE_LINEAR);
+        _ = sdl.SDL_UpdateTexture(tex, null, rgba_slice.ptr, w * 4);
+
+        if (self.kitty_textures.fetchPut(self.gpa, cache_key, .{
+            .texture = tex,
+            .generation = p.image_generation,
+            .width = img.width,
+            .height = img.height,
+        })) |old_opt| {
+            if (old_opt) |old| sdl.SDL_DestroyTexture(old.value.texture);
+        } else |_| {
+            sdl.SDL_DestroyTexture(tex);
+        }
+    }
+
+    fn drawKittyLayer(
+        self: *Renderer,
+        session_id: u64,
+        pl: PaneLayout,
+        m: LayoutMetrics,
+        layer: ghostty_vt.RenderState.ImageLayer,
+    ) void {
+        for (self.kitty_placements.items) |p| {
+            if (p.layer != layer) continue;
+            const cache_key = (session_id << 32) | @as(u64, p.image_id);
+            const cached = self.kitty_textures.get(cache_key) orelse continue;
+
+            const src = sdl.SDL_FRect{
+                .x = @floatFromInt(p.source_x),
+                .y = @floatFromInt(p.source_y),
+                .w = @floatFromInt(p.source_width),
+                .h = @floatFromInt(p.source_height),
+            };
+            const dst = sdl.SDL_FRect{
+                .x = pl.grid_rect.x + @as(f32, @floatFromInt(p.x)) * m.cell_w + @as(f32, @floatFromInt(p.offset_x)),
+                .y = pl.grid_rect.y + @as(f32, @floatFromInt(p.y)) * m.cell_h + @as(f32, @floatFromInt(p.offset_y)),
+                .w = @floatFromInt(p.width),
+                .h = @floatFromInt(p.height),
+            };
+            _ = sdl.SDL_RenderTexture(self.sdl_renderer, cached.texture, &src, &dst);
+        }
+    }
+
+    fn drawBlockElement(self: *Renderer, cp: u21, x: f32, y: f32, w: f32, h: f32, col: config.RGBA) bool {
+        const hw = w * 0.5;
+        const hh = h * 0.5;
+        const cw = w + 0.5;
+        const ch = h + 0.5;
+        switch (cp) {
+            0x2580 => self.fillRect(.{ .x = x, .y = y, .w = cw, .h = hh + 0.5 }, col),
+            0x2581...0x2587 => {
+                const frac = @as(f32, @floatFromInt(cp - 0x2580)) / 8.0;
+                const bh = h * frac;
+                self.fillRect(.{ .x = x, .y = y + h - bh, .w = cw, .h = bh + 0.5 }, col);
+            },
+            0x2588 => self.fillRect(.{ .x = x, .y = y, .w = cw, .h = ch }, col),
+            0x2589...0x258F => {
+                const frac = @as(f32, @floatFromInt(0x2590 - cp)) / 8.0;
+                self.fillRect(.{ .x = x, .y = y, .w = w * frac + 0.5, .h = ch }, col);
+            },
+            0x2590 => self.fillRect(.{ .x = x + hw, .y = y, .w = hw + 0.5, .h = ch }, col),
+            0x2594 => self.fillRect(.{ .x = x, .y = y, .w = cw, .h = h * 0.125 + 0.5 }, col),
+            0x2595 => self.fillRect(.{ .x = x + w * 0.875, .y = y, .w = w * 0.125 + 0.5, .h = ch }, col),
+            0x2596 => self.fillRect(.{ .x = x, .y = y + hh, .w = hw + 0.5, .h = hh + 0.5 }, col),
+            0x2597 => self.fillRect(.{ .x = x + hw, .y = y + hh, .w = hw + 0.5, .h = hh + 0.5 }, col),
+            0x2598 => self.fillRect(.{ .x = x, .y = y, .w = hw + 0.5, .h = hh + 0.5 }, col),
+            0x2599 => {
+                self.fillRect(.{ .x = x, .y = y, .w = hw + 0.5, .h = ch }, col);
+                self.fillRect(.{ .x = x + hw, .y = y + hh, .w = hw + 0.5, .h = hh + 0.5 }, col);
+            },
+            0x259A => {
+                self.fillRect(.{ .x = x, .y = y, .w = hw + 0.5, .h = hh + 0.5 }, col);
+                self.fillRect(.{ .x = x + hw, .y = y + hh, .w = hw + 0.5, .h = hh + 0.5 }, col);
+            },
+            0x259B => {
+                self.fillRect(.{ .x = x, .y = y, .w = cw, .h = hh + 0.5 }, col);
+                self.fillRect(.{ .x = x, .y = y + hh, .w = hw + 0.5, .h = hh + 0.5 }, col);
+            },
+            0x259C => {
+                self.fillRect(.{ .x = x, .y = y, .w = cw, .h = hh + 0.5 }, col);
+                self.fillRect(.{ .x = x + hw, .y = y + hh, .w = hw + 0.5, .h = hh + 0.5 }, col);
+            },
+            0x259D => self.fillRect(.{ .x = x + hw, .y = y, .w = hw + 0.5, .h = hh + 0.5 }, col),
+            0x259E => {
+                self.fillRect(.{ .x = x + hw, .y = y, .w = hw + 0.5, .h = hh + 0.5 }, col);
+                self.fillRect(.{ .x = x, .y = y + hh, .w = hw + 0.5, .h = hh + 0.5 }, col);
+            },
+            0x259F => {
+                self.fillRect(.{ .x = x + hw, .y = y, .w = hw + 0.5, .h = ch }, col);
+                self.fillRect(.{ .x = x, .y = y + hh, .w = hw + 0.5, .h = hh + 0.5 }, col);
+            },
+            else => return false,
+        }
+        return true;
+    }
+
+    // ---- Low-level GPU Primitives ----
+
+    fn pushHit(self: *Renderer, rect: Rect, kind: HitKind, id: u64, extra: u32) void {
+        self.hits.append(self.gpa, .{ .rect = rect, .kind = kind, .id = id, .extra = extra }) catch {};
+    }
+
+    /// Registers a hit region strictly clipped to `clip` so scrolled-out sidebar rows never hijack clicks!
+    fn pushClippedHit(self: *Renderer, rect: Rect, clip: Rect, kind: HitKind, id: u64, extra: u32) void {
+        const x0 = @max(rect.x, clip.x);
+        const y0 = @max(rect.y, clip.y);
+        const x1 = @min(rect.x + rect.w, clip.x + clip.w);
+        const y1 = @min(rect.y + rect.h, clip.y + clip.h);
+        if (x1 <= x0 or y1 <= y0) return;
+        self.hits.append(self.gpa, .{
+            .rect = .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 },
+            .kind = kind,
+            .id = id,
+            .extra = extra,
+        }) catch {};
+    }
+
+    fn setDrawColor(self: *Renderer, col: config.RGBA) void {
+        _ = sdl.SDL_SetRenderDrawColor(self.sdl_renderer, col.r, col.g, col.b, col.a);
+    }
+
+    fn fillRect(self: *Renderer, r: Rect, col: config.RGBA) void {
+        _ = sdl.SDL_SetRenderDrawBlendMode(self.sdl_renderer, sdl.SDL_BLENDMODE_BLEND);
+        self.setDrawColor(col);
+        const f = r.toSDL();
+        _ = sdl.SDL_RenderFillRect(self.sdl_renderer, &f);
+    }
+
+    fn drawBorder1px(self: *Renderer, r: Rect, col: config.RGBA) void {
+        self.fillRect(.{ .x = r.x, .y = r.y, .w = r.w, .h = 1 }, col);
+        self.fillRect(.{ .x = r.x, .y = r.y + r.h - 1, .w = r.w, .h = 1 }, col);
+        self.fillRect(.{ .x = r.x, .y = r.y, .w = 1, .h = r.h }, col);
+        self.fillRect(.{ .x = r.x + r.w - 1, .y = r.y, .w = 1, .h = r.h }, col);
+    }
+
+    fn drawRoundedRect(self: *Renderer, r: Rect, radius: f32, col: config.RGBA) void {
+        _ = sdl.SDL_SetTextureColorMod(self.rounded_tex, col.r, col.g, col.b);
+        _ = sdl.SDL_SetTextureAlphaMod(self.rounded_tex, col.a);
+        const clamped = @min(radius, @min(r.w, r.h) * 0.5);
+        const scale = clamped / 16.0;
+        const f = r.toSDL();
+        _ = sdl.SDL_RenderTexture9Grid(self.sdl_renderer, self.rounded_tex, null, 16.0, 16.0, 16.0, 16.0, scale, &f);
+    }
+
+    fn drawCircle(self: *Renderer, r: Rect, col: config.RGBA) void {
+        _ = sdl.SDL_SetTextureColorMod(self.circle_tex, col.r, col.g, col.b);
+        _ = sdl.SDL_SetTextureAlphaMod(self.circle_tex, col.a);
+        const f = r.toSDL();
+        _ = sdl.SDL_RenderTexture(self.sdl_renderer, self.circle_tex, null, &f);
+    }
+
+    fn pushGlyphQuad(
+        self: *Renderer,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        tu0: f32,
+        tv0: f32,
+        tu1: f32,
+        tv1: f32,
+        col: config.RGBA,
+    ) void {
+        const base: c_int = @intCast(self.glyph_verts.items.len);
+        const fc = sdl.SDL_FColor{
+            .r = @as(f32, @floatFromInt(col.r)) / 255.0,
+            .g = @as(f32, @floatFromInt(col.g)) / 255.0,
+            .b = @as(f32, @floatFromInt(col.b)) / 255.0,
+            .a = @as(f32, @floatFromInt(col.a)) / 255.0,
+        };
+        self.glyph_verts.appendSlice(self.gpa, &.{
+            .{ .position = .{ .x = x, .y = y }, .color = fc, .tex_coord = .{ .x = tu0, .y = tv0 } },
+            .{ .position = .{ .x = x + w, .y = y }, .color = fc, .tex_coord = .{ .x = tu1, .y = tv0 } },
+            .{ .position = .{ .x = x + w, .y = y + h }, .color = fc, .tex_coord = .{ .x = tu1, .y = tv1 } },
+            .{ .position = .{ .x = x, .y = y + h }, .color = fc, .tex_coord = .{ .x = tu0, .y = tv1 } },
+        }) catch return;
+        self.glyph_indices.appendSlice(self.gpa, &.{
+            base, base + 1, base + 2,
+            base, base + 2, base + 3,
+        }) catch {};
+    }
+
+    fn flushGlyphBatch(self: *Renderer) void {
+        if (self.glyph_indices.items.len == 0) return;
+        _ = sdl.SDL_RenderGeometry(
+            self.sdl_renderer,
+            self.atlas.texture,
+            self.glyph_verts.items.ptr,
+            @intCast(self.glyph_verts.items.len),
+            self.glyph_indices.items.ptr,
+            @intCast(self.glyph_indices.items.len),
+        );
+        self.glyph_verts.clearRetainingCapacity();
+        self.glyph_indices.clearRetainingCapacity();
+    }
+
+    fn drawTextTruncated(
+        self: *Renderer,
+        text: []const u8,
+        x: f32,
+        y: f32,
+        max_w: f32,
+        px_size: u16,
+        bold: bool,
+        col: config.RGBA,
+    ) void {
+        if (text.len == 0 or max_w <= 4) return;
+        const m = self.atlas.measureMetrics(px_size);
+        const baseline = y + m.ascender;
+        const total_w = self.atlas.measureTextWidth(text, px_size, bold);
+        const needs_ellipsis = total_w > max_w + 0.5;
+        const ellipsis_w = if (needs_ellipsis) self.atlas.measureTextWidth("...", px_size, bold) else 0.0;
+
+        self.glyph_verts.clearRetainingCapacity();
+        self.glyph_indices.clearRetainingCapacity();
+
+        var pen_x = x;
+        const limit = x + max_w + 0.5;
+        var i: usize = 0;
+        while (i < text.len) {
+            const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+            const end = @min(i + len, text.len);
+            const cp = std.unicode.utf8Decode(text[i..end]) catch '?';
+            const g = self.atlas.getGlyph(cp, px_size, bold) orelse {
+                i = end;
+                continue;
+            };
+
+            if (needs_ellipsis and end < text.len and pen_x + g.advance + ellipsis_w > limit) {
+                for ("...") |dot| {
+                    if (self.atlas.getGlyph(dot, px_size, bold)) |dg| {
+                        if (dg.has_pixels) {
+                            self.pushGlyphQuad(@round(pen_x + dg.bearing_x), @round(baseline - dg.bearing_y), dg.w, dg.h, dg.tu0, dg.tv0, dg.tu1, dg.tv1, col);
+                        }
+                        pen_x += dg.advance;
+                    }
+                }
+                break;
+            }
+            if (pen_x + g.advance > limit) break;
+
+            if (g.has_pixels) {
+                self.pushGlyphQuad(@round(pen_x + g.bearing_x), @round(baseline - g.bearing_y), g.w, g.h, g.tu0, g.tv0, g.tu1, g.tv1, col);
+            }
+            pen_x += g.advance;
+            i = end;
+        }
+        self.flushGlyphBatch();
+    }
+
+    fn drawPathTruncated(
+        self: *Renderer,
+        path: []const u8,
+        x: f32,
+        y: f32,
+        max_w: f32,
+        px_size: u16,
+        col: config.RGBA,
+    ) void {
+        if (self.atlas.measureTextWidth(path, px_size, false) <= max_w) {
+            self.drawTextTruncated(path, x, y, max_w, px_size, false, col);
+            return;
+        }
+        const prefix = "...";
+        const prefix_w = self.atlas.measureTextWidth(prefix, px_size, false);
+        const budget = max_w - prefix_w;
+        if (budget <= 12) {
+            self.drawTextTruncated(path, x, y, max_w, px_size, false, col);
+            return;
+        }
+        var start: usize = path.len;
+        var acc_w: f32 = 0;
+        while (start > 0) {
+            var prev = start - 1;
+            while (prev > 0 and (path[prev] & 0xC0) == 0x80) prev -= 1;
+            const cp = std.unicode.utf8Decode(path[prev..start]) catch '?';
+            const cw = if (self.atlas.getGlyph(cp, px_size, false)) |g| g.advance else @as(f32, @floatFromInt(px_size)) * 0.6;
+            if (acc_w + cw > budget) break;
+            acc_w += cw;
+            start = prev;
+        }
+        var buf: [520]u8 = undefined;
+        const formatted = std.fmt.bufPrint(&buf, "...{s}", .{path[start..]}) catch path;
+        self.drawTextTruncated(formatted, x, y, max_w + 8, px_size, false, col);
+    }
+
+    fn drawTextCentered(
+        self: *Renderer,
+        text: []const u8,
+        r: Rect,
+        px_size: u16,
+        bold: bool,
+        col: config.RGBA,
+    ) void {
+        const tw = self.atlas.measureTextWidth(text, px_size, bold);
+        const m = self.atlas.measureMetrics(px_size);
+        const tx = r.x + (r.w - tw) * 0.5;
+        const ty = r.y + (r.h - (m.ascender + m.descender)) * 0.5 - 1.0;
+        self.drawTextTruncated(text, tx, ty, r.w, px_size, bold, col);
+    }
+};
+
+fn rgbToRgba(rgb: ghostty_vt.color.RGB) config.RGBA {
+    return .{ .r = rgb.r, .g = rgb.g, .b = rgb.b, .a = 255 };
+}
+
+fn resolveFg(style: ghostty_vt.Style, palette: *const ghostty_vt.color.Palette, def_fg: config.RGBA) config.RGBA {
+    return switch (style.fg_color.value()) {
+        .none => def_fg,
+        .palette => |idx| blk: {
+            const eff_idx: usize = if (style.flags.bold and idx < 8) idx + 8 else idx;
+            break :blk rgbToRgba(palette[eff_idx]);
+        },
+        .rgb => |rgb| rgbToRgba(rgb),
+    };
+}
+
+fn buildRoundedBoxTexture(sdl_renderer: *sdl.SDL_Renderer, comptime sz: usize, radius: f32, border_only: bool) !*sdl.SDL_Texture {
+    var pixels: [sz * sz * 4]u8 = undefined;
+    const half: f32 = @as(f32, @floatFromInt(sz)) * 0.5;
+    const inner_half = half - radius - 1.0;
+
+    var y: usize = 0;
+    while (y < sz) : (y += 1) {
+        var x: usize = 0;
+        while (x < sz) : (x += 1) {
+            const px = (@as(f32, @floatFromInt(x)) + 0.5) - half;
+            const py = (@as(f32, @floatFromInt(y)) + 0.5) - half;
+            const qx = @abs(px) - inner_half;
+            const qy = @abs(py) - inner_half;
+            const dist = @sqrt(@max(qx, 0.0) * @max(qx, 0.0) + @max(qy, 0.0) * @max(qy, 0.0)) + @min(@max(qx, qy), 0.0) - radius;
+
+            const alpha_f: f32 = if (border_only)
+                std.math.clamp(0.5 - (@abs(dist + 0.75) - 0.75), 0.0, 1.0)
+            else
+                std.math.clamp(0.5 - dist, 0.0, 1.0);
+
+            const idx = (y * sz + x) * 4;
+            pixels[idx + 0] = 255;
+            pixels[idx + 1] = 255;
+            pixels[idx + 2] = 255;
+            pixels[idx + 3] = @intFromFloat(@round(alpha_f * 255.0));
+        }
+    }
+
+    const tex = sdl.SDL_CreateTexture(sdl_renderer, sdl.SDL_PIXELFORMAT_RGBA32, sdl.SDL_TEXTUREACCESS_STATIC, sz, sz) orelse return error.CreateTextureFailed;
+    _ = sdl.SDL_SetTextureBlendMode(tex, sdl.SDL_BLENDMODE_BLEND);
+    _ = sdl.SDL_SetTextureScaleMode(tex, sdl.SDL_SCALEMODE_LINEAR);
+    _ = sdl.SDL_UpdateTexture(tex, null, &pixels, sz * 4);
+    return tex;
+}
+
+fn buildCircleTexture(sdl_renderer: *sdl.SDL_Renderer, comptime sz: usize) !*sdl.SDL_Texture {
+    var pixels: [sz * sz * 4]u8 = undefined;
+    const half: f32 = @as(f32, @floatFromInt(sz)) * 0.5;
+    const rad: f32 = half - 1.5;
+
+    var y: usize = 0;
+    while (y < sz) : (y += 1) {
+        var x: usize = 0;
+        while (x < sz) : (x += 1) {
+            const dx = (@as(f32, @floatFromInt(x)) + 0.5) - half;
+            const dy = (@as(f32, @floatFromInt(y)) + 0.5) - half;
+            const dist = @sqrt(dx * dx + dy * dy) - rad;
+            const alpha_f = std.math.clamp(0.5 - dist, 0.0, 1.0);
+            const idx = (y * sz + x) * 4;
+            pixels[idx + 0] = 255;
+            pixels[idx + 1] = 255;
+            pixels[idx + 2] = 255;
+            pixels[idx + 3] = @intFromFloat(@round(alpha_f * 255.0));
+        }
+    }
+
+    const tex = sdl.SDL_CreateTexture(sdl_renderer, sdl.SDL_PIXELFORMAT_RGBA32, sdl.SDL_TEXTUREACCESS_STATIC, sz, sz) orelse return error.CreateTextureFailed;
+    _ = sdl.SDL_SetTextureBlendMode(tex, sdl.SDL_BLENDMODE_BLEND);
+    _ = sdl.SDL_SetTextureScaleMode(tex, sdl.SDL_SCALEMODE_LINEAR);
+    _ = sdl.SDL_UpdateTexture(tex, null, &pixels, sz * 4);
+    return tex;
+}

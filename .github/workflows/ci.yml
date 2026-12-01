@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build & Test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x86_64
+            os: windows-latest
+          - name: macOS Apple Silicon
+            os: macos-14
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: AST check all Zig sources (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-ChildItem src\*.zig | ForEach-Object {
+            zig ast-check $_.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: AST check all Zig sources (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          for f in src/*.zig; do
+            zig ast-check "$f"
+          done
+
+      - name: Run unit tests
+        run: zig build test
+
+      - name: Build ReleaseFast binary
+        run: zig build -Doptimize=ReleaseFast

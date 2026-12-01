@@ -1,0 +1,1237 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const ghostty_vt = @import("ghostty-vt");
+const config = @import("config.zig");
+const pty_mod = @import("pty.zig");
+const session_mod = @import("session.zig");
+const workspace_mod = @import("workspace.zig");
+const key_encoder = @import("key_encoder.zig");
+const renderer_mod = @import("renderer.zig");
+
+const sdl = renderer_mod.sdl;
+
+var g_wakeup_event_type: u32 = 0;
+var g_visible_pane_ids: [workspace_mod.MAX_PANES]std.atomic.Value(u64) = .{
+    .init(0), .init(0), .init(0), .init(0),
+};
+
+/// Decodes PNG payloads for Ghostty's Kitty Graphics Protocol using SDL3's built-in PNG loader.
+fn decodePngSdl(alloc: std.mem.Allocator, data: []const u8) ghostty_vt.sys.DecodeError!ghostty_vt.sys.Image {
+    const io_stream = sdl.SDL_IOFromConstMem(data.ptr, data.len) orelse return error.InvalidData;
+    const raw_surf = sdl.SDL_LoadPNG_IO(io_stream, true) orelse return error.InvalidData;
+    defer sdl.SDL_DestroySurface(raw_surf);
+
+    const rgba_surf = sdl.SDL_ConvertSurface(raw_surf, sdl.SDL_PIXELFORMAT_RGBA32) orelse return error.InvalidData;
+    defer sdl.SDL_DestroySurface(rgba_surf);
+
+    const w: u32 = @intCast(rgba_surf.*.w);
+    const h: u32 = @intCast(rgba_surf.*.h);
+    const row_bytes: usize = @as(usize, w) * 4;
+    const out = try alloc.alloc(u8, row_bytes * h);
+    const pitch: usize = @intCast(rgba_surf.*.pitch);
+    const src_base: [*]const u8 = @ptrCast(rgba_surf.*.pixels);
+
+    var y: usize = 0;
+    while (y < h) : (y += 1) {
+        @memcpy(out[y * row_bytes .. (y + 1) * row_bytes], src_base[y * pitch .. y * pitch + row_bytes]);
+    }
+    return .{ .width = w, .height = h, .data = out };
+}
+
+fn hasClipboardImage() bool {
+    if (builtin.os.tag == .windows) {
+        if (@import("pty_windows.zig").hasClipboardImage()) return true;
+    }
+    return sdl.SDL_HasClipboardData("image/png") or
+        sdl.SDL_HasClipboardData("image/bmp") or
+        sdl.SDL_HasClipboardData("image/tiff") or
+        sdl.SDL_HasClipboardData("image/jpeg");
+}
+
+fn isSessionVisible(session_id: u64) bool {
+    for (&g_visible_pane_ids) |*slot| {
+        if (slot.load(.monotonic) == session_id) return true;
+    }
+    return false;
+}
+
+fn syncVisiblePaneIds(ws: *workspace_mod.Workspace) void {
+    const tab = ws.activeTab();
+    for (&g_visible_pane_ids, 0..) |*slot, i| {
+        const id: u64 = if (tab) |t|
+            (if (i < t.panes.items.len) t.panes.items[i].id else 0)
+        else
+            0;
+        slot.store(id, .monotonic);
+    }
+}
+
+/// Called from background PTY reader threads whenever new shell bytes arrive.
+fn onPtyWakeup(session_id: u64, throttled_bg: bool) void {
+    if (!isSessionVisible(session_id) and throttled_bg) return;
+    if (g_wakeup_event_type == 0) return;
+
+    var ev: sdl.SDL_Event = std.mem.zeroes(sdl.SDL_Event);
+    ev.type = g_wakeup_event_type;
+    _ = sdl.SDL_PushEvent(&ev);
+}
+
+const MouseTrackState = struct {
+    last_col: i32 = -1,
+    last_row: i32 = -1,
+    last_pane_idx: usize = 0,
+    held_btn: ?u8 = null,
+    dragging_divider: ?usize = null,
+    dragging_scrollbar: bool = false,
+};
+
+pub fn main(init: std.process.Init) !void {
+    const gpa = init.gpa;
+    const io = init.io;
+
+    pty_mod.initProcessEnv(gpa);
+    ghostty_vt.sys.decode_png = &decodePngSdl;
+
+    if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO | sdl.SDL_INIT_EVENTS)) {
+        std.log.err("SDL_Init failed: {s}", .{sdl.SDL_GetError()});
+        return error.SdlInitFailed;
+    }
+    defer sdl.SDL_Quit();
+
+    g_wakeup_event_type = sdl.SDL_RegisterEvents(1);
+
+    const win_flags: sdl.SDL_WindowFlags = sdl.SDL_WINDOW_RESIZABLE | sdl.SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    const window = sdl.SDL_CreateWindow("Zarp", 1360, 840, win_flags) orelse {
+        std.log.err("SDL_CreateWindow failed: {s}", .{sdl.SDL_GetError()});
+        return error.CreateWindowFailed;
+    };
+    defer sdl.SDL_DestroyWindow(window);
+
+    // Apply flat minimalist embedded PNG icon to window titlebar & taskbar (Windows + macOS)
+    const app_icon_bytes = @embedFile("app_icon_png");
+    if (sdl.SDL_IOFromConstMem(app_icon_bytes.ptr, app_icon_bytes.len)) |icon_io| {
+        if (sdl.SDL_LoadPNG_IO(icon_io, true)) |icon_surf| {
+            _ = sdl.SDL_SetWindowIcon(window, icon_surf);
+            sdl.SDL_DestroySurface(icon_surf);
+        }
+    }
+
+    const sdl_renderer = sdl.SDL_CreateRenderer(window, null) orelse {
+        std.log.err("SDL_CreateRenderer failed: {s}", .{sdl.SDL_GetError()});
+        return error.CreateRendererFailed;
+    };
+    defer sdl.SDL_DestroyRenderer(sdl_renderer);
+
+    _ = sdl.SDL_SetRenderVSync(sdl_renderer, 1);
+    _ = sdl.SDL_StartTextInput(window);
+    defer _ = sdl.SDL_StopTextInput(window);
+
+    var rend = try renderer_mod.Renderer.init(gpa, sdl_renderer);
+    defer rend.deinit();
+
+    var ws = try workspace_mod.Workspace.init(io, gpa, init.environ_map, &onPtyWakeup);
+    defer ws.deinit();
+
+    var fb_w: c_int = 1360;
+    var fb_h: c_int = 840;
+    _ = sdl.SDL_GetWindowSizeInPixels(window, &fb_w, &fb_h);
+    var dpi_scale: f32 = @max(1.0, sdl.SDL_GetWindowPixelDensity(window));
+
+    const initial_layout = rend.computeLayout(&ws, fb_w, fb_h, dpi_scale);
+    try ws.restoreOrInitTabs(initial_layout.cols, initial_layout.rows);
+    syncVisiblePaneIds(&ws);
+
+    var running = true;
+    var needs_redraw = true;
+    var mouse_x: f32 = -1;
+    var mouse_y: f32 = -1;
+    var dragging_selection = false;
+    var mouse_track: MouseTrackState = .{};
+    var last_click_ms: i64 = 0;
+    var last_click_tab_id: u64 = 0;
+    var last_tick_ms: i64 = session_mod.nowMs(io);
+
+    while (running) {
+        const now = session_mod.nowMs(io);
+
+        const wait_ms: i32 = if (needs_redraw) 0 else if (ws.hovered_tab_id != 0 or ws.dragging_tab_id != 0) 32 else 250;
+        var ev: sdl.SDL_Event = undefined;
+        if (sdl.SDL_WaitEventTimeout(&ev, wait_ms)) {
+            while (true) {
+                if (handleEvent(
+                    &ev,
+                    window,
+                    &ws,
+                    &rend,
+                    gpa,
+                    io,
+                    &fb_w,
+                    &fb_h,
+                    &dpi_scale,
+                    &mouse_x,
+                    &mouse_y,
+                    &dragging_selection,
+                    &mouse_track,
+                    &last_click_ms,
+                    &last_click_tab_id,
+                    &running,
+                )) {
+                    needs_redraw = true;
+                }
+                if (!sdl.SDL_PollEvent(&ev)) break;
+            }
+        }
+
+        if (!running) break;
+
+        syncVisiblePaneIds(&ws);
+
+        const now2 = session_mod.nowMs(io);
+        if (now2 - last_tick_ms >= 400) {
+            last_tick_ms = now2;
+            ws.tick();
+            needs_redraw = true;
+        }
+
+        const layout = rend.computeLayout(&ws, fb_w, fb_h, dpi_scale);
+        if (ws.activeTab()) |tab| {
+            const cw_px: u32 = @intFromFloat(@round(layout.cell_w));
+            const ch_px: u32 = @intFromFloat(@round(layout.cell_h));
+            for (tab.panes.items, 0..) |p, pi| {
+                if (pi < layout.pane_count) {
+                    p.resize(layout.panes[pi].cols, layout.panes[pi].rows, cw_px, ch_px);
+                }
+                if (p.dirty.load(.acquire)) needs_redraw = true;
+            }
+        } else {
+            running = false;
+            break;
+        }
+
+        if (ws.hovered_tab_id != 0 and (now2 - ws.hover_start_ms) >= 240 and (now2 - ws.hover_start_ms) < 360) {
+            needs_redraw = true;
+        }
+
+        if (needs_redraw) {
+            rend.renderFrame(&ws, fb_w, fb_h, dpi_scale, mouse_x, mouse_y, now);
+            needs_redraw = false;
+        }
+    }
+}
+
+fn handleEvent(
+    ev: *const sdl.SDL_Event,
+    window: *sdl.SDL_Window,
+    ws: *workspace_mod.Workspace,
+    rend: *renderer_mod.Renderer,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    fb_w: *c_int,
+    fb_h: *c_int,
+    dpi_scale: *f32,
+    mouse_x: *f32,
+    mouse_y: *f32,
+    dragging_selection: *bool,
+    mouse_track: *MouseTrackState,
+    last_click_ms: *i64,
+    last_click_tab_id: *u64,
+    running: *bool,
+) bool {
+    if (ev.type == g_wakeup_event_type) return true;
+
+    switch (ev.type) {
+        sdl.SDL_EVENT_QUIT => {
+            ws.saveStateAtomic();
+            running.* = false;
+            return false;
+        },
+
+        sdl.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED,
+        sdl.SDL_EVENT_WINDOW_RESIZED,
+        sdl.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED,
+        sdl.SDL_EVENT_WINDOW_EXPOSED,
+        => {
+            _ = sdl.SDL_GetWindowSizeInPixels(window, fb_w, fb_h);
+            const new_scale = @max(1.0, sdl.SDL_GetWindowPixelDensity(window));
+            if (@abs(new_scale - dpi_scale.*) > 0.01) {
+                dpi_scale.* = new_scale;
+                rend.atlas.resetAtlas();
+                rend.cached_term_px = 0;
+            }
+            return true;
+        },
+
+        sdl.SDL_EVENT_TEXT_INPUT => {
+            const raw_ptr = ev.text.text;
+            if (raw_ptr == null) return false;
+            const txt = std.mem.span(raw_ptr);
+            if (txt.len == 0) return false;
+
+            if (ws.history_palette_open) {
+                appendTextToBuf(&ws.history_query, &ws.history_query_len, txt);
+                ws.refreshHistoryPalette();
+                return true;
+            }
+            if (ws.edit_mode != .none) {
+                const max_len: usize = if (ws.edit_mode == .edit_tag) 22 else ws.edit_buf.len;
+                appendTextToBuf(ws.edit_buf[0..max_len], &ws.edit_len, txt);
+                return true;
+            }
+            if (ws.search_focused) {
+                appendTextToBuf(&ws.search_query, &ws.search_len, txt);
+                ws.sidebar_scroll_y = 0;
+                return true;
+            }
+            if (ws.activeSession()) |active| {
+                active.sel_active = false;
+                active.writeInput(txt);
+            }
+            return true;
+        },
+
+        sdl.SDL_EVENT_KEY_DOWN => {
+            const key = ev.key.key;
+            const mod = ev.key.mod;
+            const ctrl = (mod & sdl.SDL_KMOD_CTRL) != 0;
+            const alt = (mod & sdl.SDL_KMOD_ALT) != 0;
+            const shift = (mod & sdl.SDL_KMOD_SHIFT) != 0;
+            const gui = (mod & sdl.SDL_KMOD_GUI) != 0;
+            const is_macos = (builtin.os.tag == .macos);
+            const app_mod = if (is_macos) gui else (ctrl and shift);
+
+            // Dismiss open color popover on Escape
+            if (ws.color_picker_target != .none and key == sdl.SDLK_ESCAPE) {
+                ws.color_picker_target = .none;
+                return true;
+            }
+
+            // 0. Ctrl+R Fuzzy Command History Palette modal
+            if (ws.history_palette_open) {
+                if (ctrl and !alt and !shift and key == sdl.SDLK_R) {
+                    if (ws.history_count > 1) {
+                        ws.history_selected_idx = (ws.history_selected_idx + 1) % ws.history_count;
+                    }
+                    return true;
+                }
+                switch (key) {
+                    sdl.SDLK_ESCAPE => {
+                        ws.history_palette_open = false;
+                        return true;
+                    },
+                    sdl.SDLK_TAB => {
+                        ws.history_project_only = !ws.history_project_only;
+                        ws.refreshHistoryPalette();
+                        return true;
+                    },
+                    sdl.SDLK_UP => {
+                        if (ws.history_count > 0) {
+                            ws.history_selected_idx = if (ws.history_selected_idx == 0)
+                                ws.history_count - 1
+                            else
+                                ws.history_selected_idx - 1;
+                        }
+                        return true;
+                    },
+                    sdl.SDLK_DOWN => {
+                        if (ws.history_count > 0) {
+                            ws.history_selected_idx = (ws.history_selected_idx + 1) % ws.history_count;
+                        }
+                        return true;
+                    },
+                    sdl.SDLK_P => {
+                        if (ctrl and ws.history_count > 0) {
+                            ws.history_selected_idx = if (ws.history_selected_idx == 0)
+                                ws.history_count - 1
+                            else
+                                ws.history_selected_idx - 1;
+                            return true;
+                        }
+                        return false;
+                    },
+                    sdl.SDLK_N => {
+                        if (ctrl and ws.history_count > 0) {
+                            ws.history_selected_idx = (ws.history_selected_idx + 1) % ws.history_count;
+                            return true;
+                        }
+                        return false;
+                    },
+                    sdl.SDLK_BACKSPACE => {
+                        if (ctrl) {
+                            ws.history_query_len = 0;
+                        } else {
+                            popUtf8Char(&ws.history_query, &ws.history_query_len);
+                        }
+                        ws.refreshHistoryPalette();
+                        return true;
+                    },
+                    sdl.SDLK_RETURN, sdl.SDLK_KP_ENTER => {
+                        if (ws.history_count > 0 and ws.history_selected_idx < ws.history_count) {
+                            acceptHistoryPaletteItem(ws, ws.history_selected_idx, !shift);
+                        } else {
+                            ws.history_palette_open = false;
+                        }
+                        return true;
+                    },
+                    else => return false,
+                }
+            }
+
+            // 1. Inline Tab Rename (`F2`) or Tag Edit (`F3`) mode
+            if (ws.edit_mode != .none) {
+                switch (key) {
+                    sdl.SDLK_RETURN, sdl.SDLK_KP_ENTER => {
+                        if (ws.findTab(ws.edit_tab_id)) |tab| {
+                            const val = ws.edit_buf[0..ws.edit_len];
+                            if (ws.edit_mode == .rename_tab) {
+                                tab.setCustomName(val);
+                            } else {
+                                tab.setTag(val);
+                            }
+                            ws.saveStateAtomic();
+                        }
+                        ws.edit_mode = .none;
+                        ws.edit_tab_id = 0;
+                        return true;
+                    },
+                    sdl.SDLK_ESCAPE => {
+                        ws.edit_mode = .none;
+                        ws.edit_tab_id = 0;
+                        return true;
+                    },
+                    sdl.SDLK_BACKSPACE => {
+                        if (ctrl) {
+                            ws.edit_len = 0;
+                        } else {
+                            popUtf8Char(&ws.edit_buf, &ws.edit_len);
+                        }
+                        return true;
+                    },
+                    else => return false,
+                }
+            }
+
+            // 2. Sidebar Search input mode
+            if (ws.search_focused) {
+                switch (key) {
+                    sdl.SDLK_ESCAPE => {
+                        ws.search_focused = false;
+                        ws.search_len = 0;
+                        return true;
+                    },
+                    sdl.SDLK_RETURN, sdl.SDLK_KP_ENTER => {
+                        for (ws.tabs.items) |t| {
+                            if (ws.matchesSearch(t)) {
+                                ws.selectTab(t.id);
+                                break;
+                            }
+                        }
+                        ws.search_focused = false;
+                        return true;
+                    },
+                    sdl.SDLK_BACKSPACE => {
+                        if (ctrl) {
+                            ws.search_len = 0;
+                        } else {
+                            popUtf8Char(&ws.search_query, &ws.search_len);
+                        }
+                        return true;
+                    },
+                    else => return false,
+                }
+            }
+
+            // 3. Global Zarp Shortcuts
+
+            // Ctrl+R (or Cmd+R on macOS): Open Warp-style Fuzzy Command History Picker
+            if (((!is_macos and ctrl) or (is_macos and (ctrl or gui))) and !shift and !alt and key == sdl.SDLK_R) {
+                var in_alt_screen = false;
+                if (ws.activeSession()) |active| {
+                    active.mutex.lockUncancelable(io);
+                    in_alt_screen = (active.terminal.screens.active_key == .alternate);
+                    active.mutex.unlock(io);
+                }
+                if (!in_alt_screen or (is_macos and gui)) {
+                    ws.history_palette_open = true;
+                    ws.history_query_len = 0;
+                    ws.history_selected_idx = 0;
+                    ws.search_focused = false;
+                    ws.edit_mode = .none;
+                    ws.color_picker_target = .none;
+                    ws.ac_dismissed = true;
+                    ws.refreshHistoryPalette();
+                    return true;
+                }
+            }
+
+            // Warp-style Inline Autocomplete controls (ONLY when suggestions are visible at prompt)
+            if (!ws.ac_dismissed and ws.ac_count > 0 and ws.ac_prefix_len > 0) {
+                if (!ctrl and !alt and !shift and !gui and key == sdl.SDLK_RIGHT and ws.ac_cursor_at_end) {
+                    acceptAutocompleteSuggestion(ws, ws.ac_selected_idx);
+                    return true;
+                }
+                if (alt and !ctrl and !shift and (key == sdl.SDLK_RETURN or key == sdl.SDLK_KP_ENTER)) {
+                    acceptAutocompleteSuggestion(ws, ws.ac_selected_idx);
+                    return true;
+                }
+                if (alt and !ctrl and !shift and ws.ac_count > 1) {
+                    if (key == sdl.SDLK_DOWN) {
+                        ws.ac_selected_idx = (ws.ac_selected_idx + 1) % ws.ac_count;
+                        return true;
+                    }
+                    if (key == sdl.SDLK_UP) {
+                        ws.ac_selected_idx = if (ws.ac_selected_idx == 0)
+                            ws.ac_count - 1
+                        else
+                            ws.ac_selected_idx - 1;
+                        return true;
+                    }
+                }
+                if (!ctrl and !alt and !shift and !gui and key == sdl.SDLK_ESCAPE) {
+                    ws.ac_dismissed = true;
+                    return true;
+                }
+            }
+
+            // Ctrl+Space: Split console horizontally (same group & cwd, like Warp!)
+            // Ctrl+Shift+Space: Split console vertically (top / bottom)
+            if (ctrl and !alt and key == sdl.SDLK_SPACE) {
+                const dir: workspace_mod.SplitDir = if (shift) .vertical else .horizontal;
+                const m = rend.layout;
+                _ = ws.splitActiveTab(dir, m.cols, m.rows) catch {};
+                return true;
+            }
+
+            // Alt+Arrow keys: switch focus between split panes!
+            if (alt and !ctrl and !shift) {
+                if (ws.activeTab()) |tab| {
+                    if (tab.panes.items.len > 1) {
+                        if (key == sdl.SDLK_LEFT or key == sdl.SDLK_UP) {
+                            ws.focusPaneDelta(-1);
+                            return true;
+                        }
+                        if (key == sdl.SDLK_RIGHT or key == sdl.SDLK_DOWN) {
+                            ws.focusPaneDelta(1);
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            // Ctrl+Shift+F (or Cmd+K on macOS, or Ctrl+K outside alt-screen): Focus tab search
+            if ((app_mod and key == sdl.SDLK_F) or (is_macos and gui and !shift and key == sdl.SDLK_K)) {
+                ws.cfg.sidebar_visible = true;
+                ws.search_focused = true;
+                return true;
+            }
+            if (!is_macos and ctrl and !shift and !alt and key == sdl.SDLK_K) {
+                var in_alt_screen = false;
+                if (ws.activeSession()) |active| {
+                    active.mutex.lockUncancelable(io);
+                    in_alt_screen = (active.terminal.screens.active_key == .alternate);
+                    active.mutex.unlock(io);
+                }
+                if (!in_alt_screen) {
+                    ws.cfg.sidebar_visible = true;
+                    ws.search_focused = true;
+                    return true;
+                }
+            }
+
+            // Ctrl+Shift+T / Cmd+T: New tab (in active project directory & group)
+            if (app_mod and key == sdl.SDLK_T) {
+                const m = rend.layout;
+                _ = ws.newTab(m.cols, m.rows, null, "", "", "", null, null, null, true) catch {};
+                return true;
+            }
+            // Ctrl+Shift+W / Cmd+W: Close active split pane (or tab if single pane)
+            if (app_mod and key == sdl.SDLK_W) {
+                ws.closeActivePane();
+                return true;
+            }
+            // Ctrl+Shift+B / Cmd+B: Toggle sidebar
+            if (app_mod and key == sdl.SDLK_B) {
+                ws.cfg.sidebar_visible = !ws.cfg.sidebar_visible;
+                ws.saveStateAtomic();
+                return true;
+            }
+            // F2: Rename active tab
+            if (key == sdl.SDLK_F2) {
+                if (ws.activeTab()) |tab| startEdit(ws, tab, .rename_tab, io);
+                return true;
+            }
+            // F3: Edit active tab Tag / Etiqueta
+            if (key == sdl.SDLK_F3) {
+                if (ws.activeTab()) |tab| startEdit(ws, tab, .edit_tag, io);
+                return true;
+            }
+            // Ctrl+Tab / Ctrl+Shift+Tab: Cycle tabs
+            if (ctrl and key == sdl.SDLK_TAB) {
+                ws.cycleNextTab(!shift);
+                return true;
+            }
+            // Ctrl+1..9 / Cmd+1..9: Jump directly to tab
+            if ((if (is_macos) gui else ctrl) and !shift and !alt and key >= sdl.SDLK_1 and key <= sdl.SDLK_9) {
+                const idx: usize = @intCast(key - sdl.SDLK_1);
+                ws.selectTabByIndex(idx);
+                return true;
+            }
+            // Copy: Ctrl+Shift+C / Cmd+C
+            if (app_mod and key == sdl.SDLK_C) {
+                if (ws.activeSession()) |active| {
+                    if (active.copySelectionText(gpa) catch null) |txt| {
+                        defer gpa.free(txt);
+                        if (gpa.dupeSentinel(u8, txt, 0)) |z| {
+                            defer gpa.free(z);
+                            _ = sdl.SDL_SetClipboardText(z.ptr);
+                        } else |_| {}
+                        active.sel_active = false;
+                        return true;
+                    }
+                }
+                return true;
+            }
+            // Paste: Ctrl+Shift+V / Cmd+V (smart text + Claude Code image paste!)
+            if (app_mod and key == sdl.SDLK_V) {
+                pasteClipboard(ws, io);
+                return true;
+            }
+            // Windows ergonomic Claude image paste: Ctrl+V when clipboard contains an image
+            if (!is_macos and ctrl and !shift and !alt and key == sdl.SDLK_V) {
+                if (!sdl.SDL_HasClipboardText() and hasClipboardImage()) {
+                    if (ws.activeSession()) |active| {
+                        active.sel_active = false;
+                        active.writeInput("\x1bv");
+                    }
+                    return true;
+                }
+            }
+            // Font zoom: Ctrl+= / Ctrl+- / Ctrl+0 (Cmd on macOS)
+            if ((if (is_macos) gui else ctrl) and (key == sdl.SDLK_EQUALS or key == sdl.SDLK_KP_PLUS)) {
+                ws.cfg.term_font_size = @min(28.0, ws.cfg.term_font_size + 1.0);
+                rend.cached_term_px = 0;
+                ws.state_dirty = true;
+                return true;
+            }
+            if ((if (is_macos) gui else ctrl) and (key == sdl.SDLK_MINUS or key == sdl.SDLK_KP_MINUS)) {
+                ws.cfg.term_font_size = @max(10.0, ws.cfg.term_font_size - 1.0);
+                rend.cached_term_px = 0;
+                ws.state_dirty = true;
+                return true;
+            }
+            if ((if (is_macos) gui else ctrl) and key == sdl.SDLK_0) {
+                ws.cfg.term_font_size = 14.0;
+                rend.cached_term_px = 0;
+                ws.state_dirty = true;
+                return true;
+            }
+            // Shift+PageUp / Shift+PageDown: scrollback
+            if (shift and key == sdl.SDLK_PAGEUP) {
+                if (ws.activeSession()) |active| active.scrollBy(-@as(isize, @intCast(@max(@as(u16, 4), rend.layout.rows / 2))));
+                return true;
+            }
+            if (shift and key == sdl.SDLK_PAGEDOWN) {
+                if (ws.activeSession()) |active| active.scrollBy(@intCast(@max(@as(u16, 4), rend.layout.rows / 2)));
+                return true;
+            }
+
+            // 4. Forward encoded keystroke to active terminal pane
+            if (ws.activeSession()) |active| {
+                active.mutex.lockUncancelable(io);
+                const app_cursor = active.terminal.modes.get(.cursor_keys);
+                active.mutex.unlock(io);
+
+                var seq_buf: [32]u8 = undefined;
+                const seq = key_encoder.encodeKeyDown(key, mod, app_cursor, &seq_buf);
+                if (seq.len > 0) {
+                    active.sel_active = false;
+                    active.writeInput(seq);
+                    return true;
+                }
+            }
+            return false;
+        },
+
+        sdl.SDL_EVENT_DROP_FILE => {
+            const raw = ev.drop.data;
+            if (raw != null) {
+                const path = std.mem.span(raw);
+                if (path.len > 0) {
+                    if (ws.activeSession()) |active| {
+                        active.mutex.lockUncancelable(io);
+                        const bracketed = active.terminal.modes.get(.bracketed_paste);
+                        active.mutex.unlock(io);
+
+                        const needs_quotes = std.mem.indexOfScalar(u8, path, ' ') != null;
+                        if (bracketed) active.writeInput("\x1b[200~");
+                        if (needs_quotes) active.writeInput("\"");
+                        active.writeInput(path);
+                        if (needs_quotes) active.writeInput("\"");
+                        if (bracketed) active.writeInput("\x1b[201~");
+                        return true;
+                    }
+                }
+            }
+            return false;
+        },
+
+        sdl.SDL_EVENT_MOUSE_MOTION => {
+            mouse_x.* = ev.motion.x * dpi_scale.*;
+            mouse_y.* = ev.motion.y * dpi_scale.*;
+
+            // 0. Live Sidebar Scrollbar Drag
+            if (mouse_track.dragging_scrollbar) {
+                updateSidebarScrollFromMouse(ws, rend, mouse_y.*, dpi_scale.*);
+                return true;
+            }
+
+            // 1. Live Split-Pane Divider Drag Resize
+            if (mouse_track.dragging_divider) |div_idx| {
+                if (ws.activeTab()) |tab| {
+                    if (div_idx + 1 < tab.panes.items.len) {
+                        const m = rend.layout;
+                        const total_span = if (tab.split_dir == .horizontal) m.term_rect.w else m.term_rect.h;
+                        const rel = if (tab.split_dir == .horizontal)
+                            (mouse_x.* - m.term_rect.x) / @max(1.0, total_span)
+                        else
+                            (mouse_y.* - m.term_rect.y) / @max(1.0, total_span);
+
+                        var prefix: f32 = 0;
+                        for (0..div_idx) |i| prefix += tab.pane_weights[i];
+                        const pair_sum = tab.pane_weights[div_idx] + tab.pane_weights[div_idx + 1];
+                        const min_w: f32 = 0.14;
+                        const new_left = std.math.clamp(rel - prefix, min_w, @max(min_w, pair_sum - min_w));
+                        tab.pane_weights[div_idx] = new_left;
+                        tab.pane_weights[div_idx + 1] = @max(min_w, pair_sum - new_left);
+                        tab.normalizeWeights();
+                        return true;
+                    }
+                }
+            }
+
+            // 2. Sidebar Tab Drag-to-Reorder activation
+            if (ws.drag_candidate_tab_id != 0 and ws.dragging_tab_id == 0) {
+                if (@abs(mouse_y.* - ws.drag_start_y) >= 6.0 * dpi_scale.*) {
+                    ws.dragging_tab_id = ws.drag_candidate_tab_id;
+                    ws.color_picker_target = .none;
+                }
+            }
+            if (ws.dragging_tab_id != 0) return true;
+
+            // 3. Text Selection Drag
+            if (dragging_selection.*) {
+                if (ws.activeTab()) |tab| {
+                    if (tab.activePane()) |active| {
+                        const pl = rend.layout.panes[@min(tab.active_pane_idx, rend.layout.pane_count - 1)];
+                        const cell = pixelToCell(pl, rend.layout, mouse_x.*, mouse_y.*);
+                        active.sel_end_col = cell.col;
+                        active.sel_end_row = cell.row;
+                        active.sel_active = (active.sel_start_col != active.sel_end_col or active.sel_start_row != active.sel_end_row);
+                        return true;
+                    }
+                }
+            }
+
+            // 4. VT Mouse Hover / Drag forwarding (required for Claude Code + image-preview@better-claude!)
+            if (rend.layout.term_rect.contains(mouse_x.*, mouse_y.*) and ws.color_picker_target == .none) {
+                const mod = sdl.SDL_GetModState();
+                if ((mod & sdl.SDL_KMOD_SHIFT) == 0) {
+                    if (rend.paneIndexAt(mouse_x.*, mouse_y.*)) |pidx| {
+                        if (ws.activeTab()) |tab| {
+                            if (pidx < tab.panes.items.len) {
+                                const sess = tab.panes.items[pidx];
+                                const m_modes = queryMouseModes(sess, io);
+                                const want_motion = m_modes.any_event or (m_modes.button_event and mouse_track.held_btn != null);
+                                if (want_motion) {
+                                    const cell = pixelToCell(rend.layout.panes[pidx], rend.layout, mouse_x.*, mouse_y.*);
+                                    if (cell.col != mouse_track.last_col or cell.row != mouse_track.last_row or pidx != mouse_track.last_pane_idx) {
+                                        mouse_track.last_col = cell.col;
+                                        mouse_track.last_row = cell.row;
+                                        mouse_track.last_pane_idx = pidx;
+                                        const btn_code: u8 = mouse_track.held_btn orelse 3;
+                                        var seq_buf: [32]u8 = undefined;
+                                        const seq = key_encoder.encodeMouse(.motion, btn_code, cell.col, cell.row, mod, m_modes.sgr, &seq_buf);
+                                        if (seq.len > 0) sess.pty.write(seq) catch {};
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return true;
+        },
+
+        sdl.SDL_EVENT_MOUSE_BUTTON_DOWN => {
+            mouse_x.* = ev.button.x * dpi_scale.*;
+            mouse_y.* = ev.button.y * dpi_scale.*;
+            const btn = ev.button.button;
+
+            if (rend.hitTest(mouse_x.*, mouse_y.*)) |hit| {
+                if (hit.kind != .search_box) ws.search_focused = false;
+                if (hit.kind != .tab_row and hit.kind != .tab_tag_btn) {
+                    ws.edit_mode = .none;
+                    ws.edit_tab_id = 0;
+                }
+                if (hit.kind != .color_swatch_pick and hit.kind != .group_color_swatch and hit.kind != .tab_color_btn) {
+                    ws.color_picker_target = .none;
+                }
+                if (hit.kind != .hist_item and hit.kind != .hist_scope_toggle) {
+                    ws.history_palette_open = false;
+                }
+
+                switch (hit.kind) {
+                    .hist_scope_toggle => {
+                        ws.history_project_only = !ws.history_project_only;
+                        ws.refreshHistoryPalette();
+                        return true;
+                    },
+                    .hist_item => {
+                        if (btn == sdl.SDL_BUTTON_LEFT) {
+                            const shift_held = (sdl.SDL_GetModState() & sdl.SDL_KMOD_SHIFT) != 0;
+                            acceptHistoryPaletteItem(ws, @intCast(hit.id), !shift_held);
+                        }
+                        return true;
+                    },
+                    .ac_item => {
+                        if (btn == sdl.SDL_BUTTON_LEFT) {
+                            acceptAutocompleteSuggestion(ws, @intCast(hit.id));
+                        }
+                        return true;
+                    },
+                    .pane_close => {
+                        if (btn == sdl.SDL_BUTTON_LEFT or btn == sdl.SDL_BUTTON_MIDDLE) {
+                            ws.closePaneAt(hit.id, hit.extra);
+                        }
+                        return true;
+                    },
+                    .sidebar_scrollbar => {
+                        if (btn == sdl.SDL_BUTTON_LEFT) {
+                            mouse_track.dragging_scrollbar = true;
+                            updateSidebarScrollFromMouse(ws, rend, mouse_y.*, dpi_scale.*);
+                        }
+                        return true;
+                    },
+                    .color_swatch_pick => {
+                        const chosen: config.GroupColor = @enumFromInt(@as(u8, @intCast(hit.extra)));
+                        if (ws.color_picker_target == .group) {
+                            ws.setGroupColor(@intCast(hit.id), chosen);
+                        } else if (ws.color_picker_target == .tab) {
+                            ws.setTabColor(hit.id, chosen);
+                        }
+                        ws.color_picker_target = .none;
+                        return true;
+                    },
+                    .split_divider => {
+                        if (btn == sdl.SDL_BUTTON_LEFT) {
+                            mouse_track.dragging_divider = @intCast(hit.id);
+                        }
+                        return true;
+                    },
+                    .search_box => {
+                        ws.search_focused = true;
+                        return true;
+                    },
+                    .search_clear => {
+                        ws.search_len = 0;
+                        ws.search_focused = true;
+                        return true;
+                    },
+                    .new_tab_btn => {
+                        const m = rend.layout;
+                        _ = ws.newTab(m.cols, m.rows, null, "", "", "", null, null, null, true) catch {};
+                        return true;
+                    },
+                    .collapse_sidebar_btn => {
+                        ws.cfg.sidebar_visible = false;
+                        ws.saveStateAtomic();
+                        return true;
+                    },
+                    .expand_sidebar_btn => {
+                        ws.cfg.sidebar_visible = true;
+                        ws.saveStateAtomic();
+                        return true;
+                    },
+                    .group_header => {
+                        ws.toggleGroupCollapsed(@intCast(hit.id));
+                        return true;
+                    },
+                    .group_color_swatch => {
+                        ws.color_picker_target = .group;
+                        ws.color_picker_id = hit.id;
+                        ws.color_picker_anchor_x = mouse_x.* + 6 * dpi_scale.*;
+                        ws.color_picker_anchor_y = mouse_y.* + 8 * dpi_scale.*;
+                        return true;
+                    },
+                    .group_new_tab => {
+                        const gid: u32 = @intCast(hit.id);
+                        if (ws.findGroup(gid)) |g| {
+                            var pbuf: [512]u8 = undefined;
+                            const pslice = g.pathSlice();
+                            @memcpy(pbuf[0..pslice.len], pslice);
+                            const m = rend.layout;
+                            _ = ws.newTab(m.cols, m.rows, pbuf[0..pslice.len], "", "", "", gid, g.color, null, true) catch {};
+                        }
+                        return true;
+                    },
+                    .tab_tag_btn => {
+                        if (ws.findTab(hit.id)) |tab| startEdit(ws, tab, .edit_tag, io);
+                        return true;
+                    },
+                    .tab_color_btn => {
+                        ws.color_picker_target = .tab;
+                        ws.color_picker_id = hit.id;
+                        ws.color_picker_anchor_x = mouse_x.* + 6 * dpi_scale.*;
+                        ws.color_picker_anchor_y = mouse_y.* + 8 * dpi_scale.*;
+                        return true;
+                    },
+                    .tab_close => {
+                        ws.closeTab(hit.id);
+                        return true;
+                    },
+                    .tab_row => {
+                        if (btn == sdl.SDL_BUTTON_MIDDLE) {
+                            ws.closeTab(hit.id);
+                            return true;
+                        }
+                        if (btn == sdl.SDL_BUTTON_RIGHT) {
+                            // Right-click tab -> open inline 7-color swatch popover!
+                            ws.color_picker_target = .tab;
+                            ws.color_picker_id = hit.id;
+                            ws.color_picker_anchor_x = mouse_x.* + 6 * dpi_scale.*;
+                            ws.color_picker_anchor_y = mouse_y.* + 8 * dpi_scale.*;
+                            return true;
+                        }
+                        if (btn == sdl.SDL_BUTTON_LEFT) {
+                            ws.drag_candidate_tab_id = hit.id;
+                            ws.drag_start_y = mouse_y.*;
+                            const now_ms = session_mod.nowMs(io);
+                            if (last_click_tab_id.* == hit.id and (now_ms - last_click_ms.*) < 360) {
+                                ws.drag_candidate_tab_id = 0;
+                                if (ws.findTab(hit.id)) |tab| startEdit(ws, tab, .rename_tab, io);
+                            } else {
+                                ws.selectTab(hit.id);
+                            }
+                            last_click_tab_id.* = hit.id;
+                            last_click_ms.* = now_ms;
+                        }
+                        return true;
+                    },
+                }
+            }
+
+            // Click inside Ctrl+R palette box (e.g. search input) keeps it open; clicking outside closes it
+            if (ws.history_palette_open) {
+                if (rend.hist_palette_rect.contains(mouse_x.*, mouse_y.*)) {
+                    return true;
+                }
+                ws.history_palette_open = false;
+            }
+
+            // Click outside sidebar/popovers -> dismiss popovers & focus clicked split pane
+            ws.search_focused = false;
+            ws.edit_mode = .none;
+            ws.edit_tab_id = 0;
+            ws.color_picker_target = .none;
+
+            if (rend.layout.term_rect.contains(mouse_x.*, mouse_y.*)) {
+                if (rend.paneIndexAt(mouse_x.*, mouse_y.*)) |pidx| {
+                    ws.focusPaneIndex(pidx);
+
+                    const mod = sdl.SDL_GetModState();
+                    const shift_bypass = (mod & sdl.SDL_KMOD_SHIFT) != 0;
+
+                    if (!shift_bypass) {
+                        if (ws.activeSession()) |active| {
+                            const m_modes = queryMouseModes(active, io);
+                            if (m_modes.enabled) {
+                                const btn_code: u8 = switch (btn) {
+                                    sdl.SDL_BUTTON_LEFT => 0,
+                                    sdl.SDL_BUTTON_MIDDLE => 1,
+                                    sdl.SDL_BUTTON_RIGHT => 2,
+                                    else => 0,
+                                };
+                                const cell = pixelToCell(rend.layout.panes[pidx], rend.layout, mouse_x.*, mouse_y.*);
+                                mouse_track.last_col = cell.col;
+                                mouse_track.last_row = cell.row;
+                                mouse_track.last_pane_idx = pidx;
+                                mouse_track.held_btn = btn_code;
+                                var seq_buf: [32]u8 = undefined;
+                                const seq = key_encoder.encodeMouse(.press, btn_code, cell.col, cell.row, mod, m_modes.sgr, &seq_buf);
+                                if (seq.len > 0) active.pty.write(seq) catch {};
+                                return true;
+                            }
+                        }
+                    }
+
+                    if (btn == sdl.SDL_BUTTON_RIGHT) {
+                        pasteClipboard(ws, io);
+                        return true;
+                    }
+                    if (btn == sdl.SDL_BUTTON_LEFT) {
+                        if (ws.activeSession()) |active| {
+                            const cell = pixelToCell(rend.layout.panes[pidx], rend.layout, mouse_x.*, mouse_y.*);
+                            active.sel_start_col = cell.col;
+                            active.sel_start_row = cell.row;
+                            active.sel_end_col = cell.col;
+                            active.sel_end_row = cell.row;
+                            active.sel_active = false;
+                            dragging_selection.* = true;
+                        }
+                    }
+                }
+            }
+            return true;
+        },
+
+        sdl.SDL_EVENT_MOUSE_BUTTON_UP => {
+            mouse_x.* = ev.button.x * dpi_scale.*;
+            mouse_y.* = ev.button.y * dpi_scale.*;
+            const btn = ev.button.button;
+
+            if (btn == sdl.SDL_BUTTON_LEFT) {
+                dragging_selection.* = false;
+
+                if (mouse_track.dragging_scrollbar) {
+                    mouse_track.dragging_scrollbar = false;
+                    return true;
+                }
+
+                if (mouse_track.dragging_divider != null) {
+                    mouse_track.dragging_divider = null;
+                    ws.saveStateAtomic();
+                    return true;
+                }
+
+                // Finish Sidebar Tab Drag-to-Reorder!
+                if (ws.dragging_tab_id != 0) {
+                    if (ws.drag_drop_target_tab_id != 0) {
+                        ws.moveTab(
+                            ws.dragging_tab_id,
+                            ws.drag_drop_target_tab_id,
+                            ws.drag_drop_target_group_id,
+                            ws.drag_drop_after,
+                        );
+                    }
+                    ws.dragging_tab_id = 0;
+                    ws.drag_candidate_tab_id = 0;
+                    ws.drag_drop_target_tab_id = 0;
+                    return true;
+                }
+                ws.drag_candidate_tab_id = 0;
+            }
+
+            if (mouse_track.held_btn) |held| {
+                mouse_track.held_btn = null;
+                if (ws.activeTab()) |tab| {
+                    const pidx = @min(mouse_track.last_pane_idx, tab.panes.items.len - 1);
+                    const sess = tab.panes.items[pidx];
+                    const m_modes = queryMouseModes(sess, io);
+                    if (m_modes.enabled and !m_modes.x10_only) {
+                        const mod = sdl.SDL_GetModState();
+                        const pl = rend.layout.panes[@min(pidx, rend.layout.pane_count - 1)];
+                        const cell = pixelToCell(pl, rend.layout, mouse_x.*, mouse_y.*);
+                        var seq_buf: [32]u8 = undefined;
+                        const seq = key_encoder.encodeMouse(.release, held, cell.col, cell.row, mod, m_modes.sgr, &seq_buf);
+                        if (seq.len > 0) sess.pty.write(seq) catch {};
+                    }
+                }
+            }
+            return false;
+        },
+
+        sdl.SDL_EVENT_MOUSE_WHEEL => {
+            const dy = ev.wheel.y;
+            if (ws.history_palette_open and rend.hist_palette_rect.contains(mouse_x.*, mouse_y.*)) {
+                if (ws.history_count > 1) {
+                    if (dy > 0) {
+                        ws.history_selected_idx = if (ws.history_selected_idx == 0)
+                            ws.history_count - 1
+                        else
+                            ws.history_selected_idx - 1;
+                    } else if (dy < 0) {
+                        ws.history_selected_idx = (ws.history_selected_idx + 1) % ws.history_count;
+                    }
+                }
+                return true;
+            }
+            if (ws.cfg.sidebar_visible and rend.layout.sidebar_rect.contains(mouse_x.*, mouse_y.*)) {
+                ws.sidebar_scroll_y = std.math.clamp(
+                    ws.sidebar_scroll_y - dy * 42.0 * dpi_scale.*,
+                    0.0,
+                    rend.sidebar_max_scroll,
+                );
+                return true;
+            }
+            if (rend.paneIndexAt(mouse_x.*, mouse_y.*)) |pidx| {
+                if (ws.activeTab()) |tab| {
+                    if (pidx < tab.panes.items.len) {
+                        const sess = tab.panes.items[pidx];
+                        const mod = sdl.SDL_GetModState();
+                        const m_modes = queryMouseModes(sess, io);
+                        if (m_modes.enabled and (mod & sdl.SDL_KMOD_SHIFT) == 0) {
+                            const cell = pixelToCell(rend.layout.panes[pidx], rend.layout, mouse_x.*, mouse_y.*);
+                            const kind: key_encoder.MouseEventKind = if (dy > 0) .wheel_up else .wheel_down;
+                            var seq_buf: [32]u8 = undefined;
+                            const seq = key_encoder.encodeMouse(kind, 0, cell.col, cell.row, mod, m_modes.sgr, &seq_buf);
+                            if (seq.len > 0) sess.pty.write(seq) catch {};
+                            return true;
+                        }
+                        const lines: isize = if (dy > 0) -3 else 3;
+                        sess.scrollBy(lines);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        },
+
+        else => return false,
+    }
+}
+
+const MouseModes = struct {
+    enabled: bool = false,
+    x10_only: bool = false,
+    button_event: bool = false,
+    any_event: bool = false,
+    sgr: bool = false,
+};
+
+fn queryMouseModes(sess: *session_mod.Session, io: std.Io) MouseModes {
+    sess.mutex.lockUncancelable(io);
+    defer sess.mutex.unlock(io);
+    const x10 = sess.terminal.modes.get(.mouse_event_x10);
+    const normal = sess.terminal.modes.get(.mouse_event_normal);
+    const btn = sess.terminal.modes.get(.mouse_event_button);
+    const any = sess.terminal.modes.get(.mouse_event_any);
+    const sgr = sess.terminal.modes.get(.mouse_format_sgr);
+    return .{
+        .enabled = x10 or normal or btn or any,
+        .x10_only = x10 and !normal and !btn and !any,
+        .button_event = btn,
+        .any_event = any,
+        .sgr = sgr,
+    };
+}
+
+fn pasteClipboard(ws: *workspace_mod.Workspace, io: std.Io) void {
+    const active = ws.activeSession() orelse return;
+
+    if (!sdl.SDL_HasClipboardText() and hasClipboardImage()) {
+        active.sel_active = false;
+        active.writeInput(if (builtin.os.tag == .windows) "\x1bv" else "\x16");
+        return;
+    }
+
+    const raw = sdl.SDL_GetClipboardText();
+    if (raw == null) return;
+    defer sdl.SDL_free(raw);
+    const slice = std.mem.span(raw);
+    if (slice.len == 0) {
+        if (hasClipboardImage()) {
+            active.sel_active = false;
+            active.writeInput(if (builtin.os.tag == .windows) "\x1bv" else "\x16");
+        }
+        return;
+    }
+
+    active.mutex.lockUncancelable(io);
+    const bracketed = active.terminal.modes.get(.bracketed_paste);
+    active.mutex.unlock(io);
+
+    if (bracketed) active.writeInput("\x1b[200~");
+    active.writeInput(slice);
+    if (bracketed) active.writeInput("\x1b[201~");
+}
+
+fn startEdit(ws: *workspace_mod.Workspace, tab: *workspace_mod.Tab, mode: workspace_mod.InlineEditMode, io: std.Io) void {
+    var tmp_buf: [128]u8 = undefined;
+    const init_txt = switch (mode) {
+        .rename_tab => tab.displayName(io, &tmp_buf),
+        .edit_tag => tab.tagSlice(),
+        .none => "",
+    };
+    const n = @min(init_txt.len, ws.edit_buf.len);
+    @memcpy(ws.edit_buf[0..n], init_txt[0..n]);
+    ws.edit_len = n;
+    ws.edit_mode = mode;
+    ws.edit_tab_id = tab.id;
+    ws.search_focused = false;
+    ws.color_picker_target = .none;
+}
+
+fn pixelToCell(pl: renderer_mod.PaneLayout, m: renderer_mod.LayoutMetrics, px: f32, py: f32) struct { col: i32, row: i32 } {
+    const c_raw: i32 = @intFromFloat(@floor((px - pl.grid_rect.x) / m.cell_w));
+    const r_raw: i32 = @intFromFloat(@floor((py - pl.grid_rect.y) / m.cell_h));
+    return .{
+        .col = std.math.clamp(c_raw, 0, @as(i32, pl.cols) - 1),
+        .row = std.math.clamp(r_raw, 0, @as(i32, pl.rows) - 1),
+    };
+}
+
+fn appendTextToBuf(buf: []u8, len: *usize, txt: []const u8) void {
+    const avail = buf.len - len.*;
+    const n = @min(avail, txt.len);
+    @memcpy(buf[len.* .. len.* + n], txt[0..n]);
+    len.* += n;
+}
+
+fn acceptAutocompleteSuggestion(ws: *workspace_mod.Workspace, idx: usize) void {
+    if (idx >= ws.ac_count) return;
+    const active = ws.activeSession() orelse return;
+    const cmd = ws.ac_suggestions[idx].cmd;
+    if (cmd.len == 0) return;
+
+    const prefix = ws.ac_prefix[0..ws.ac_prefix_len];
+    active.sel_active = false;
+    if (ws.ac_cursor_at_end and cmd.len > prefix.len and std.ascii.eqlIgnoreCase(cmd[0..prefix.len], prefix)) {
+        active.writeInput(cmd[prefix.len..]);
+    } else {
+        active.writeInput("\x15");
+        active.writeInput(cmd);
+    }
+    ws.ac_dismissed = true;
+    ws.ac_count = 0;
+}
+
+fn acceptHistoryPaletteItem(ws: *workspace_mod.Workspace, idx: usize, run_now: bool) void {
+    ws.history_palette_open = false;
+    if (idx >= ws.history_count) return;
+    const active = ws.activeSession() orelse return;
+    const cmd = ws.history_results[idx].cmd;
+    if (cmd.len == 0) return;
+
+    active.sel_active = false;
+    active.writeInput("\x15");
+    active.writeInput(cmd);
+    if (run_now) active.writeInput("\r");
+    ws.ac_dismissed = true;
+    ws.ac_count = 0;
+}
+
+fn updateSidebarScrollFromMouse(
+    ws: *workspace_mod.Workspace,
+    rend: *const renderer_mod.Renderer,
+    mouse_y: f32,
+    dpi_scale: f32,
+) void {
+    if (rend.sidebar_max_scroll <= 0.5) {
+        ws.sidebar_scroll_y = 0;
+        return;
+    }
+    const list_r = rend.sidebar_list_rect;
+    const track_y = list_r.y + 2.0 * dpi_scale;
+    const track_h = @max(16.0, list_r.h - 4.0 * dpi_scale);
+    const visible_ratio = std.math.clamp(list_r.h / @max(1.0, rend.sidebar_content_h), 0.08, 1.0);
+    const thumb_h = @max(22.0 * dpi_scale, track_h * visible_ratio);
+    const usable = @max(1.0, track_h - thumb_h);
+    const frac = std.math.clamp((mouse_y - track_y - thumb_h * 0.5) / usable, 0.0, 1.0);
+    ws.sidebar_scroll_y = frac * rend.sidebar_max_scroll;
+}
+
+fn popUtf8Char(buf: []u8, len: *usize) void {
+    if (len.* == 0) return;
+    var i = len.* - 1;
+    while (i > 0 and (buf[i] & 0xC0) == 0x80) : (i -= 1) {}
+    len.* = i;
+}

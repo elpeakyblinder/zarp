@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Zarp Website
+    url: https://zarp.guijosa.dev
+    about: Downloads, keyboard shortcuts, and project overview
+  - name: Security Vulnerability
+    url: https://github.com/elpeakyblinder/zarp/blob/main/SECURITY.md
+    about: Please report security issues privately instead of opening a public issue

@@ -1,0 +1,9 @@
+* text=auto eol=lf
+*.zig text eol=lf
+*.zsh text eol=lf
+*.yml text eol=lf
+*.md text eol=lf
+*.ps1 text eol=crlf
+*.rc text eol=crlf
+*.png binary
+*.ico binary

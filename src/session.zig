@@ -1,0 +1,666 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const ghostty_vt = @import("ghostty-vt");
+const config = @import("config.zig");
+const git_info = @import("git_info.zig");
+const pty_mod = @import("pty.zig");
+
+pub const TaskStatus = enum {
+    idle,
+    running,
+    done,
+    waiting_input,
+    exited,
+};
+
+pub const BlockRecord = struct {
+    command: [128]u8 = undefined,
+    command_len: usize = 0,
+    exit_code: ?i32 = null,
+    duration_ms: u64 = 0,
+    finished: bool = false,
+
+    pub fn commandSlice(self: *const BlockRecord) []const u8 {
+        return self.command[0..self.command_len];
+    }
+
+    pub fn setCommand(self: *BlockRecord, s: []const u8) void {
+        const n = @min(s.len, self.command.len);
+        @memcpy(self.command[0..n], s[0..n]);
+        self.command_len = n;
+    }
+};
+
+pub const WakeupFn = *const fn (session_id: u64, is_metadata: bool) void;
+
+/// A single terminal tab/session.
+/// Heap-allocated so `terminal` has a stable address for `TerminalStream.Handler` callbacks.
+/// Designed for 20+ concurrent tabs:
+///   - Background tabs NEVER allocate a RenderState or touch the GPU.
+///   - Scrollback is strictly capped per tab via Ghostty's page pruner.
+///   - Git branch is detected by directly reading `.git/HEAD` (zero process spawns).
+pub const Session = struct {
+    id: u64,
+    group_id: u32,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+
+    // Core VT state & PTY (always accessed under `mutex`)
+    mutex: std.Io.Mutex = .init,
+    terminal: ghostty_vt.Terminal,
+    stream: ghostty_vt.TerminalStream = undefined,
+    stream_initialized: bool = false,
+    pty: pty_mod.Pty,
+
+    reader_thread: ?std.Thread = null,
+    wakeup_fn: ?WakeupFn = null,
+
+    // Dirty & lifecycle flags (atomic for lock-free UI polling)
+    dirty: std.atomic.Value(bool) = .init(true),
+    cwd_changed: std.atomic.Value(bool) = .init(false),
+    alive: std.atomic.Value(bool) = .init(true),
+    closing: std.atomic.Value(bool) = .init(false),
+
+    // Metadata shown in Warp-style vertical sidebar & hover tooltip
+    custom_name: [96]u8 = undefined,
+    custom_name_len: usize = 0,
+
+    title: [128]u8 = undefined,
+    title_len: usize = 0,
+
+    cwd: [512]u8 = undefined,
+    cwd_len: usize = 0,
+
+    last_command: [128]u8 = undefined,
+    last_command_len: usize = 0,
+
+    last_notification: [160]u8 = undefined,
+    last_notification_len: usize = 0,
+
+    git: git_info.GitInfo = .{},
+    last_git_check_ms: i64 = 0,
+
+    // Task / Agent (Claude Code) tracking & prompt state (for Warp-style inline autocomplete)
+    status: TaskStatus = .idle,
+    is_claude: bool = false,
+    unread: bool = false,
+    at_prompt: bool = false,
+    has_pending_history: bool = false,
+    pending_history_cmd: [256]u8 = undefined,
+    pending_history_len: usize = 0,
+    last_exit_code: ?i32 = null,
+    cmd_start_ms: i64 = 0,
+    last_duration_ms: u64 = 0,
+    last_output_ms: i64 = 0,
+    last_sidebar_notify_ms: i64 = 0,
+
+    // Recent OSC 133 command blocks metadata (capped ring)
+    blocks: std.ArrayList(BlockRecord) = .empty,
+
+    // Viewport dimensions in cells
+    cols: u16,
+    rows: u16,
+    cell_w_px: u32 = 8,
+    cell_h_px: u32 = 16,
+
+    // Selection state (viewport coords)
+    sel_active: bool = false,
+    sel_start_col: i32 = 0,
+    sel_start_row: i32 = 0,
+    sel_end_col: i32 = 0,
+    sel_end_row: i32 = 0,
+
+    pub const CreateOptions = struct {
+        id: u64,
+        group_id: u32,
+        cols: u16,
+        rows: u16,
+        cwd: []const u8,
+        shell_override: []const u8 = "",
+        integration_script: []const u8 = "",
+        custom_name: []const u8 = "",
+        cfg: *const config.AppConfig,
+        wakeup_fn: ?WakeupFn = null,
+    };
+
+    pub fn create(io: std.Io, gpa: std.mem.Allocator, opts: CreateOptions) !*Session {
+        const self = try gpa.create(Session);
+        errdefer gpa.destroy(self);
+
+        // Build Ghostty terminal with Warp-inspired palette & strict scrollback memory budget
+        var vt_colors: ghostty_vt.Terminal.Colors = .default;
+        vt_colors.background = .init(.{
+            .r = config.Theme.term_bg.r,
+            .g = config.Theme.term_bg.g,
+            .b = config.Theme.term_bg.b,
+        });
+        vt_colors.foreground = .init(.{
+            .r = config.Theme.text_primary.r,
+            .g = config.Theme.text_primary.g,
+            .b = config.Theme.text_primary.b,
+        });
+        for (config.Theme.ansi_palette, 0..) |col, i| {
+            vt_colors.palette.set(@intCast(i), .{ .r = col.r, .g = col.g, .b = col.b });
+        }
+
+        const term = try ghostty_vt.Terminal.init(io, gpa, .{
+            .cols = @max(@as(u16, 10), opts.cols),
+            .rows = @max(@as(u16, 4), opts.rows),
+            .max_scrollback_bytes = opts.cfg.max_scrollback_bytes,
+            .max_scrollback_lines = opts.cfg.max_scrollback_lines,
+            .colors = vt_colors,
+            .default_cursor_style = .bar,
+            .default_cursor_blink = true,
+            .kitty_image_storage_limit = 64 * 1024 * 1024,
+            .kitty_image_loading_limits = .{
+                .file = true,
+                .temporary_file = .disabled,
+                .shared_memory = false,
+            },
+        });
+        errdefer {
+            var t = term;
+            t.deinit(gpa);
+        }
+
+        const pty = try pty_mod.Pty.spawn(gpa, .{
+            .cols = @max(@as(u16, 10), opts.cols),
+            .rows = @max(@as(u16, 4), opts.rows),
+            .cwd = opts.cwd,
+            .shell_override = opts.shell_override,
+            .integration_script = opts.integration_script,
+        });
+        errdefer {
+            var p = pty;
+            p.close();
+        }
+
+        self.* = .{
+            .id = opts.id,
+            .group_id = opts.group_id,
+            .gpa = gpa,
+            .io = io,
+            .terminal = term,
+            .pty = pty,
+            .wakeup_fn = opts.wakeup_fn,
+            .cols = @max(@as(u16, 10), opts.cols),
+            .rows = @max(@as(u16, 4), opts.rows),
+        };
+
+        self.setCwd(opts.cwd);
+        if (opts.custom_name.len > 0) {
+            self.setCustomName(opts.custom_name);
+        }
+        self.git = git_info.detect(io, self.cwdSlice());
+        self.last_git_check_ms = nowMs(io);
+        self.last_output_ms = self.last_git_check_ms;
+
+        // Wire Ghostty VT stream + full Effects callbacks (now that `self` has a permanent heap address!)
+        self.stream = self.terminal.vtStream();
+        self.stream.handler.effects = .{
+            .write_pty = &onWritePty,
+            .bell = &onBell,
+            .desktop_notification = &onDesktopNotification,
+            .drop = null,
+            .color_scheme = &onColorScheme,
+            .device_attributes = &onDeviceAttributes,
+            .enquiry = null,
+            .size = &onSizeQuery,
+            .title_changed = &onTitleChanged,
+            .pwd_changed = &onPwdChanged,
+            .progress_report = &onProgressReport,
+            .program_status = &onProgramStatus,
+            .semantic_prompt = &onSemanticPrompt,
+            .reset = &onReset,
+            .resize_window = null,
+            .clipboard_write = null,
+            .clipboard_read = null,
+            .xtversion = &onXtVersion,
+            .render_hold = null,
+        };
+        self.stream_initialized = true;
+
+        // Spawn dedicated blocking PTY reader thread (0% CPU when shell is idle!)
+        self.reader_thread = try std.Thread.spawn(.{}, readerThreadMain, .{self});
+        return self;
+    }
+
+    pub fn destroy(self: *Session) void {
+        self.closing.store(true, .release);
+        self.pty.close();
+        if (self.reader_thread) |t| {
+            t.join();
+            self.reader_thread = null;
+        }
+        if (self.stream_initialized) {
+            self.stream.deinit();
+            self.stream_initialized = false;
+        }
+        self.blocks.deinit(self.gpa);
+        self.terminal.deinit(self.gpa);
+        self.gpa.destroy(self);
+    }
+
+    fn readerThreadMain(self: *Session) void {
+        var buf: [16384]u8 = undefined;
+        while (!self.closing.load(.acquire)) {
+            const n = self.pty.read(&buf) catch break;
+            if (n == 0) break;
+
+            const chunk = buf[0..n];
+            const now = nowMs(self.io);
+
+            self.mutex.lockUncancelable(self.io);
+            self.stream.nextSlice(chunk);
+            self.last_output_ms = now;
+            if (self.status == .idle and n > 32) {
+                // Heuristically recognize sustained activity when shell doesn't emit OSC 133
+                self.checkClaudeHeuristics(chunk);
+            } else {
+                self.checkClaudeHeuristics(chunk);
+            }
+            const should_notify_sidebar = (now - self.last_sidebar_notify_ms) >= 180;
+            if (should_notify_sidebar) {
+                self.last_sidebar_notify_ms = now;
+            }
+            self.mutex.unlock(self.io);
+
+            self.dirty.store(true, .release);
+            if (self.wakeup_fn) |wake| {
+                wake(self.id, !should_notify_sidebar);
+            }
+        }
+
+        self.mutex.lockUncancelable(self.io);
+        self.status = .exited;
+        self.mutex.unlock(self.io);
+
+        self.alive.store(false, .release);
+        self.dirty.store(true, .release);
+        if (self.wakeup_fn) |wake| {
+            wake(self.id, false);
+        }
+    }
+
+    fn checkClaudeHeuristics(self: *Session, chunk: []const u8) void {
+        if (!self.is_claude) {
+            if (std.mem.indexOf(u8, chunk, "Claude Code") != null or
+                std.mem.indexOf(u8, chunk, "\xe2\x9c\xb3") != null) // ✳ U+2733
+            {
+                self.is_claude = true;
+            }
+        }
+    }
+
+    pub fn writeInput(self: *Session, data: []const u8) void {
+        if (!self.alive.load(.acquire) or data.len == 0) return;
+        // Snap viewport back to bottom on typing
+        self.mutex.lockUncancelable(self.io);
+        self.terminal.scrollViewport(.bottom);
+        self.mutex.unlock(self.io);
+        self.pty.write(data) catch {};
+    }
+
+    pub fn resize(self: *Session, cols: u16, rows: u16, cell_w_px: u32, cell_h_px: u32) void {
+        const c = @max(@as(u16, 10), cols);
+        const r = @max(@as(u16, 4), rows);
+        if (c == self.cols and r == self.rows and cell_w_px == self.cell_w_px and cell_h_px == self.cell_h_px) {
+            return;
+        }
+        self.mutex.lockUncancelable(self.io);
+        self.cols = c;
+        self.rows = r;
+        self.cell_w_px = cell_w_px;
+        self.cell_h_px = cell_h_px;
+        self.terminal.resize(self.gpa, .{
+            .cols = c,
+            .rows = r,
+            .cell_size_px = .{ .width = cell_w_px, .height = cell_h_px },
+        }) catch {};
+        self.mutex.unlock(self.io);
+
+        self.pty.resize(c, r) catch {};
+        self.dirty.store(true, .release);
+    }
+
+    pub fn scrollBy(self: *Session, delta_rows: isize) void {
+        self.mutex.lockUncancelable(self.io);
+        self.terminal.scrollViewport(.{ .delta = delta_rows });
+        self.mutex.unlock(self.io);
+        self.dirty.store(true, .release);
+    }
+
+    pub fn refreshGitIfStale(self: *Session, now_ms: i64, interval_ms: i64) void {
+        if (now_ms - self.last_git_check_ms < interval_ms) return;
+        self.last_git_check_ms = now_ms;
+
+        var cwd_copy: [512]u8 = undefined;
+        var cwd_len: usize = 0;
+        self.mutex.lockUncancelable(self.io);
+        cwd_len = self.cwd_len;
+        @memcpy(cwd_copy[0..cwd_len], self.cwd[0..cwd_len]);
+        self.mutex.unlock(self.io);
+
+        const fresh = git_info.detect(self.io, cwd_copy[0..cwd_len]);
+
+        self.mutex.lockUncancelable(self.io);
+        self.git = fresh;
+        self.mutex.unlock(self.io);
+    }
+
+    // ---- Helpers for text fields (call with mutex held or on main thread snapshot) ----
+
+    pub fn displayName(self: *const Session) []const u8 {
+        if (self.custom_name_len > 0) return self.custom_name[0..self.custom_name_len];
+        if (self.title_len > 0) return self.title[0..self.title_len];
+        if (self.last_command_len > 0) return self.last_command[0..self.last_command_len];
+        return git_info.baseName(self.cwd[0..self.cwd_len]);
+    }
+
+    pub fn cwdSlice(self: *const Session) []const u8 {
+        return self.cwd[0..self.cwd_len];
+    }
+
+    pub fn setCustomName(self: *Session, s: []const u8) void {
+        const trimmed = std.mem.trim(u8, s, " \t\r\n");
+        const n = @min(trimmed.len, self.custom_name.len);
+        @memcpy(self.custom_name[0..n], trimmed[0..n]);
+        self.custom_name_len = n;
+    }
+
+    pub fn setTitle(self: *Session, s: []const u8) void {
+        const trimmed = std.mem.trim(u8, s, " \t\r\n");
+        // Ignore raw Windows shell executable paths (e.g. C:\WINDOWS\System32\...\powershell.exe)
+        // so the sidebar shows the clean project/folder name until a real command runs.
+        if (containsIgnoreCase(trimmed, "\\powershell.exe") or
+            containsIgnoreCase(trimmed, "\\pwsh.exe") or
+            containsIgnoreCase(trimmed, "\\cmd.exe") or
+            std.ascii.eqlIgnoreCase(trimmed, "Windows PowerShell"))
+        {
+            return;
+        }
+        const n = @min(trimmed.len, self.title.len);
+        @memcpy(self.title[0..n], trimmed[0..n]);
+        self.title_len = n;
+
+        // Detect Claude Code titles (e.g. "✳ Aviso de uso..." or "claude")
+        if (std.mem.indexOf(u8, trimmed, "\xe2\x9c\xb3") != null or
+            containsIgnoreCase(trimmed, "claude"))
+        {
+            self.is_claude = true;
+        }
+    }
+
+    pub fn setCwd(self: *Session, raw: []const u8) void {
+        self.cwd_len = git_info.normalizePath(raw, &self.cwd);
+    }
+
+    pub fn setLastCommand(self: *Session, s: []const u8) void {
+        const trimmed = std.mem.trim(u8, s, " \t\r\n");
+        const n = @min(trimmed.len, self.last_command.len);
+        @memcpy(self.last_command[0..n], trimmed[0..n]);
+        self.last_command_len = n;
+        if (containsIgnoreCase(trimmed, "claude")) {
+            self.is_claude = true;
+        }
+    }
+
+    pub fn setNotification(self: *Session, s: []const u8) void {
+        const trimmed = std.mem.trim(u8, s, " \t\r\n");
+        const n = @min(trimmed.len, self.last_notification.len);
+        @memcpy(self.last_notification[0..n], trimmed[0..n]);
+        self.last_notification_len = n;
+    }
+
+    /// Extract selected viewport text (if mouse drag selection is active).
+    pub fn copySelectionText(self: *Session, gpa: std.mem.Allocator) !?[]u8 {
+        if (!self.sel_active) return null;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        var r0 = self.sel_start_row;
+        var c0 = self.sel_start_col;
+        var r1 = self.sel_end_row;
+        var c1 = self.sel_end_col;
+        if (r0 > r1 or (r0 == r1 and c0 > c1)) {
+            std.mem.swap(i32, &r0, &r1);
+            std.mem.swap(i32, &c0, &c1);
+        }
+
+        // Dump visible viewport string and slice selected rows/cols cleanly
+        const plain = try self.terminal.plainString(gpa);
+        defer gpa.free(plain);
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(gpa);
+
+        var row_idx: i32 = 0;
+        var lines = std.mem.splitScalar(u8, plain, '\n');
+        while (lines.next()) |line| : (row_idx += 1) {
+            if (row_idx < r0 or row_idx > r1) continue;
+            if (out.items.len > 0) try out.append(gpa, '\n');
+
+            const start_col: usize = if (row_idx == r0) @intCast(@max(@as(i32, 0), c0)) else 0;
+            const end_col: usize = if (row_idx == r1) @intCast(@max(@as(i32, 0), c1) + 1) else std.math.maxInt(usize);
+
+            var col: usize = 0;
+            var it = (std.unicode.Utf8View.initUnchecked(line)).iterator();
+            while (it.nextCodepointSlice()) |cp_slice| : (col += 1) {
+                if (col >= start_col and col < end_col) {
+                    try out.appendSlice(gpa, cp_slice);
+                }
+            }
+        }
+        if (out.items.len == 0) {
+            out.deinit(gpa);
+            return null;
+        }
+        return try out.toOwnedSlice(gpa);
+    }
+
+    // ---- Ghostty VT Stream Effects Callbacks (called with `self.mutex` held) ----
+
+    fn fromHandler(handler: *ghostty_vt.TerminalStream.Handler) *Session {
+        return @fieldParentPtr("terminal", handler.terminal);
+    }
+
+    fn onWritePty(handler: *ghostty_vt.TerminalStream.Handler, data: []const u8) void {
+        const self = fromHandler(handler);
+        self.pty.write(data) catch {};
+    }
+
+    fn onBell(handler: *ghostty_vt.TerminalStream.Handler) void {
+        const self = fromHandler(handler);
+        self.unread = true;
+    }
+
+    fn onDesktopNotification(
+        handler: *ghostty_vt.TerminalStream.Handler,
+        notif: ghostty_vt.StreamAction.ShowDesktopNotification,
+    ) void {
+        const self = fromHandler(handler);
+        if (notif.body.len > 0) {
+            self.setNotification(notif.body);
+        } else if (notif.title.len > 0) {
+            self.setNotification(notif.title);
+        }
+        self.unread = true;
+        self.status = .done;
+    }
+
+    fn onColorScheme(_: *ghostty_vt.TerminalStream.Handler) ?ghostty_vt.device_status.ColorScheme {
+        return .dark;
+    }
+
+    fn onDeviceAttributes(_: *ghostty_vt.TerminalStream.Handler) ghostty_vt.device_attributes.Attributes {
+        return .{};
+    }
+
+    fn onSizeQuery(handler: *ghostty_vt.TerminalStream.Handler) ?ghostty_vt.size_report.Size {
+        const self = fromHandler(handler);
+        return .{
+            .rows = self.rows,
+            .columns = self.cols,
+            .cell_width = @intCast(@max(@as(u32, 1), self.cell_w_px)),
+            .cell_height = @intCast(@max(@as(u32, 1), self.cell_h_px)),
+        };
+    }
+
+    fn onTitleChanged(handler: *ghostty_vt.TerminalStream.Handler) void {
+        const self = fromHandler(handler);
+        if (self.terminal.getTitle()) |t| {
+            self.setTitle(t);
+        }
+    }
+
+    fn onPwdChanged(handler: *ghostty_vt.TerminalStream.Handler) void {
+        const self = fromHandler(handler);
+        if (self.terminal.getPwd()) |pwd| {
+            self.setCwd(pwd);
+            // Force immediate git refresh & debounced workspace auto-save
+            self.last_git_check_ms = 0;
+            self.cwd_changed.store(true, .release);
+        }
+    }
+
+    fn onProgressReport(
+        handler: *ghostty_vt.TerminalStream.Handler,
+        report: ghostty_vt.osc.Command.ProgressReport,
+    ) void {
+        const self = fromHandler(handler);
+        switch (report.state) {
+            .set, .indeterminate => self.status = .running,
+            .remove => {
+                if (self.status == .running) {
+                    self.status = .done;
+                    self.unread = true;
+                }
+            },
+            .@"error", .pause => {
+                self.status = .waiting_input;
+                self.unread = true;
+            },
+        }
+    }
+
+    fn onXtVersion(_: *ghostty_vt.TerminalStream.Handler) []const u8 {
+        return "zarp 0.1.0";
+    }
+
+    fn onProgramStatus(
+        handler: *ghostty_vt.TerminalStream.Handler,
+        report: ghostty_vt.osc.Command.ProgramStatus.Report,
+    ) void {
+        const self = fromHandler(handler);
+        if (report.readOption(.app)) |app| {
+            if (containsIgnoreCase(app, "claude")) self.is_claude = true;
+        }
+        if (report.readOption(.msg)) |msg| {
+            self.setNotification(msg);
+        } else if (report.readOption(.title)) |title| {
+            self.setNotification(title);
+        }
+        switch (report.state) {
+            .working => self.status = .running,
+            .done => {
+                self.status = .done;
+                self.unread = true;
+            },
+            .blocked, .@"error" => {
+                self.status = .waiting_input;
+                self.unread = true;
+            },
+            .idle, .clear => self.status = .idle,
+        }
+    }
+
+    fn onSemanticPrompt(
+        handler: *ghostty_vt.TerminalStream.Handler,
+        sp: ghostty_vt.SemanticPrompt,
+    ) void {
+        const self = fromHandler(handler);
+        const now = nowMs(self.io);
+        switch (sp.kind) {
+            .prompt_start => {
+                self.at_prompt = false;
+                if (self.status == .running) {
+                    self.status = .idle;
+                }
+            },
+            .input_start => {
+                self.at_prompt = true;
+                if (self.status == .running) {
+                    self.status = .idle;
+                }
+            },
+            .output_start => {
+                self.at_prompt = false;
+                self.status = .running;
+                self.cmd_start_ms = now;
+                const cmd_src = if (sp.command.len > 0)
+                    sp.command
+                else if (self.title_len > 0)
+                    self.title[0..self.title_len]
+                else
+                    "";
+
+                if (cmd_src.len > 0) {
+                    self.setLastCommand(cmd_src);
+                    const hn = @min(cmd_src.len, self.pending_history_cmd.len);
+                    @memcpy(self.pending_history_cmd[0..hn], cmd_src[0..hn]);
+                    self.pending_history_len = hn;
+                    self.has_pending_history = true;
+                }
+                var rec: BlockRecord = .{};
+                if (cmd_src.len > 0) rec.setCommand(cmd_src);
+                if (self.blocks.items.len >= 64) {
+                    _ = self.blocks.orderedRemove(0);
+                }
+                self.blocks.append(self.gpa, rec) catch {};
+            },
+            .command_end => {
+                self.at_prompt = false;
+                self.last_exit_code = sp.exit_code;
+                const dur: u64 = if (self.cmd_start_ms > 0 and now >= self.cmd_start_ms)
+                    @intCast(now - self.cmd_start_ms)
+                else
+                    0;
+                self.last_duration_ms = dur;
+                if (self.blocks.items.len > 0) {
+                    const last = &self.blocks.items[self.blocks.items.len - 1];
+                    last.exit_code = sp.exit_code;
+                    last.duration_ms = dur;
+                    last.finished = true;
+                }
+                if (dur >= 1500 or (sp.exit_code != null and sp.exit_code.? != 0)) {
+                    self.status = .done;
+                    self.unread = true;
+                } else {
+                    self.status = .idle;
+                }
+            },
+            .invalid => {},
+        }
+    }
+
+    fn onReset(handler: *ghostty_vt.TerminalStream.Handler) void {
+        const self = fromHandler(handler);
+        self.status = .idle;
+        self.blocks.clearRetainingCapacity();
+    }
+};
+
+pub fn nowMs(io: std.Io) i64 {
+    const ts = std.Io.Clock.awake.now(io);
+    return @intCast(@divTrunc(ts.nanoseconds, std.time.ns_per_ms));
+}
+
+pub fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
