@@ -168,7 +168,7 @@ pub fn main(init: std.process.Init) !void {
     while (running) {
         const now = session_mod.nowMs(io);
 
-        const wait_ms: i32 = if (needs_redraw) 0 else if (ws.hovered_tab_id != 0 or ws.dragging_tab_id != 0) 32 else 250;
+        const wait_ms: i32 = if (needs_redraw) 0 else if (ws.hovered_tab_id != 0 or ws.dragging_tab_id != 0 or ws.dragging_group_id != 0) 32 else 250;
         var ev: sdl.SDL_Event = undefined;
         if (sdl.SDL_WaitEventTimeout(&ev, wait_ms)) {
             while (true) {
@@ -921,6 +921,15 @@ fn handleEvent(
             }
             if (ws.dragging_tab_id != 0) return true;
 
+            // 2b. Sidebar Group Drag-to-Reorder activation (moves the whole group block)
+            if (ws.drag_candidate_group_id != 0 and ws.dragging_group_id == 0) {
+                if (@abs(mouse_y.* - ws.drag_start_y) >= 6.0 * dpi_scale.*) {
+                    ws.dragging_group_id = ws.drag_candidate_group_id;
+                    ws.color_picker_target = .none;
+                }
+            }
+            if (ws.dragging_group_id != 0) return true;
+
             // 3. Text Selection Drag
             if (dragging_selection.*) {
                 if (ws.activeTab()) |tab| {
@@ -1119,7 +1128,11 @@ fn handleEvent(
                         return true;
                     },
                     .group_header => {
-                        ws.toggleGroupCollapsed(@intCast(hit.id));
+                        // Collapse toggles on release if the press did not turn into a drag.
+                        if (btn == sdl.SDL_BUTTON_LEFT) {
+                            ws.drag_candidate_group_id = @intCast(hit.id);
+                            ws.drag_start_y = mouse_y.*;
+                        }
                         return true;
                     },
                     .group_color_swatch => {
@@ -1298,7 +1311,6 @@ fn handleEvent(
                         ws.moveTab(
                             ws.dragging_tab_id,
                             ws.drag_drop_target_tab_id,
-                            ws.drag_drop_target_group_id,
                             ws.drag_drop_after,
                         );
                     }
@@ -1308,6 +1320,22 @@ fn handleEvent(
                     return true;
                 }
                 ws.drag_candidate_tab_id = 0;
+
+                // Finish Sidebar Group Drag-to-Reorder, or toggle collapse on a plain click.
+                if (ws.dragging_group_id != 0) {
+                    if (ws.drag_drop_target_group_id != 0) {
+                        ws.moveGroup(ws.dragging_group_id, ws.drag_drop_target_group_id, ws.drag_drop_after);
+                    }
+                    ws.dragging_group_id = 0;
+                    ws.drag_candidate_group_id = 0;
+                    ws.drag_drop_target_group_id = 0;
+                    return true;
+                }
+                if (ws.drag_candidate_group_id != 0) {
+                    ws.toggleGroupCollapsed(ws.drag_candidate_group_id);
+                    ws.drag_candidate_group_id = 0;
+                    return true;
+                }
             }
 
             if (mouse_track.held_btn) |held| {

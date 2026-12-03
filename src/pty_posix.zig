@@ -39,19 +39,50 @@ const c = struct {
     extern "c" fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
     extern "c" fn kill(pid: std.posix.pid_t, sig: c_int) c_int;
     extern "c" fn waitpid(pid: std.posix.pid_t, status: *c_int, options: c_int) std.posix.pid_t;
+    extern "c" fn poll(fds: [*]PollFd, nfds: c_uint, timeout_ms: c_int) c_int;
+    extern "c" fn usleep(usec: c_uint) c_int;
+};
+
+const PollFd = extern struct {
+    fd: c_int,
+    events: c_short,
+    revents: c_short,
 };
 
 const TIOCSCTTY: c_ulong = if (builtin.os.tag == .macos) 0x20007461 else 0x540E;
 const TIOCSWINSZ: c_ulong = if (builtin.os.tag == .macos) 0x80087467 else 0x5414;
 const F_SETFD: c_int = 2;
 const FD_CLOEXEC: c_int = 1;
+const F_GETFL: c_int = 3;
+const F_SETFL: c_int = 4;
+const O_NONBLOCK: c_int = if (builtin.os.tag == .macos) 0x0004 else 0o4000;
 const SIGHUP: c_int = 1;
+const SIGKILL: c_int = 9;
 const WNOHANG: c_int = 1;
+const POLLIN: c_short = 0x0001;
+const POLLOUT: c_short = 0x0004;
+const POLLERR: c_short = 0x0008;
+const POLLHUP: c_short = 0x0010;
+const POLLNVAL: c_short = 0x0020;
+const EINTR = 4;
+const EAGAIN = if (builtin.os.tag == .macos) 35 else 11;
+
+/// Poll period of the reader thread: how fast it notices `close()`.
+const read_poll_ms: c_int = 50;
+/// A write gives up after this long if the child never drains its input
+/// (stops a full PTY buffer from freezing the UI thread forever).
+const write_timeout_ms: i64 = 2000;
+
+fn lastErrno() c_int {
+    return @intCast(@intFromEnum(std.posix.errno(@as(c_int, -1))));
+}
 
 pub const PosixPty = struct {
     master_fd: c_int,
     child_pid: std.posix.pid_t,
-    closed: bool = false,
+    /// Set by `close()` from any thread; the reader thread polls it.
+    closed: std.atomic.Value(bool) = .init(false),
+    fd_released: bool = false,
 
     pub fn spawn(gpa: std.mem.Allocator, opts: SpawnOptions) !PosixPty {
         var ws = Winsize{
@@ -137,31 +168,75 @@ pub const PosixPty = struct {
         }
 
         _ = c.close(slave);
+        // Non-blocking master: reads poll with a timeout so close() never waits on a
+        // blocked read(), and writes cannot block the UI thread forever.
+        const fl = c.fcntl(master, F_GETFL);
+        if (fl >= 0) _ = c.fcntl(master, F_SETFL, fl | O_NONBLOCK);
         return .{
             .master_fd = master,
             .child_pid = pid,
         };
     }
 
+    /// Blocks until output is available, the child hangs up (returns 0) or `close()` is called (returns 0).
     pub fn read(self: *PosixPty, buf: []u8) !usize {
-        if (self.closed) return 0;
-        const n = c.read(self.master_fd, buf.ptr, buf.len);
-        if (n < 0) return error.ReadFailed;
-        return @intCast(n);
+        while (!self.closed.load(.acquire)) {
+            var pfd = [_]PollFd{.{ .fd = self.master_fd, .events = POLLIN, .revents = 0 }};
+            const pr = c.poll(&pfd, 1, read_poll_ms);
+            if (pr < 0) {
+                if (lastErrno() == EINTR) continue;
+                return error.ReadFailed;
+            }
+            if (pr == 0) continue;
+            if ((pfd[0].revents & POLLNVAL) != 0) return 0;
+
+            const n = c.read(self.master_fd, buf.ptr, buf.len);
+            if (n > 0) return @intCast(n);
+            if (n == 0) return 0;
+            const err = lastErrno();
+            if (err == EINTR or err == EAGAIN) {
+                // POLLHUP/POLLERR with nothing left to read: child is gone.
+                if ((pfd[0].revents & (POLLHUP | POLLERR)) != 0 and (pfd[0].revents & POLLIN) == 0) return 0;
+                continue;
+            }
+            // EIO on macOS/Linux means the slave side closed (shell exited).
+            return 0;
+        }
+        return 0;
     }
 
     pub fn write(self: *PosixPty, data: []const u8) !void {
-        if (self.closed or data.len == 0) return;
+        return self.writeWithTimeout(data, write_timeout_ms);
+    }
+
+    /// Like `write`, but gives up after `timeout_ms` without progress. The reader thread
+    /// uses a short timeout for terminal replies: it holds the session mutex while it
+    /// writes, so a long wait there would freeze rendering.
+    pub fn writeWithTimeout(self: *PosixPty, data: []const u8, timeout_ms: i64) !void {
+        if (self.closed.load(.acquire) or data.len == 0) return;
         var written: usize = 0;
+        var waited_ms: i64 = 0;
         while (written < data.len) {
+            if (self.closed.load(.acquire)) return error.WriteFailed;
             const n = c.write(self.master_fd, data.ptr + written, data.len - written);
-            if (n <= 0) return error.WriteFailed;
-            written += @intCast(n);
+            if (n > 0) {
+                written += @intCast(n);
+                waited_ms = 0;
+                continue;
+            }
+            const err = if (n < 0) lastErrno() else EAGAIN;
+            if (err == EINTR) continue;
+            if (err != EAGAIN) return error.WriteFailed;
+            // Child is not reading its input yet: wait a little for room.
+            if (waited_ms >= timeout_ms) return error.WriteTimeout;
+            var pfd = [_]PollFd{.{ .fd = self.master_fd, .events = POLLOUT, .revents = 0 }};
+            _ = c.poll(&pfd, 1, 20);
+            waited_ms += 20;
         }
     }
 
     pub fn resize(self: *PosixPty, cols: u16, rows: u16) !void {
-        if (self.closed) return;
+        if (self.closed.load(.acquire)) return;
         var ws = Winsize{
             .ws_row = rows,
             .ws_col = cols,
@@ -171,12 +246,36 @@ pub const PosixPty = struct {
         _ = c.ioctl(self.master_fd, TIOCSWINSZ, &ws);
     }
 
+    /// Asks the shell (and its whole process group) to exit and wakes the reader thread.
+    /// Safe from any thread. The fd stays open until `finalize()`, after the reader joined.
     pub fn close(self: *PosixPty) void {
-        if (self.closed) return;
-        self.closed = true;
-        _ = c.close(self.master_fd);
+        if (self.closed.swap(true, .acq_rel)) return;
+        // setsid() made the shell a group leader: signal the group so jobs exit too.
+        _ = c.kill(-self.child_pid, SIGHUP);
         _ = c.kill(self.child_pid, SIGHUP);
+    }
+
+    /// Releases the fd and reaps the child. Call only after the reader thread exited.
+    pub fn finalize(self: *PosixPty) void {
+        self.close();
+        if (self.fd_released) return;
+        self.fd_released = true;
+        _ = c.close(self.master_fd);
+
         var status: c_int = 0;
-        _ = c.waitpid(self.child_pid, &status, WNOHANG);
+        var tries: usize = 0;
+        while (tries < 20) : (tries += 1) {
+            const r = c.waitpid(self.child_pid, &status, WNOHANG);
+            if (r != 0) return; // reaped, or not our child anymore
+            _ = c.usleep(5_000);
+        }
+        // Shell ignored SIGHUP: force it so no orphan keeps running.
+        _ = c.kill(-self.child_pid, SIGKILL);
+        _ = c.kill(self.child_pid, SIGKILL);
+        tries = 0;
+        while (tries < 20) : (tries += 1) {
+            if (c.waitpid(self.child_pid, &status, WNOHANG) != 0) return;
+            _ = c.usleep(5_000);
+        }
     }
 };

@@ -245,13 +245,20 @@ pub const Session = struct {
         return self;
     }
 
-    pub fn destroy(self: *Session) void {
+    /// Starts shutdown without waiting: signals the shell and wakes the reader thread.
+    /// Calling this on every session first lets app exit close them all in parallel.
+    pub fn beginClose(self: *Session) void {
         self.closing.store(true, .release);
         self.pty.close();
+    }
+
+    pub fn destroy(self: *Session) void {
+        self.beginClose();
         if (self.reader_thread) |t| {
             t.join();
             self.reader_thread = null;
         }
+        if (@hasDecl(pty_mod.Pty, "finalize")) self.pty.finalize();
         if (self.stream_initialized) {
             self.stream.deinit();
             self.stream_initialized = false;
@@ -612,7 +619,12 @@ pub const Session = struct {
 
     fn onWritePty(handler: *ghostty_vt.TerminalStream.Handler, data: []const u8) void {
         const self = fromHandler(handler);
-        self.pty.write(data) catch {};
+        // Runs on the reader thread with the mutex held: never wait long for room.
+        if (@hasDecl(pty_mod.Pty, "writeWithTimeout")) {
+            self.pty.writeWithTimeout(data, 100) catch {};
+        } else {
+            self.pty.write(data) catch {};
+        }
     }
 
     fn onBell(handler: *ghostty_vt.TerminalStream.Handler) void {

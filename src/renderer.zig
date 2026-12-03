@@ -385,7 +385,7 @@ pub const Renderer = struct {
         }
 
         // 4. Floating Hover Tooltip (suppressed during drag, modals, or color picker)
-        if (ws.cfg.sidebar_visible and ws.edit_mode == .none and ws.dragging_tab_id == 0 and ws.color_picker_target == .none and !ws.history_palette_open and !ws.cmd_palette_open) {
+        if (ws.cfg.sidebar_visible and ws.edit_mode == .none and ws.dragging_tab_id == 0 and ws.dragging_group_id == 0 and ws.color_picker_target == .none and !ws.history_palette_open and !ws.cmd_palette_open) {
             if (self.hover_hint.len > 0) {
                 self.renderButtonHint(ws, m);
             } else if (ws.hovered_tab_id != 0 and (now_ms - ws.hover_start_ms) >= 240) {
@@ -414,7 +414,7 @@ pub const Renderer = struct {
         }
 
         // 8. Floating Ghost Row while drag-reordering a tab
-        if (ws.dragging_tab_id != 0) {
+        if (ws.dragging_tab_id != 0 or ws.dragging_group_id != 0) {
             self.renderDragGhost(ws, m, mouse_y);
         }
 
@@ -1053,10 +1053,13 @@ pub const Renderer = struct {
         var active_row_top_content: ?f32 = null;
         var active_row_bot_content: ?f32 = null;
 
+        // Tabs only reorder inside their own group; groups reorder as whole blocks.
+        var dragged_tab_gid: u32 = 0;
         if (ws.dragging_tab_id != 0) {
             ws.drag_drop_target_tab_id = 0;
-            ws.drag_drop_target_group_id = 0;
+            if (ws.findTab(ws.dragging_tab_id)) |dt| dragged_tab_gid = dt.group_id;
         }
+        if (ws.dragging_group_id != 0) ws.drag_drop_target_group_id = 0;
 
         for (ws.groups.items) |group| {
             var match_count: usize = 0;
@@ -1066,6 +1069,7 @@ pub const Renderer = struct {
             if (match_count == 0) continue;
 
             const gpal = group.color.palette();
+            const group_top_y = cur_y;
 
             // Linear Group Header Bar (`■ ~\projects\my-app\...  +`)
             const hdr_h = 20.0 * s;
@@ -1097,6 +1101,7 @@ pub const Renderer = struct {
 
             if (group.collapsed) {
                 cur_y += 6 * s;
+                self.markGroupDropTarget(ws, group.id, group_top_y, cur_y, list_clip, mouse_x, mouse_y, &drop_indicator_y);
                 continue;
             }
 
@@ -1125,10 +1130,9 @@ pub const Renderer = struct {
                 const is_hovered = list_clip.contains(mouse_x, mouse_y) and row_rect.contains(mouse_x, mouse_y);
                 if (is_hovered) new_hovered_tab_id = tab.id;
 
-                if (ws.dragging_tab_id != 0 and is_hovered and !is_dragged) {
+                if (ws.dragging_tab_id != 0 and is_hovered and !is_dragged and group.id == dragged_tab_gid) {
                     const mid_y = row_rect.y + row_rect.h * 0.5;
                     ws.drag_drop_target_tab_id = tab.id;
-                    ws.drag_drop_target_group_id = group.id;
                     ws.drag_drop_after = (mouse_y >= mid_y);
                     drop_indicator_y = if (ws.drag_drop_after) row_rect.y + row_rect.h else row_rect.y;
                 }
@@ -1315,6 +1319,7 @@ pub const Renderer = struct {
                 self.drawBorder1px(ar, active_row_border_col);
             }
             cur_y += group_box_h + 9 * s;
+            self.markGroupDropTarget(ws, group.id, group_top_y, cur_y, list_clip, mouse_x, mouse_y, &drop_indicator_y);
         }
 
         if (drop_indicator_y) |iy| {
@@ -1759,13 +1764,48 @@ pub const Renderer = struct {
         }
     }
 
+    /// While a group is dragged, makes the hovered group block (header + rows) the drop target.
+    fn markGroupDropTarget(
+        self: *Renderer,
+        ws: *workspace_mod.Workspace,
+        group_id: u32,
+        top_y: f32,
+        bottom_y: f32,
+        list_clip: Rect,
+        mouse_x: f32,
+        mouse_y: f32,
+        drop_indicator_y: *?f32,
+    ) void {
+        _ = self;
+        if (ws.dragging_group_id == 0 or ws.dragging_group_id == group_id) return;
+        if (!list_clip.contains(mouse_x, mouse_y)) return;
+        if (mouse_y < top_y or mouse_y >= bottom_y) return;
+        ws.drag_drop_target_group_id = group_id;
+        ws.drag_drop_after = mouse_y >= (top_y + bottom_y) * 0.5;
+        drop_indicator_y.* = if (ws.drag_drop_after) bottom_y - 4.0 else top_y - 2.0;
+    }
+
     fn renderDragGhost(self: *Renderer, ws: *workspace_mod.Workspace, m: LayoutMetrics, mouse_y: f32) void {
-        const tab = ws.findTab(ws.dragging_tab_id) orelse return;
         const s = m.dpi_scale;
         const sm_px: u16 = @intFromFloat(@round((ws.cfg.ui_font_size - 1.5) * s));
-        var nbuf: [128]u8 = undefined;
-        const name = tab.displayName(ws.io, &nbuf);
-        const pal = ws.effectiveColor(tab).palette();
+        var nbuf: [512]u8 = undefined;
+        var name: []const u8 = undefined;
+        var pal: config.GroupColor.Palette = undefined;
+        if (ws.dragging_group_id != 0) {
+            const group = ws.findGroup(ws.dragging_group_id) orelse return;
+            var count: usize = 0;
+            for (ws.tabs.items) |t| {
+                if (t.group_id == group.id) count += 1;
+            }
+            var short_buf: [512]u8 = undefined;
+            const short_path = git_info.shortenHome(group.pathSlice(), ws.home_dir, &short_buf);
+            name = std.fmt.bufPrint(&nbuf, "{s}  ({d})", .{ short_path, count }) catch short_path;
+            pal = group.color.palette();
+        } else {
+            const tab = ws.findTab(ws.dragging_tab_id) orelse return;
+            name = tab.displayName(ws.io, nbuf[0..128]);
+            pal = ws.effectiveColor(tab).palette();
+        }
 
         const gh = 32.0 * s;
         const ghost = Rect{

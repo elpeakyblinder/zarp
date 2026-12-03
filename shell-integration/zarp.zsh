@@ -51,10 +51,15 @@ __zarp_precmd() {
     [[ -n "$VIRTUAL_ENV" ]] && _zv="${VIRTUAL_ENV:t}"
     printf '\e]9;__zarp_venv__:%s\a' "$_zv"
     printf '\e]133;A\a'
+    # Re-add the end-of-prompt mark on every prompt: themes (oh-my-zsh, starship,
+    # p10k) can rebuild PROMPT each time and drop it.
+    [[ "$PROMPT" == *"$__zarp_prompt_end"* ]] || PROMPT="${PROMPT}${__zarp_prompt_end}"
 }
+
+# OSC 133;B (end of prompt). $'...' turns \e and \a into real control bytes;
+# inside "..." zsh keeps them as literal text. %{ %} marks it zero-width.
+__zarp_prompt_end=$'%{\e]133;B\a%}'
 
 autoload -Uz add-zsh-hook
 add-zsh-hook preexec __zarp_preexec
 add-zsh-hook precmd __zarp_precmd
-
-PROMPT="${PROMPT}%{\e]133;B\a%}"

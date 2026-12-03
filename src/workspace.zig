@@ -53,8 +53,6 @@ pub const Tab = struct {
     tag_len: usize = 0,
 
     color_override: ?config.GroupColor = null,
-    /// Set to true only if the user explicitly dragged this tab into a different group.
-    manual_group: bool = false,
 
     split_dir: SplitDir = .horizontal,
     panes: std.ArrayList(*session_mod.Session) = .empty,
@@ -228,8 +226,12 @@ pub const Workspace = struct {
     drag_start_y: f32 = 0,
     dragging_tab_id: u64 = 0,
     drag_drop_target_tab_id: u64 = 0,
-    drag_drop_target_group_id: u32 = 0,
     drag_drop_after: bool = false,
+
+    // Drag-and-drop group reordering state (whole group moves as one block)
+    drag_candidate_group_id: u32 = 0,
+    dragging_group_id: u32 = 0,
+    drag_drop_target_group_id: u32 = 0,
 
     // Bulletproof debounced atomic auto-save
     state_dirty: bool = false,
@@ -356,6 +358,10 @@ pub const Workspace = struct {
         }
         self.commands.deinit();
         self.history.deinit();
+        // Signal every shell first so all reader threads wind down at the same time.
+        for (self.tabs.items) |t| {
+            for (t.panes.items) |p| p.beginClose();
+        }
         for (self.tabs.items) |t| {
             t.deinit();
             self.gpa.destroy(t);
@@ -693,15 +699,18 @@ pub const Workspace = struct {
         }
     }
 
-    /// Reorders `dragged_tab_id` relative to `target_tab_id` (and adopts `target_group_id` if moved across groups).
+    /// Reorders `dragged_tab_id` relative to `target_tab_id` inside the same group.
+    /// Drag never moves a tab to another group: groups follow the tab's directory only.
     pub fn moveTab(
         self: *Workspace,
         dragged_tab_id: u64,
         target_tab_id: u64,
-        target_group_id: u32,
         insert_after: bool,
     ) void {
-        if (dragged_tab_id == 0 or dragged_tab_id == target_tab_id) return;
+        if (dragged_tab_id == 0 or target_tab_id == 0 or dragged_tab_id == target_tab_id) return;
+        const dragged = self.findTab(dragged_tab_id) orelse return;
+        const target = self.findTab(target_tab_id) orelse return;
+        if (dragged.group_id != target.group_id) return;
 
         var src_idx_opt: ?usize = null;
         for (self.tabs.items, 0..) |t, i| {
@@ -712,30 +721,45 @@ pub const Workspace = struct {
         }
         const src_idx = src_idx_opt orelse return;
         const tab = self.tabs.orderedRemove(src_idx);
-        const old_gid = tab.group_id;
-
-        if (target_group_id != 0 and self.findGroup(target_group_id) != null) {
-            tab.group_id = target_group_id;
-            for (tab.panes.items) |p| p.group_id = target_group_id;
-        }
 
         var dst_idx: usize = self.tabs.items.len;
-        if (target_tab_id != 0) {
-            for (self.tabs.items, 0..) |t, i| {
-                if (t.id == target_tab_id) {
-                    dst_idx = if (insert_after) i + 1 else i;
-                    break;
-                }
+        for (self.tabs.items, 0..) |t, i| {
+            if (t.id == target_tab_id) {
+                dst_idx = if (insert_after) i + 1 else i;
+                break;
             }
         }
         self.tabs.insert(self.gpa, @min(dst_idx, self.tabs.items.len), tab) catch {
             self.tabs.append(self.gpa, tab) catch {};
         };
+        self.saveStateAtomic();
+    }
 
-        if (old_gid != tab.group_id) {
-            tab.manual_group = true;
-            self.pruneEmptyGroup(old_gid);
+    /// Moves a whole group (all its tabs) before or after `target_group_id`.
+    pub fn moveGroup(self: *Workspace, dragged_group_id: u32, target_group_id: u32, insert_after: bool) void {
+        if (dragged_group_id == 0 or target_group_id == 0 or dragged_group_id == target_group_id) return;
+        if (self.findGroup(target_group_id) == null) return;
+
+        var src_idx_opt: ?usize = null;
+        for (self.groups.items, 0..) |g, i| {
+            if (g.id == dragged_group_id) {
+                src_idx_opt = i;
+                break;
+            }
         }
+        const src_idx = src_idx_opt orelse return;
+        const group = self.groups.orderedRemove(src_idx);
+
+        var dst_idx: usize = self.groups.items.len;
+        for (self.groups.items, 0..) |g, i| {
+            if (g.id == target_group_id) {
+                dst_idx = if (insert_after) i + 1 else i;
+                break;
+            }
+        }
+        self.groups.insert(self.gpa, @min(dst_idx, self.groups.items.len), group) catch {
+            self.groups.append(self.gpa, group) catch {};
+        };
         self.saveStateAtomic();
     }
 
@@ -967,7 +991,7 @@ pub const Workspace = struct {
             // Keep every tab aligned with its active project/folder group!
             // - Stays in its group when moving into subfolders of the same project (except leaving `~` home).
             // - Automatically moves out into its own (or existing matching) project group when `cd`ing to a different repo/folder.
-            if (!tab.manual_group) {
+            {
                 if (tab.activePane()) |ap| {
                     var target_buf: [512]u8 = undefined;
                     var target_len: usize = 0;
