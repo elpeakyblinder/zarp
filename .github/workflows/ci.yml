@@ -21,7 +21,7 @@ jobs:
           - name: Windows x86_64
             os: windows-latest
           - name: macOS Apple Silicon
-            os: macos-14
+            os: macos-15
 
     steps:
       - name: Checkout

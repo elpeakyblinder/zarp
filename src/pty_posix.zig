@@ -31,7 +31,7 @@ const c = struct {
     extern "c" fn chdir(path: [*:0]const u8) c_int;
     extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
     extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-    extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]u8) c_int;
+    extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
     extern "c" fn _exit(status: c_int) noreturn;
     extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
     extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
@@ -114,10 +114,9 @@ pub const PosixPty = struct {
                 _ = c.setenv("ZARP_ZSH_INTEGRATION", sz.ptr, 1);
             }
 
-            var argv = [_:null]?[*:0]u8{
-                @constCast(shell_z.ptr),
-                @constCast("-l"),
-                null,
+            var argv = [_:null]?[*:0]const u8{
+                shell_z.ptr,
+                "-l",
             };
             _ = c.execvp(shell_z.ptr, &argv);
             c._exit(127);
