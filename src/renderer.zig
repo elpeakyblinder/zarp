@@ -7,6 +7,7 @@ const history_mod = @import("history.zig");
 const workspace_mod = @import("workspace.zig");
 const project_commands = @import("project_commands.zig");
 const font_mod = @import("font_atlas.zig");
+const line_edit = @import("line_edit.zig");
 
 pub const sdl = font_mod.sdl;
 
@@ -160,6 +161,11 @@ pub const Renderer = struct {
     ac_anchor_y: f32 = 0,
     ac_pane_rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
     hist_palette_rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    // Inline rename/tag field: horizontal scroll and where its text starts (for click-to-place caret)
+    edit_view_start: usize = 0,
+    edit_text_origin_x: f32 = 0,
+    edit_px: u16 = 12,
+    edit_bold: bool = false,
     cmd_palette_rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
     hover_hint: []const u8 = "",
     hover_hint_y: f32 = 0,
@@ -1244,14 +1250,12 @@ pub const Renderer = struct {
                     const er = Rect{ .x = text_x - 2 * s, .y = row_rect.y + 3 * s, .w = line1_w + 4 * s, .h = 17 * s };
                     self.fillRect(er, config.Theme.app_bg);
                     self.drawBorder1px(er, config.Theme.pane_focus_bar);
-                    var pbuf: [112]u8 = undefined;
-                    const pstr = std.fmt.bufPrint(&pbuf, "#{s}", .{ws.edit_buf[0..ws.edit_len]}) catch "#";
-                    self.drawTextTruncated(pstr, text_x + 1 * s, row_rect.y + 5 * s, line1_w, xs_px, true, tpal.accent);
+                    self.drawEditField(ws, "#", text_x + 1 * s, row_rect.y + 5 * s, line1_w, xs_px, true, tpal.accent, s);
                 } else if (ws.edit_tab_id == tab.id and ws.edit_mode == .rename_tab) {
                     const er = Rect{ .x = text_x - 2 * s, .y = row_rect.y + 3 * s, .w = line1_w + 4 * s, .h = 17 * s };
                     self.fillRect(er, config.Theme.app_bg);
                     self.drawBorder1px(er, config.Theme.pane_focus_bar);
-                    self.drawTextTruncated(ws.edit_buf[0..ws.edit_len], text_x + 1 * s, row_rect.y + 5 * s, line1_w, sm_px, false, config.Theme.text_primary);
+                    self.drawEditField(ws, "", text_x + 1 * s, row_rect.y + 5 * s, line1_w, sm_px, false, config.Theme.text_primary, s);
                 } else {
                     if (tag_txt.len > 0 and !is_hovered) {
                         const tw = @min(62 * s, self.atlas.measureTextWidth(tag_txt, xs_px, true) + 8 * s);
@@ -2356,6 +2360,69 @@ pub const Renderer = struct {
         );
         self.glyph_verts.clearRetainingCapacity();
         self.glyph_indices.clearRetainingCapacity();
+    }
+
+    /// Draws the inline rename/tag text field with selection and caret. Scrolls the text
+    /// horizontally so the caret stays visible when the name is wider than the field.
+    fn drawEditField(
+        self: *Renderer,
+        ws: *workspace_mod.Workspace,
+        prefix: []const u8,
+        x: f32,
+        y: f32,
+        max_w: f32,
+        px_size: u16,
+        bold: bool,
+        col: config.RGBA,
+        s: f32,
+    ) void {
+        const buf = ws.edit_buf[0..ws.edit_len];
+        ws.edit_line.clamp(buf.len);
+        const st = ws.edit_line;
+        const prefix_w = if (prefix.len > 0) self.atlas.measureTextWidth(prefix, px_size, bold) else 0;
+        const origin = x + prefix_w;
+        const avail = @max(8.0, max_w - prefix_w - 2 * s);
+
+        var start = @min(self.edit_view_start, st.cursor);
+        while (start < st.cursor and self.atlas.measureTextWidth(buf[start..st.cursor], px_size, bold) > avail) {
+            start = line_edit.nextChar(buf, start);
+        }
+        while (start > 0 and self.atlas.measureTextWidth(buf[line_edit.prevChar(buf, start)..], px_size, bold) <= avail) {
+            start = line_edit.prevChar(buf, start);
+        }
+        self.edit_view_start = start;
+        self.edit_text_origin_x = origin;
+        self.edit_px = px_size;
+        self.edit_bold = bold;
+
+        const m = self.atlas.measureMetrics(px_size);
+        const line_h = m.ascender + m.descender + 2 * s;
+        if (st.hasSelection() and st.selEnd() > start) {
+            const a = @max(st.selStart(), start);
+            const sx = origin + self.atlas.measureTextWidth(buf[start..a], px_size, bold);
+            const ex = @min(origin + avail, origin + self.atlas.measureTextWidth(buf[start..st.selEnd()], px_size, bold));
+            if (ex > sx) self.fillRect(.{ .x = sx, .y = y - 1 * s, .w = ex - sx, .h = line_h }, config.Theme.selection_bg);
+        }
+        if (prefix.len > 0) self.drawTextTruncated(prefix, x, y, prefix_w + 1, px_size, bold, col);
+        self.drawTextTruncated(buf[start..], origin, y, avail, px_size, bold, col);
+        const cx = origin + self.atlas.measureTextWidth(buf[start..st.cursor], px_size, bold);
+        self.fillRect(.{ .x = @round(cx), .y = y - 1 * s, .w = @max(1.0, @round(1.5 * s)), .h = line_h }, config.Theme.cursor_bg);
+    }
+
+    /// Byte offset in the edit buffer nearest to screen x (used for click-to-place caret).
+    pub fn editCaretFromX(self: *Renderer, ws: *workspace_mod.Workspace, x: f32) usize {
+        const buf = ws.edit_buf[0..ws.edit_len];
+        var i = @min(self.edit_view_start, buf.len);
+        var pen = self.edit_text_origin_x;
+        if (x <= pen) return i;
+        while (i < buf.len) {
+            const next = line_edit.nextChar(buf, i);
+            const w = self.atlas.measureTextWidth(buf[i..next], self.edit_px, self.edit_bold);
+            if (x < pen + w * 0.5) return i;
+            pen += w;
+            i = next;
+        }
+        return buf.len;
     }
 
     fn drawTextTruncated(

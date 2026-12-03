@@ -104,3 +104,45 @@ test "project_commands pins and ranks per-project commands by alias or prefix" {
     try std.testing.expect(store.unpin("/dev/acme-api", "uvicorn app.main:app --reload --port 8000"));
     try std.testing.expect(!store.isPinned("/dev/acme-api", "uvicorn app.main:app --reload --port 8000"));
 }
+
+const line_edit = @import("line_edit.zig");
+
+test "line_edit inserts and deletes at the caret, not only at the end" {
+    var buf: [32]u8 = undefined;
+    var len: usize = 0;
+    var st: line_edit.State = .{};
+    st.insert(&buf, &len, "backend api");
+    st.home(false);
+    st.deleteForward(&buf, &len, true); // Ctrl+Delete removes "backend"
+    try std.testing.expectEqualStrings(" api", buf[0..len]);
+    st.insert(&buf, &len, "frontend");
+    try std.testing.expectEqualStrings("frontend api", buf[0..len]);
+    st.end(len, false);
+    st.left(&buf, true, false); // Ctrl+Left to start of "api"
+    st.deleteBackward(&buf, &len, false);
+    try std.testing.expectEqualStrings("frontendapi", buf[0..len]);
+    try std.testing.expectEqual(@as(usize, 8), st.cursor);
+}
+
+test "line_edit selection replace, select all and UTF-8 boundaries" {
+    var buf: [32]u8 = undefined;
+    var len: usize = 0;
+    var st: line_edit.State = .{};
+    st.insert(&buf, &len, "año\nnuevo");
+    try std.testing.expectEqualStrings("año nuevo", buf[0..len]);
+    st.home(false);
+    st.right(&buf, len, false, true);
+    st.right(&buf, len, false, true); // Shift+Right twice selects "añ" (3 bytes)
+    try std.testing.expectEqual(@as(usize, 3), st.cursor);
+    st.insert(&buf, &len, "e");
+    try std.testing.expectEqualStrings("eo nuevo", buf[0..len]);
+    st.selectAll(len);
+    st.deleteBackward(&buf, &len, false);
+    try std.testing.expectEqual(@as(usize, 0), len);
+
+    var small: [3]u8 = undefined;
+    var slen: usize = 0;
+    var st2: line_edit.State = .{};
+    st2.insert(&small, &slen, "aññ"); // second ñ would be split: keep only "añ"
+    try std.testing.expectEqualStrings("añ", small[0..slen]);
+}

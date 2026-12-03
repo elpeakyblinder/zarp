@@ -5,6 +5,7 @@ const git_info = @import("git_info.zig");
 const session_mod = @import("session.zig");
 const history_mod = @import("history.zig");
 const project_commands = @import("project_commands.zig");
+const line_edit = @import("line_edit.zig");
 
 pub const MAX_PANES: usize = 4;
 
@@ -214,6 +215,7 @@ pub const Workspace = struct {
     edit_tab_id: u64 = 0,
     edit_buf: [96]u8 = undefined,
     edit_len: usize = 0,
+    edit_line: line_edit.State = .{},
 
     // Inline 7-color swatch popover
     color_picker_target: ColorPickerTarget = .none,

@@ -304,8 +304,7 @@ fn handleEvent(
                 return true;
             }
             if (ws.edit_mode != .none) {
-                const max_len: usize = if (ws.edit_mode == .edit_tag) 22 else ws.edit_buf.len;
-                appendTextToBuf(ws.edit_buf[0..max_len], &ws.edit_len, txt);
+                ws.edit_line.insert(editBuf(ws), &ws.edit_len, txt);
                 return true;
             }
             if (ws.search_focused) {
@@ -527,46 +526,48 @@ fn handleEvent(
                 }
             }
 
-            // 1. Inline Tab Rename (`F2`) or Tag Edit (`F3`) mode
+            // 1. Inline Tab Rename (`F2`) or Tag Edit (`F3`) mode: a normal one-line text field
+            //    (caret moves with arrows/Home/End, Shift selects, Ctrl works by word).
             if (ws.edit_mode != .none) {
+                const buf = editBuf(ws);
+                const word = if (is_macos) alt else ctrl;
+                const cmd = if (is_macos) gui else ctrl; // clipboard + select all
+                const st = &ws.edit_line;
                 switch (key) {
-                    sdl.SDLK_RETURN, sdl.SDLK_KP_ENTER => {
-                        if (ws.findTab(ws.edit_tab_id)) |tab| {
-                            const val = ws.edit_buf[0..ws.edit_len];
-                            if (ws.edit_mode == .rename_tab) {
-                                tab.setCustomName(val);
-                            } else {
-                                tab.setTag(val);
-                            }
-                            ws.saveStateAtomic();
-                        }
-                        ws.edit_mode = .none;
-                        ws.edit_tab_id = 0;
-                        return true;
-                    },
+                    sdl.SDLK_RETURN, sdl.SDLK_KP_ENTER => commitEdit(ws),
                     sdl.SDLK_ESCAPE => {
                         ws.edit_mode = .none;
                         ws.edit_tab_id = 0;
-                        return true;
+                    },
+                    sdl.SDLK_LEFT => if (is_macos and gui) st.home(shift) else st.left(buf, word, shift),
+                    sdl.SDLK_RIGHT => if (is_macos and gui) st.end(ws.edit_len, shift) else st.right(buf, ws.edit_len, word, shift),
+                    sdl.SDLK_HOME, sdl.SDLK_UP => st.home(shift),
+                    sdl.SDLK_END, sdl.SDLK_DOWN => st.end(ws.edit_len, shift),
+                    sdl.SDLK_BACKSPACE => if (is_macos and gui) st.deleteToStart(buf, &ws.edit_len) else st.deleteBackward(buf, &ws.edit_len, word),
+                    sdl.SDLK_DELETE => st.deleteForward(buf, &ws.edit_len, word),
+                    sdl.SDLK_A => {
+                        if (!cmd or alt) return false;
+                        st.selectAll(ws.edit_len);
+                    },
+                    sdl.SDLK_C, sdl.SDLK_X => {
+                        if (!cmd or alt or !st.hasSelection()) return false;
+                        var clip: [129]u8 = undefined;
+                        const sel = buf[st.selStart()..st.selEnd()];
+                        @memcpy(clip[0..sel.len], sel);
+                        clip[sel.len] = 0;
+                        _ = sdl.SDL_SetClipboardText(&clip);
+                        if (key == sdl.SDLK_X) _ = st.deleteSelection(buf, &ws.edit_len);
                     },
                     sdl.SDLK_V => {
-                        if ((if (is_macos) gui else ctrl) and !alt) {
-                            const max_len: usize = if (ws.edit_mode == .edit_tag) 22 else ws.edit_buf.len;
-                            pasteClipboardIntoBuf(ws.edit_buf[0..max_len], &ws.edit_len);
-                            return true;
-                        }
-                        return false;
-                    },
-                    sdl.SDLK_BACKSPACE => {
-                        if (ctrl) {
-                            ws.edit_len = 0;
-                        } else {
-                            popUtf8Char(&ws.edit_buf, &ws.edit_len);
-                        }
-                        return true;
+                        if (!cmd or alt) return false;
+                        const raw = sdl.SDL_GetClipboardText();
+                        if (raw == null) return true;
+                        defer sdl.SDL_free(raw);
+                        st.insert(buf, &ws.edit_len, std.mem.span(raw));
                     },
                     else => return false,
                 }
+                return true;
             }
 
             // 2. Sidebar Search input mode
@@ -623,7 +624,7 @@ fn handleEvent(
                     ws.cmd_selected_idx = 0;
                     ws.history_palette_open = false;
                     ws.search_focused = false;
-                    ws.edit_mode = .none;
+                    commitEdit(ws);
                     ws.color_picker_target = .none;
                     ws.ac_dismissed = true;
                     ws.refreshCommandPalette();
@@ -650,7 +651,7 @@ fn handleEvent(
                     ws.history_query_len = 0;
                     ws.history_selected_idx = 0;
                     ws.search_focused = false;
-                    ws.edit_mode = .none;
+                    commitEdit(ws);
                     ws.color_picker_target = .none;
                     ws.ac_dismissed = true;
                     ws.refreshHistoryPalette();
@@ -984,10 +985,7 @@ fn handleEvent(
 
             if (rend.hitTest(mouse_x.*, mouse_y.*)) |hit| {
                 if (hit.kind != .search_box) ws.search_focused = false;
-                if (hit.kind != .tab_row and hit.kind != .tab_tag_btn) {
-                    ws.edit_mode = .none;
-                    ws.edit_tab_id = 0;
-                }
+                if (hit.kind != .tab_row and hit.kind != .tab_tag_btn) commitEdit(ws);
                 if (hit.kind != .color_swatch_pick and hit.kind != .group_color_swatch and hit.kind != .tab_color_btn) {
                     ws.color_picker_target = .none;
                 }
@@ -1181,6 +1179,17 @@ fn handleEvent(
                             ws.color_picker_anchor_y = mouse_y.* + 8 * dpi_scale.*;
                             return true;
                         }
+                        if (ws.edit_mode != .none and ws.edit_tab_id == hit.id) {
+                            // Click inside the field being edited: put the caret there (Shift extends).
+                            if (btn == sdl.SDL_BUTTON_LEFT) {
+                                const extend = (sdl.SDL_GetModState() & sdl.SDL_KMOD_SHIFT) != 0;
+                                const pos = rend.editCaretFromX(ws, mouse_x.*);
+                                ws.edit_line.cursor = pos;
+                                if (!extend) ws.edit_line.anchor = pos;
+                            }
+                            return true;
+                        }
+                        commitEdit(ws);
                         if (btn == sdl.SDL_BUTTON_LEFT) {
                             ws.drag_candidate_tab_id = hit.id;
                             ws.drag_start_y = mouse_y.*;
@@ -1215,8 +1224,7 @@ fn handleEvent(
 
             // Click outside sidebar/popovers -> dismiss popovers & focus clicked split pane
             ws.search_focused = false;
-            ws.edit_mode = .none;
-            ws.edit_tab_id = 0;
+            commitEdit(ws);
             ws.color_picker_target = .none;
 
             if (rend.layout.term_rect.contains(mouse_x.*, mouse_y.*)) {
@@ -1509,6 +1517,25 @@ fn pasteClipboardIntoBuf(buf: []u8, len: *usize) void {
     }
 }
 
+/// The edit buffer limited to the field's capacity (tags are short).
+fn editBuf(ws: *workspace_mod.Workspace) []u8 {
+    const max_len: usize = if (ws.edit_mode == .edit_tag) 22 else ws.edit_buf.len;
+    return ws.edit_buf[0..max_len];
+}
+
+/// Saves the open rename/tag field (Enter, or focus moving elsewhere). Escape cancels instead.
+/// An empty name clears the custom name, so the tab goes back to its automatic title.
+fn commitEdit(ws: *workspace_mod.Workspace) void {
+    if (ws.edit_mode == .none) return;
+    if (ws.findTab(ws.edit_tab_id)) |tab| {
+        const val = ws.edit_buf[0..ws.edit_len];
+        if (ws.edit_mode == .rename_tab) tab.setCustomName(val) else tab.setTag(val);
+        ws.saveStateAtomic();
+    }
+    ws.edit_mode = .none;
+    ws.edit_tab_id = 0;
+}
+
 fn startEdit(ws: *workspace_mod.Workspace, tab: *workspace_mod.Tab, mode: workspace_mod.InlineEditMode, io: std.Io) void {
     var tmp_buf: [128]u8 = undefined;
     const init_txt = switch (mode) {
@@ -1519,6 +1546,7 @@ fn startEdit(ws: *workspace_mod.Workspace, tab: *workspace_mod.Tab, mode: worksp
     const n = @min(init_txt.len, ws.edit_buf.len);
     @memcpy(ws.edit_buf[0..n], init_txt[0..n]);
     ws.edit_len = n;
+    ws.edit_line.selectAll(n);
     ws.edit_mode = mode;
     ws.edit_tab_id = tab.id;
     ws.search_focused = false;
