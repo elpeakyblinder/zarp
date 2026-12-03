@@ -149,6 +149,11 @@ extern "kernel32" fn TerminateProcess(
 
 extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) BOOL;
 
+extern "kernel32" fn SetConsoleCtrlHandler(
+    HandlerRoutine: ?*const anyopaque,
+    Add: BOOL,
+) callconv(.winapi) BOOL;
+
 pub extern "kernel32" fn SetEnvironmentVariableW(
     lpName: LPCWSTR,
     lpValue: ?LPCWSTR,
@@ -278,6 +283,12 @@ pub const WindowsPty = struct {
         else
             null;
         defer if (cwd_w) |w| gpa.free(w);
+
+        // Children inherit the "ignore Ctrl+C" flag. If Zarp itself was started with it
+        // set (by a launcher, a shortcut or a parent console), ConPTY turns the ^C byte into
+        // CTRL_C_EVENT but the shell and its commands ignore it, so Ctrl+C cannot stop
+        // `pnpm install`, `ping -t`, etc. Clear the flag so every spawned shell gets it off.
+        _ = SetConsoleCtrlHandler(null, 0);
 
         var pi: PROCESS_INFORMATION = .{};
         const ok = CreateProcessW(
