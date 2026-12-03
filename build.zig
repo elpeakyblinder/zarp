@@ -82,10 +82,14 @@ pub fn build(b: *std.Build) void {
     exe_mod.addAnonymousImport("app_icon_png", .{
         .root_source_file = b.path("assets/zarp.png"),
     });
+    exe_mod.addAnonymousImport("claude_icon_png", .{
+        .root_source_file = b.path("assets/claude.png"),
+    });
 
     if (target.result.os.tag == .windows) {
         exe_mod.linkSystemLibrary("kernel32", .{});
         exe_mod.linkSystemLibrary("user32", .{});
+        exe_mod.linkSystemLibrary("shell32", .{});
         exe_mod.addWin32ResourceFile(.{ .file = b.path("assets/zarp.rc") });
     } else if (target.result.os.tag == .linux) {
         exe_mod.linkSystemLibrary("util", .{});

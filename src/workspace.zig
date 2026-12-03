@@ -4,6 +4,7 @@ const config = @import("config.zig");
 const git_info = @import("git_info.zig");
 const session_mod = @import("session.zig");
 const history_mod = @import("history.zig");
+const project_commands = @import("project_commands.zig");
 
 pub const MAX_PANES: usize = 4;
 
@@ -175,12 +176,14 @@ pub const Workspace = struct {
 
     // Persistent per-project & global command history + Warp-style autocomplete
     history: history_mod.HistoryStore,
+    commands: project_commands.ProjectCommandStore,
     ac_dismissed: bool = false,
     ac_selected_idx: usize = 0,
     ac_prefix: [256]u8 = undefined,
     ac_prefix_len: usize = 0,
     ac_cursor_at_end: bool = false,
     ac_suggestions: [5]history_mod.Suggestion = undefined,
+    ac_is_pinned: [5]bool = .{ false, false, false, false, false },
     ac_count: usize = 0,
 
     // Ctrl+R Fuzzy History Picker Palette
@@ -191,6 +194,22 @@ pub const Workspace = struct {
     history_selected_idx: usize = 0,
     history_results: [10]history_mod.Suggestion = undefined,
     history_count: usize = 0,
+
+    // Ctrl+P Project Commands & Memory Palette (Pinned + Auto-detected venv/FastAPI/pnpm/deno)
+    cmd_palette_open: bool = false,
+    cmd_query: [160]u8 = undefined,
+    cmd_query_len: usize = 0,
+    cmd_selected_idx: usize = 0,
+    cmd_results: [12]project_commands.PaletteItem = undefined,
+    cmd_count: usize = 0,
+
+    // Pending OS desktop notification drained by main loop
+    pending_notify: bool = false,
+    pending_notify_from_bg: bool = false,
+    pending_notify_title: [96]u8 = undefined,
+    pending_notify_title_len: usize = 0,
+    pending_notify_body: [160]u8 = undefined,
+    pending_notify_body_len: usize = 0,
 
     // Inline tab rename (`F2`) or tag edit (`F3`)
     edit_mode: InlineEditMode = .none,
@@ -254,6 +273,9 @@ pub const Workspace = struct {
         var hist = try history_mod.HistoryStore.init(io, gpa, environ);
         errdefer hist.deinit();
 
+        var cmds = try project_commands.ProjectCommandStore.init(io, gpa, environ);
+        errdefer cmds.deinit();
+
         return .{
             .gpa = gpa,
             .io = io,
@@ -263,6 +285,7 @@ pub const Workspace = struct {
             .state_tmp_path = tmp_path,
             .state_bak_path = bak_path,
             .history = hist,
+            .commands = cmds,
             .wakeup_fn = wakeup_fn,
             .last_save_ms = session_mod.nowMs(io),
         };
@@ -273,6 +296,7 @@ pub const Workspace = struct {
         if (self.tabs.items.len > 0) {
             self.saveStateAtomic();
         }
+        self.commands.deinit();
         self.history.deinit();
         for (self.tabs.items) |t| {
             t.deinit();
@@ -744,6 +768,46 @@ pub const Workspace = struct {
         }
     }
 
+    pub fn activeCwdCopy(self: *Workspace, out: []u8) []const u8 {
+        const active = self.activeSession() orelse return "";
+        active.mutex.lockUncancelable(self.io);
+        defer active.mutex.unlock(self.io);
+        const n = @min(active.cwd_len, out.len);
+        @memcpy(out[0..n], active.cwd[0..n]);
+        return out[0..n];
+    }
+
+    pub fn refreshCommandPalette(self: *Workspace) void {
+        var cwd_buf: [512]u8 = undefined;
+        const cwd = self.activeCwdCopy(&cwd_buf);
+        const q = self.cmd_query[0..self.cmd_query_len];
+        self.cmd_count = self.commands.queryPalette(cwd, q, &self.cmd_results);
+        if (self.cmd_count == 0) {
+            self.cmd_selected_idx = 0;
+        } else if (self.cmd_selected_idx >= self.cmd_count) {
+            self.cmd_selected_idx = self.cmd_count - 1;
+        }
+    }
+
+    /// Pins whatever the user typed in `Ctrl+P` (`alias :: command` or plain `command`) to the active project.
+    pub fn pinTypedCommand(self: *Workspace) bool {
+        const q = std.mem.trim(u8, self.cmd_query[0..self.cmd_query_len], " \t\r\n");
+        if (q.len == 0) return false;
+        var cwd_buf: [512]u8 = undefined;
+        const cwd = self.activeCwdCopy(&cwd_buf);
+        if (std.mem.indexOf(u8, q, "::")) |sep| {
+            const lbl = std.mem.trim(u8, q[0..sep], " \t");
+            const cmd = std.mem.trim(u8, q[sep + 2 ..], " \t");
+            if (cmd.len == 0) return false;
+            self.commands.pin(cwd, lbl, cmd);
+        } else {
+            self.commands.pin(cwd, "", q);
+        }
+        self.cmd_query_len = 0;
+        self.refreshCommandPalette();
+        return true;
+    }
+
     /// Periodic lightweight maintenance:
     /// - Flush newly executed commands into persistent per-project HistoryStore
     /// - Auto-close split panes whose shell exited cleanly (`exit` / `Ctrl+D`)
@@ -769,6 +833,10 @@ pub const Workspace = struct {
                 var cmd_len: usize = 0;
                 var cwd_buf: [512]u8 = undefined;
                 var cwd_len: usize = 0;
+                var os_notify = false;
+                var os_body_buf: [160]u8 = undefined;
+                var os_body_len: usize = 0;
+                var relaunch_dirty = false;
                 p.mutex.lockUncancelable(self.io);
                 if (p.has_pending_history) {
                     cmd_len = p.pending_history_len;
@@ -777,9 +845,36 @@ pub const Workspace = struct {
                     @memcpy(cwd_buf[0..cwd_len], p.cwd[0..cwd_len]);
                     p.has_pending_history = false;
                 }
+                if (p.relaunch_cmd_dirty) {
+                    relaunch_dirty = true;
+                    p.relaunch_cmd_dirty = false;
+                }
+                if (p.pending_os_notify) {
+                    os_notify = true;
+                    os_body_len = p.pending_os_notify_body_len;
+                    @memcpy(os_body_buf[0..os_body_len], p.pending_os_notify_body[0..os_body_len]);
+                    p.pending_os_notify = false;
+                }
                 p.mutex.unlock(self.io);
                 if (cmd_len > 0) {
                     self.history.record(cmd_buf[0..cmd_len], cwd_buf[0..cwd_len], now_sec);
+                }
+                if (relaunch_dirty) {
+                    self.state_dirty = true;
+                }
+                if (os_notify) {
+                    var tbuf: [96]u8 = undefined;
+                    var nbuf: [128]u8 = undefined;
+                    const tname = tab.displayName(self.io, &nbuf);
+                    const title = std.fmt.bufPrint(&tbuf, "Zarp · {s}", .{tname}) catch "Zarp";
+                    const tn = @min(title.len, self.pending_notify_title.len);
+                    @memcpy(self.pending_notify_title[0..tn], title[0..tn]);
+                    self.pending_notify_title_len = tn;
+                    const bn = @min(os_body_len, self.pending_notify_body.len);
+                    @memcpy(self.pending_notify_body[0..bn], os_body_buf[0..bn]);
+                    self.pending_notify_body_len = bn;
+                    self.pending_notify_from_bg = (tab.id != self.active_tab_id);
+                    self.pending_notify = true;
                 }
 
                 // Auto-close exited split pane (when user runs `exit` inside a sub-pane)
@@ -880,6 +975,13 @@ pub const Workspace = struct {
             }
         }
 
+        // Keep active project's .venv + detected commands cache fresh (cached per directory, <1ms on switch)
+        {
+            var acwd_buf: [512]u8 = undefined;
+            const acwd = self.activeCwdCopy(&acwd_buf);
+            if (acwd.len > 0) _ = self.commands.ensureDetectedForDir(acwd);
+        }
+
         // Periodic checkpoint: atomically persist changes within 3s so reboots/crashes never lose tabs!
         if (self.state_dirty and (now - self.last_save_ms) >= 3000) {
             self.saveStateAtomic();
@@ -898,6 +1000,7 @@ pub const Workspace = struct {
     const SavedPaneV2 = struct {
         cwd: []const u8,
         weight: f32 = 1.0,
+        last_cmd: []const u8 = "",
     };
 
     const SavedTabV2 = struct {
@@ -971,6 +1074,7 @@ pub const Workspace = struct {
             for (t.panes.items, 0..) |p, pi| {
                 p.mutex.lockUncancelable(self.io);
                 const cwd = p.cwdSlice();
+                const last_cmd = p.relaunchSlice();
                 out.appendSlice(self.gpa, "{\"cwd\": ") catch {
                     p.mutex.unlock(self.io);
                     return;
@@ -979,6 +1083,16 @@ pub const Workspace = struct {
                     p.mutex.unlock(self.io);
                     return;
                 };
+                if (last_cmd.len > 0) {
+                    out.appendSlice(self.gpa, ", \"last_cmd\": ") catch {
+                        p.mutex.unlock(self.io);
+                        return;
+                    };
+                    appendJsonString(&out, self.gpa, last_cmd) catch {
+                        p.mutex.unlock(self.io);
+                        return;
+                    };
+                }
                 p.mutex.unlock(self.io);
 
                 const wt = std.fmt.allocPrint(self.gpa, ", \"weight\": {d:.3}}}", .{t.pane_weights[pi]}) catch return;
@@ -1102,6 +1216,14 @@ pub const Workspace = struct {
                 tab.split_dir = SplitDir.fromString(st.split_dir);
                 if (st.panes.len > 0) {
                     tab.pane_weights[0] = st.panes[0].weight;
+                    if (st.panes[0].last_cmd.len > 0 and tab.panes.items.len > 0) {
+                        const p0 = tab.panes.items[0];
+                        p0.mutex.lockUncancelable(self.io);
+                        const rn = @min(st.panes[0].last_cmd.len, p0.relaunch_cmd.len);
+                        @memcpy(p0.relaunch_cmd[0..rn], st.panes[0].last_cmd[0..rn]);
+                        p0.relaunch_cmd_len = rn;
+                        p0.mutex.unlock(self.io);
+                    }
                 }
 
                 // Restore additional split panes (panes 1..N)
@@ -1120,6 +1242,7 @@ pub const Workspace = struct {
                             .rows = child_rows,
                             .cwd = pane_cwd,
                             .integration_script = self.integration_script_path,
+                            .saved_relaunch_cmd = st.panes[pi].last_cmd,
                             .cfg = &self.cfg,
                             .wakeup_fn = self.wakeup_fn,
                         }) catch continue;

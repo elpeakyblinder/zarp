@@ -2,6 +2,19 @@
 
 All notable changes to **Zarp** are documented in this file.
 
+## [0.4.0] - 2026-12-02
+
+### Added
+- **Project Commands & Memory Palette (`Ctrl + P` / `Cmd + P`)**:
+  - Pin long commands per repository (`alias :: command` or `Ctrl + S` directly from `Ctrl + R` history), persisted atomically in `commands.tsv` and prioritized first in live inline autocomplete.
+  - Zero-spawn project auto-detection for Python `.venv` / FastAPI (`uvicorn`) / Alembic / Django / Pytest, `package.json` (`pnpm`) scripts, `deno.json` tasks, `build.zig`, Docker Compose, and `.zarp-commands`.
+- **Python `.venv` status bar indicator & 1-click activator**: detects `.venv`/`venv` per project, shows active `venv:<name>` state via silent shell telemetry, and activates with one click (PowerShell on Windows, Zsh on macOS).
+- **1-click Relaunch (`Ctrl + Shift + R` / status bar chip)**: persists each pane's last primary command in `workspace.json` so dev servers (`uvicorn`, `pnpm dev`, `deno task dev`, `claude`) can be relaunched in one click after restarting.
+- **Official Claude starburst icon** embedded in the binary (`assets/claude.png`) for Claude Code tabs in the sidebar and hover cards.
+- **Native cross-platform background notifications** (`src/notify.zig`): Windows `Shell_NotifyIconW` + taskbar flash and macOS Notification Center + Dock bounce when background Claude sessions or long commands finish.
+- **Interactive URL opening (`Ctrl + Click` / `Cmd + Click`)** with pointer cursor, cobalt underline, and hover preview for `http/https/www/localhost:port` and OSC 8 hyperlinks.
+- **Ergonomic copy, paste, zoom & smart grouping**: `Ctrl + Mouse Wheel` font zoom, smart `Ctrl + C` (copies selection when highlighted, `^C` otherwise), full `Ctrl + V` (text + images), and automatic tab re-grouping on `cd`.
+
 ## [0.3.0] - 2026-12-01
 
 ### Added

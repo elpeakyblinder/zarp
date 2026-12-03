@@ -47,6 +47,9 @@ __zarp_precmd() {
         __zarp_cmd_running=0
     fi
     printf '\e]7;file://%s%s\a' "${HOST:-localhost}" "$PWD"
+    local _zv=""
+    [[ -n "$VIRTUAL_ENV" ]] && _zv="${VIRTUAL_ENV:t}"
+    printf '\e]9;__zarp_venv__:%s\a' "$_zv"
     printf '\e]133;A\a'
 }
 

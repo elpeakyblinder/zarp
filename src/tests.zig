@@ -4,6 +4,7 @@ const config = @import("config.zig");
 const git_info = @import("git_info.zig");
 const history_mod = @import("history.zig");
 const url_detect = @import("url_detect.zig");
+const project_commands = @import("project_commands.zig");
 
 test "git_info normalizes OSC 7 file:// URIs" {
     var buf: [256]u8 = undefined;
@@ -81,4 +82,25 @@ test "url_detect extracts plain URLs, localhost, and rejects unsafe schemes" {
     try std.testing.expectEqualStrings("https://www.github.com/ziglang", url_detect.normalizeSafeUrl("www.github.com/ziglang", &buf).?);
     try std.testing.expect(url_detect.normalizeSafeUrl("file:///C:/Windows/System32/cmd.exe", &buf) == null);
     try std.testing.expect(url_detect.normalizeSafeUrl("javascript:alert(1)", &buf) == null);
+}
+
+test "project_commands pins and ranks per-project commands by alias or prefix" {
+    var store = try project_commands.ProjectCommandStore.initInMemory(std.testing.io, std.testing.allocator);
+    defer store.deinit();
+
+    store.pin("/dev/acme-api", "api", "uvicorn app.main:app --reload --port 8000");
+    store.pin("/dev/other-app", "web", "pnpm dev");
+
+    try std.testing.expect(store.isPinned("/dev/acme-api", "uvicorn app.main:app --reload --port 8000"));
+    try std.testing.expect(!store.isPinned("/dev/other-app", "uvicorn app.main:app --reload --port 8000"));
+
+    var out: [5]project_commands.PaletteItem = undefined;
+    const n_alias = store.queryInlinePrefix("api", "/dev/acme-api", &out);
+    try std.testing.expectEqual(@as(usize, 1), n_alias);
+    try std.testing.expectEqualStrings("uvicorn app.main:app --reload --port 8000", out[0].cmd);
+
+    const n_pref = store.queryInlinePrefix("uvi", "C:\\Users\\dev\\acme-api", &out);
+    try std.testing.expectEqual(@as(usize, 1), n_pref);
+    try std.testing.expect(store.unpin("/dev/acme-api", "uvicorn app.main:app --reload --port 8000"));
+    try std.testing.expect(!store.isPinned("/dev/acme-api", "uvicorn app.main:app --reload --port 8000"));
 }

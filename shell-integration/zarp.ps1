@@ -91,6 +91,8 @@ function global:prompt {
     }
 
     __zarp_emit_osc7
+    $venvLeaf = if ($env:VIRTUAL_ENV) { Split-Path -Leaf $env:VIRTUAL_ENV } else { "" }
+    [Console]::Write("$($script:__zarp_esc)]9;__zarp_venv__:$venvLeaf$($script:__zarp_bel)")
 
     $out = "$($script:__zarp_esc)]133;A$($script:__zarp_bel)"
     if ($script:__zarp_orig_prompt) {

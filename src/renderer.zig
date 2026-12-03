@@ -3,7 +3,9 @@ const ghostty_vt = @import("ghostty-vt");
 const config = @import("config.zig");
 const git_info = @import("git_info.zig");
 const session_mod = @import("session.zig");
+const history_mod = @import("history.zig");
 const workspace_mod = @import("workspace.zig");
+const project_commands = @import("project_commands.zig");
 const font_mod = @import("font_atlas.zig");
 
 pub const sdl = font_mod.sdl;
@@ -52,6 +54,12 @@ pub const HitKind = enum {
     ac_item,
     hist_item,
     hist_scope_toggle,
+    hist_pin_toggle,
+    cmd_item,
+    cmd_toggle_pin,
+    cmd_pin_typed,
+    status_venv_btn,
+    status_relaunch_btn,
 };
 
 pub const HitRegion = struct {
@@ -125,6 +133,8 @@ pub const Renderer = struct {
     rounded_tex: *sdl.SDL_Texture,
     rounded_border_tex: *sdl.SDL_Texture,
     circle_tex: *sdl.SDL_Texture,
+    // Official Claude starburst mark texture (loaded once from embedded PNG)
+    claude_tex: ?*sdl.SDL_Texture = null,
 
     // Multi-pane Ghostty RenderState pool: ONLY active tab's 1..4 visible panes use GPU!
     // All 19+ background tabs consume ZERO GPU memory and ZERO render work.
@@ -150,6 +160,7 @@ pub const Renderer = struct {
     ac_anchor_y: f32 = 0,
     ac_pane_rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
     hist_palette_rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    cmd_palette_rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
     hover_hint: []const u8 = "",
     hover_hint_y: f32 = 0,
     hovered_link: ?HoveredLink = null,
@@ -170,6 +181,8 @@ pub const Renderer = struct {
         const circle_tex = try buildCircleTexture(sdl_renderer, 32);
         errdefer sdl.SDL_DestroyTexture(circle_tex);
 
+        const claude_tex = loadEmbeddedPngTexture(sdl_renderer, @embedFile("claude_icon_png"));
+
         return .{
             .gpa = gpa,
             .sdl_renderer = sdl_renderer,
@@ -177,6 +190,7 @@ pub const Renderer = struct {
             .rounded_tex = rounded_tex,
             .rounded_border_tex = rounded_border_tex,
             .circle_tex = circle_tex,
+            .claude_tex = claude_tex,
         };
     }
 
@@ -194,6 +208,7 @@ pub const Renderer = struct {
         self.glyph_verts.deinit(self.gpa);
         self.glyph_indices.deinit(self.gpa);
         self.hits.deinit(self.gpa);
+        if (self.claude_tex) |ct| sdl.SDL_DestroyTexture(ct);
         sdl.SDL_DestroyTexture(self.circle_tex);
         sdl.SDL_DestroyTexture(self.rounded_border_tex);
         sdl.SDL_DestroyTexture(self.rounded_tex);
@@ -354,7 +369,7 @@ pub const Renderer = struct {
         self.renderTerminalArea(ws, m, mouse_x, mouse_y, now_ms);
 
         // 2. Flat 24px Engineering Bottom Status Bar
-        self.renderStatusBar(ws, m);
+        self.renderStatusBar(ws, m, mouse_x, mouse_y);
 
         // 3. Sharp Linear Warp-style Sidebar
         if (ws.cfg.sidebar_visible) {
@@ -369,8 +384,8 @@ pub const Renderer = struct {
             self.pushHit(btn, .expand_sidebar_btn, 0, 0);
         }
 
-        // 4. Floating Hover Tooltip (suppressed during drag or color picker)
-        if (ws.cfg.sidebar_visible and ws.edit_mode == .none and ws.dragging_tab_id == 0 and ws.color_picker_target == .none and !ws.history_palette_open) {
+        // 4. Floating Hover Tooltip (suppressed during drag, modals, or color picker)
+        if (ws.cfg.sidebar_visible and ws.edit_mode == .none and ws.dragging_tab_id == 0 and ws.color_picker_target == .none and !ws.history_palette_open and !ws.cmd_palette_open) {
             if (self.hover_hint.len > 0) {
                 self.renderButtonHint(ws, m);
             } else if (ws.hovered_tab_id != 0 and (now_ms - ws.hover_start_ms) >= 240) {
@@ -379,13 +394,18 @@ pub const Renderer = struct {
         }
 
         // 5. Warp-style Inline Autocomplete Dropdown (floats cleanly below cursor at shell prompt)
-        if (!ws.history_palette_open and !ws.ac_dismissed and ws.ac_count > 0 and ws.ac_prefix_len > 0) {
+        if (!ws.history_palette_open and !ws.cmd_palette_open and !ws.ac_dismissed and ws.ac_count > 0 and ws.ac_prefix_len > 0) {
             self.renderAutocompleteDropdown(ws, m, mouse_x, mouse_y);
         }
 
         // 6. Ctrl+R Fuzzy Command History Palette
         if (ws.history_palette_open) {
             self.renderHistoryPalette(ws, m, mouse_x, mouse_y, now_ms);
+        }
+
+        // 6b. Ctrl+P Project Commands & Memory Palette
+        if (ws.cmd_palette_open) {
+            self.renderCommandPalette(ws, m, mouse_x, mouse_y, now_ms);
         }
 
         // 7. Floating Inline 7-Color Swatch Popover (top-most layer)
@@ -747,7 +767,7 @@ pub const Renderer = struct {
         cursor_px_x: f32,
         cursor_px_y: f32,
     ) void {
-        if (slot.state.screen != .primary or ws.history_palette_open) {
+        if (slot.state.screen != .primary or ws.history_palette_open or ws.cmd_palette_open) {
             ws.ac_count = 0;
             ws.ac_prefix_len = 0;
             return;
@@ -873,7 +893,40 @@ pub const Renderer = struct {
         ws.ac_prefix_len = raw_prefix.len;
         ws.ac_cursor_at_end = !any_non_space_after_cursor;
 
-        ws.ac_count = ws.history.query(raw_prefix, cwd_buf[0..cwd_len], true, false, &ws.ac_suggestions);
+        // Merge pinned/detected project commands FIRST, then history suggestions!
+        var pin_buf: [5]project_commands.PaletteItem = undefined;
+        const pin_n = ws.commands.queryInlinePrefix(raw_prefix, cwd_buf[0..cwd_len], &pin_buf);
+        var hist_buf: [5]history_mod.Suggestion = undefined;
+        const hist_n = ws.history.query(raw_prefix, cwd_buf[0..cwd_len], true, false, &hist_buf);
+
+        var out_n: usize = 0;
+        for (0..pin_n) |pi| {
+            if (out_n >= ws.ac_suggestions.len) break;
+            ws.ac_suggestions[out_n] = .{
+                .cmd = pin_buf[pi].cmd,
+                .cwd = cwd_buf[0..cwd_len],
+                .score = pin_buf[pi].score,
+                .from_same_project = true,
+                .count = 1,
+            };
+            ws.ac_is_pinned[out_n] = pin_buf[pi].source.isPinned();
+            out_n += 1;
+        }
+        for (0..hist_n) |hi| {
+            if (out_n >= ws.ac_suggestions.len) break;
+            var dup = false;
+            for (0..out_n) |k| {
+                if (std.mem.eql(u8, ws.ac_suggestions[k].cmd, hist_buf[hi].cmd)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            ws.ac_suggestions[out_n] = hist_buf[hi];
+            ws.ac_is_pinned[out_n] = false;
+            out_n += 1;
+        }
+        ws.ac_count = out_n;
         if (ws.ac_count == 0 or ws.ac_dismissed) return;
         if (ws.ac_selected_idx >= ws.ac_count) ws.ac_selected_idx = 0;
 
@@ -1104,7 +1157,7 @@ pub const Renderer = struct {
                 const display_name = tab.displayName(ws.io, &name_buf);
                 var branch_buf: [96]u8 = undefined;
                 var branch_len: usize = 0;
-                var is_claude = false;
+                var is_claude = session_mod.containsIgnoreCase(display_name, "claude");
                 var unread = false;
                 var status: session_mod.TaskStatus = .idle;
                 for (tab.panes.items, 0..) |p, pi| {
@@ -1134,8 +1187,19 @@ pub const Renderer = struct {
                     .h = icon_sz,
                 };
                 if (is_claude) {
-                    self.drawRoundedRect(icon_rect, 3 * s, config.Theme.claude_accent);
-                    self.drawTextCentered("*", icon_rect, ui_px, true, config.Theme.app_bg);
+                    self.drawRoundedRect(icon_rect, 3 * s, .{ .r = 36, .g = 24, .b = 20, .a = 255 });
+                    if (self.claude_tex) |ct| {
+                        const pad_i = 2.0 * s;
+                        const dst = sdl.SDL_FRect{
+                            .x = icon_rect.x + pad_i,
+                            .y = icon_rect.y + pad_i,
+                            .w = icon_rect.w - pad_i * 2.0,
+                            .h = icon_rect.h - pad_i * 2.0,
+                        };
+                        _ = sdl.SDL_RenderTexture(self.sdl_renderer, ct, null, &dst);
+                    } else {
+                        self.drawTextCentered("*", icon_rect, ui_px, true, config.Theme.claude_accent);
+                    }
                 } else {
                     self.drawRoundedRect(icon_rect, 3 * s, config.Theme.app_bg.withAlpha(170));
                     self.drawTextCentered(">_", icon_rect, xs_px, true, config.Theme.text_secondary);
@@ -1343,7 +1407,13 @@ pub const Renderer = struct {
             }
 
             var text_max_w = rr.w - 16 * s;
-            if (sug.from_same_project) {
+            if (ws.ac_is_pinned[i]) {
+                const bw = 34.0 * s;
+                const br = Rect{ .x = rr.x + rr.w - bw - 6 * s, .y = rr.y + 4 * s, .w = bw, .h = row_h - 8 * s };
+                self.drawRoundedRect(br, 2 * s, config.Theme.status_wait_bg);
+                self.drawTextCentered("pin", br, xs_px, true, config.Theme.status_wait_fg);
+                text_max_w = @max(40.0, br.x - (rr.x + 8 * s) - 6 * s);
+            } else if (sug.from_same_project) {
                 const bw = 38.0 * s;
                 const br = Rect{ .x = rr.x + rr.w - bw - 6 * s, .y = rr.y + 4 * s, .w = bw, .h = row_h - 8 * s };
                 self.drawRoundedRect(br, 2 * s, config.Theme.status_done_bg);
@@ -1440,6 +1510,9 @@ pub const Renderer = struct {
 
         self.fillRect(.{ .x = box.x + 1, .y = box.y + head_h, .w = box.w - 2, .h = 1 }, config.Theme.hairline);
 
+        var active_cwd_buf: [512]u8 = undefined;
+        const active_cwd = ws.activeCwdCopy(&active_cwd_buf);
+
         var ry = box.y + head_h + 4 * s;
         if (ws.history_count == 0) {
             self.drawTextTruncated("No matching commands yet — run commands and they'll save automatically.", box.x + 10 * s, ry + 6 * s, box.w - 20 * s, xs_px, false, config.Theme.text_muted);
@@ -1457,7 +1530,20 @@ pub const Renderer = struct {
                     self.fillRect(rr, config.Theme.hairline);
                 }
 
-                var right_x = rr.x + rr.w - 8 * s;
+                // Right-most clickable Pin toggle (`pin` / `+`) to bookmark into this project!
+                const is_pinned = ws.commands.isPinned(active_cwd, item.cmd);
+                const pin_w = 28.0 * s;
+                const pin_r = Rect{ .x = rr.x + rr.w - pin_w - 6 * s, .y = rr.y + 4 * s, .w = pin_w, .h = row_h - 8 * s };
+                const pin_hov = pin_r.contains(mouse_x, mouse_y);
+                if (is_pinned) {
+                    self.drawRoundedRect(pin_r, 2 * s, config.Theme.status_wait_bg);
+                    self.drawTextCentered("pin", pin_r, xs_px, true, config.Theme.status_wait_fg);
+                } else if (pin_hov or is_hov or is_sel) {
+                    if (pin_hov) self.drawRoundedRect(pin_r, 2 * s, config.Theme.hairline_strong);
+                    self.drawTextCentered("+pin", pin_r, xs_px, false, if (pin_hov) config.Theme.text_primary else config.Theme.text_muted);
+                }
+
+                var right_x = pin_r.x - 6 * s;
                 if (item.count > 1) {
                     var cb: [16]u8 = undefined;
                     const cs = std.fmt.bufPrint(&cb, "x{d}", .{item.count}) catch "";
@@ -1483,13 +1569,153 @@ pub const Renderer = struct {
                     if (is_sel) config.Theme.text_primary else config.Theme.text_secondary,
                 );
                 self.pushHit(rr, .hist_item, i, 0);
+                self.pushHit(pin_r, .hist_pin_toggle, i, 0);
                 ry += row_h;
             }
         }
 
         self.fillRect(.{ .x = box.x + 1, .y = ry + 2 * s, .w = box.w - 2, .h = 1 }, config.Theme.hairline);
         self.drawTextTruncated(
-            "Enter run  |  Shift+Enter insert  |  Tab scope  |  Esc close",
+            "Enter run  |  Shift+Enter insert  |  Ctrl+S pin  |  Tab scope  |  Esc close",
+            box.x + 10 * s,
+            ry + 6 * s,
+            box.w - 20 * s,
+            xs_px,
+            false,
+            config.Theme.text_muted,
+        );
+    }
+
+    fn renderCommandPalette(
+        self: *Renderer,
+        ws: *workspace_mod.Workspace,
+        m: LayoutMetrics,
+        mouse_x: f32,
+        mouse_y: f32,
+        now_ms: i64,
+    ) void {
+        const s = m.dpi_scale;
+        const sm_px: u16 = @intFromFloat(@round((ws.cfg.ui_font_size - 0.5) * s));
+        const xs_px: u16 = @intFromFloat(@round((ws.cfg.ui_font_size - 2.0) * s));
+
+        const pal_w = @min(600.0 * s, m.term_rect.w - 32 * s);
+        const row_h = 28.0 * s;
+        const max_rows = @max(@as(usize, 1), ws.cmd_count);
+        const head_h = 36.0 * s;
+        const foot_h = 22.0 * s;
+        const pal_h = head_h + @as(f32, @floatFromInt(max_rows)) * row_h + foot_h + 8 * s;
+
+        const px = m.term_rect.x + (m.term_rect.w - pal_w) * 0.5;
+        const py = @max(18 * s, (m.term_rect.h - pal_h) * 0.24);
+        const box = Rect{ .x = px, .y = py, .w = pal_w, .h = pal_h };
+        self.cmd_palette_rect = box;
+
+        self.fillRect(.{ .x = box.x + 3 * s, .y = box.y + 5 * s, .w = box.w, .h = box.h }, .{ .r = 0, .g = 0, .b = 0, .a = 170 });
+        self.fillRect(box, config.Theme.popover_bg);
+        self.drawBorder1px(box, config.Theme.pane_focus_bar);
+
+        var cwd_buf: [512]u8 = undefined;
+        const cwd = ws.activeCwdCopy(&cwd_buf);
+        const proj_key = project_commands.ProjectCommandStore.projectKeyForDir(cwd);
+
+        // Right-side chip: [+ Pin] when user typed text, otherwise project name badge
+        const q = ws.cmd_query[0..ws.cmd_query_len];
+        const q_trimmed = std.mem.trim(u8, q, " \t");
+        var right_limit = box.x + box.w - 8 * s;
+        if (q_trimmed.len > 0) {
+            const btn_lbl = "+ Pin";
+            const bw = self.atlas.measureTextWidth(btn_lbl, xs_px, true) + 14 * s;
+            const br = Rect{ .x = right_limit - bw, .y = box.y + 8 * s, .w = bw, .h = 20 * s };
+            const hov = br.contains(mouse_x, mouse_y);
+            self.drawRoundedRect(br, 2 * s, if (hov) config.Theme.status_wait_fg else config.Theme.status_wait_bg);
+            self.drawTextCentered(btn_lbl, br, xs_px, true, if (hov) config.Theme.app_bg else config.Theme.status_wait_fg);
+            self.pushHit(br, .cmd_pin_typed, 0, 0);
+            right_limit = br.x - 8 * s;
+        } else {
+            const pw = @min(140 * s, self.atlas.measureTextWidth(proj_key, xs_px, true) + 14 * s);
+            const pr = Rect{ .x = right_limit - pw, .y = box.y + 8 * s, .w = pw, .h = 20 * s };
+            self.drawRoundedRect(pr, 2 * s, config.Theme.hairline);
+            self.drawTextCentered(proj_key, pr, xs_px, true, config.Theme.text_secondary);
+            right_limit = pr.x - 8 * s;
+        }
+
+        const qx = box.x + 10 * s;
+        const qy = box.y + 11 * s;
+        const qw = @max(60.0, right_limit - qx);
+        if (q.len == 0) {
+            self.drawTextTruncated("Project commands (filter or type `alias :: cmd` + Ctrl+S to pin)...", qx, qy, qw, sm_px, false, config.Theme.text_muted);
+        } else {
+            self.drawTextTruncated(q, qx, qy, qw, sm_px, false, config.Theme.text_primary);
+        }
+        if (@mod(@divTrunc(now_ms, 500), 2) == 0) {
+            const tw = self.atlas.measureTextWidth(q, sm_px, false);
+            self.fillRect(.{ .x = @min(qx + tw + 1, qx + qw), .y = box.y + 9 * s, .w = @max(1.5, 1.5 * s), .h = 18 * s }, config.Theme.text_primary);
+        }
+
+        self.fillRect(.{ .x = box.x + 1, .y = box.y + head_h, .w = box.w - 2, .h = 1 }, config.Theme.hairline);
+
+        var ry = box.y + head_h + 4 * s;
+        if (ws.cmd_count == 0) {
+            self.drawTextTruncated("No saved or detected commands yet — type one above and press Ctrl+S to pin it here.", box.x + 10 * s, ry + 7 * s, box.w - 20 * s, xs_px, false, config.Theme.text_muted);
+            ry += row_h;
+        } else {
+            for (0..ws.cmd_count) |i| {
+                const item = ws.cmd_results[i];
+                const rr = Rect{ .x = box.x + 4 * s, .y = ry, .w = box.w - 8 * s, .h = row_h };
+                const is_sel = (i == ws.cmd_selected_idx);
+                const is_hov = rr.contains(mouse_x, mouse_y);
+                if (is_sel) {
+                    self.fillRect(rr, config.GroupColor.cobalt.palette().row_active);
+                    self.drawBorder1px(rr, config.GroupColor.cobalt.palette().border_active);
+                } else if (is_hov) {
+                    self.fillRect(rr, config.Theme.hairline);
+                }
+
+                // Source badge (pin / venv / py / pnpm / deno / zig / docker)
+                const badge_txt = item.source.badge();
+                const bw = @max(34.0 * s, self.atlas.measureTextWidth(badge_txt, xs_px, true) + 10 * s);
+                const br = Rect{ .x = rr.x + rr.w - bw - 6 * s, .y = rr.y + 5 * s, .w = bw, .h = row_h - 10 * s };
+                const b_bg = switch (item.source) {
+                    .pinned_project, .pinned_global => config.Theme.status_wait_bg,
+                    .detected_venv => config.Theme.status_done_bg,
+                    else => config.Theme.hairline,
+                };
+                const b_fg = switch (item.source) {
+                    .pinned_project, .pinned_global => config.Theme.status_wait_fg,
+                    .detected_venv => config.Theme.status_done_fg,
+                    else => config.Theme.text_secondary,
+                };
+                self.drawRoundedRect(br, 2 * s, b_bg);
+                self.drawTextCentered(badge_txt, br, xs_px, true, b_fg);
+
+                var tx = rr.x + 8 * s;
+                const max_right = br.x - 8 * s;
+                if (item.label.len > 0) {
+                    const lw = @min(130 * s, self.atlas.measureTextWidth(item.label, sm_px, true) + 4 * s);
+                    self.drawTextTruncated(item.label, tx, rr.y + 7 * s, lw, sm_px, true, config.Theme.text_primary);
+                    tx += lw + 8 * s;
+                }
+                if (max_right > tx + 24 * s) {
+                    self.drawTextTruncated(
+                        item.cmd,
+                        tx,
+                        rr.y + 7 * s,
+                        max_right - tx,
+                        sm_px,
+                        is_sel and item.label.len == 0,
+                        if (is_sel) config.Theme.text_primary else config.Theme.text_secondary,
+                    );
+                }
+
+                self.pushHit(rr, .cmd_item, i, 0);
+                self.pushHit(br, .cmd_toggle_pin, i, 0);
+                ry += row_h;
+            }
+        }
+
+        self.fillRect(.{ .x = box.x + 1, .y = ry + 2 * s, .w = box.w - 2, .h = 1 }, config.Theme.hairline);
+        self.drawTextTruncated(
+            "Enter run  |  Shift+Enter insert  |  Ctrl+S pin  |  Del unpin  |  Esc close",
             box.x + 10 * s,
             ry + 6 * s,
             box.w - 20 * s,
@@ -1620,7 +1846,7 @@ pub const Renderer = struct {
             const br = sess.git.branchSlice();
             branch_len = @min(br.len, branch_buf.len);
             @memcpy(branch_buf[0..branch_len], br[0..branch_len]);
-            is_claude = sess.is_claude;
+            is_claude = sess.is_claude or session_mod.containsIgnoreCase(title_buf[0..title_len], "claude");
             status = sess.status;
             sess.mutex.unlock(ws.io);
         }
@@ -1685,11 +1911,18 @@ pub const Renderer = struct {
         cy += 17 * s;
 
         if (is_claude) {
-            self.drawTextTruncated("* Claude Code", card.x + pad, cy, tip_w - pad * 2, xs_px, true, config.Theme.claude_accent);
+            if (self.claude_tex) |ct| {
+                const icon_d = 12.0 * s;
+                const dst = sdl.SDL_FRect{ .x = card.x + pad, .y = cy + 1 * s, .w = icon_d, .h = icon_d };
+                _ = sdl.SDL_RenderTexture(self.sdl_renderer, ct, null, &dst);
+                self.drawTextTruncated("Claude Code", card.x + pad + icon_d + 5 * s, cy, tip_w - pad * 2 - icon_d - 5 * s, xs_px, true, config.Theme.claude_accent);
+            } else {
+                self.drawTextTruncated("* Claude Code", card.x + pad, cy, tip_w - pad * 2, xs_px, true, config.Theme.claude_accent);
+            }
         }
     }
 
-    fn renderStatusBar(self: *Renderer, ws: *workspace_mod.Workspace, m: LayoutMetrics) void {
+    fn renderStatusBar(self: *Renderer, ws: *workspace_mod.Workspace, m: LayoutMetrics, mouse_x: f32, mouse_y: f32) void {
         const s = m.dpi_scale;
         const bar = m.statusbar_rect;
         const xs_px: u16 = @intFromFloat(@round((ws.cfg.ui_font_size - 2.0) * s));
@@ -1703,6 +1936,11 @@ pub const Renderer = struct {
         var cwd_len: usize = 0;
         var branch_buf: [96]u8 = undefined;
         var branch_len: usize = 0;
+        var active_venv_buf: [48]u8 = undefined;
+        var active_venv_len: usize = 0;
+        var relaunch_buf: [256]u8 = undefined;
+        var relaunch_len: usize = 0;
+        var has_run_in_session = false;
         var exit_code: ?i32 = null;
         var duration_ms: u64 = 0;
         {
@@ -1712,6 +1950,13 @@ pub const Renderer = struct {
             const br = active.git.branchSlice();
             branch_len = @min(br.len, branch_buf.len);
             @memcpy(branch_buf[0..branch_len], br[0..branch_len]);
+            const av = active.activeVenvSlice();
+            active_venv_len = @min(av.len, active_venv_buf.len);
+            @memcpy(active_venv_buf[0..active_venv_len], av[0..active_venv_len]);
+            const rc = active.relaunchSlice();
+            relaunch_len = @min(rc.len, relaunch_buf.len);
+            @memcpy(relaunch_buf[0..relaunch_len], rc[0..relaunch_len]);
+            has_run_in_session = active.has_run_in_session;
             exit_code = active.last_exit_code;
             duration_ms = active.last_duration_ms;
             active.mutex.unlock(ws.io);
@@ -1723,7 +1968,7 @@ pub const Renderer = struct {
         // Flat linear CWD path (right-biased so folder name is always crisp)
         var short_buf: [512]u8 = undefined;
         const sp = git_info.shortenHome(cwd_buf[0..cwd_len], ws.home_dir, &short_buf);
-        const max_cwd_w = @min(bar.w * 0.38, self.atlas.measureTextWidth(sp, xs_px, false) + 4 * s);
+        const max_cwd_w = @min(bar.w * 0.30, self.atlas.measureTextWidth(sp, xs_px, false) + 4 * s);
         self.drawPathTruncated(sp, cx, ty, @max(40 * s, max_cwd_w), xs_px, config.Theme.text_secondary);
         cx += @max(40 * s, max_cwd_w) + 10 * s;
 
@@ -1732,9 +1977,49 @@ pub const Renderer = struct {
             self.fillRect(.{ .x = cx - 5 * s, .y = bar.y + 5 * s, .w = 1, .h = bar.h - 10 * s }, config.Theme.hairline);
             var br_line: [110]u8 = undefined;
             const br_str = std.fmt.bufPrint(&br_line, "\xee\x82\xa0 {s}", .{branch_buf[0..branch_len]}) catch branch_buf[0..branch_len];
-            const bw = @min(140 * s, self.atlas.measureTextWidth(br_str, xs_px, false) + 4 * s);
+            const bw = @min(130 * s, self.atlas.measureTextWidth(br_str, xs_px, false) + 4 * s);
             self.drawTextTruncated(br_str, cx, ty, bw, xs_px, false, config.Theme.branch_gold);
             cx += bw + 10 * s;
+        }
+
+        // Python .venv indicator & 1-click activator chip
+        const venv_info = &ws.commands.cached_venv;
+        const venv_dir_matches = ws.commands.cached_dir_len > 0 and git_info.pathsEqual(ws.commands.cached_dir[0..ws.commands.cached_dir_len], cwd_buf[0..cwd_len]);
+        if (active_venv_len > 0) {
+            self.fillRect(.{ .x = cx - 5 * s, .y = bar.y + 5 * s, .w = 1, .h = bar.h - 10 * s }, config.Theme.hairline);
+            var vb: [64]u8 = undefined;
+            const vs = std.fmt.bufPrint(&vb, "venv:{s}", .{active_venv_buf[0..active_venv_len]}) catch "venv";
+            const vw = self.atlas.measureTextWidth(vs, xs_px, true) + 10 * s;
+            const vr = Rect{ .x = cx, .y = bar.y + 4 * s, .w = vw, .h = bar.h - 8 * s };
+            self.drawRoundedRect(vr, 2 * s, config.Theme.status_done_bg);
+            self.drawTextCentered(vs, vr, xs_px, true, config.Theme.status_done_fg);
+            cx += vw + 10 * s;
+        } else if (venv_dir_matches and venv_info.found) {
+            self.fillRect(.{ .x = cx - 5 * s, .y = bar.y + 5 * s, .w = 1, .h = bar.h - 10 * s }, config.Theme.hairline);
+            var vb: [64]u8 = undefined;
+            const vs = std.fmt.bufPrint(&vb, "+ {s}", .{venv_info.nameSlice()}) catch "+ .venv";
+            const vw = self.atlas.measureTextWidth(vs, xs_px, true) + 10 * s;
+            const vr = Rect{ .x = cx, .y = bar.y + 4 * s, .w = vw, .h = bar.h - 8 * s };
+            const v_hov = vr.contains(mouse_x, mouse_y);
+            self.drawRoundedRect(vr, 2 * s, if (v_hov) config.Theme.hairline_strong else config.Theme.hairline);
+            self.drawTextCentered(vs, vr, xs_px, true, if (v_hov) config.Theme.text_primary else config.Theme.text_secondary);
+            self.pushHit(vr, .status_venv_btn, 0, 0);
+            cx += vw + 10 * s;
+        }
+
+        // 1-click Relaunch saved command chip (shown after restarting Zarp until user runs a command)
+        if (!has_run_in_session and relaunch_len > 0) {
+            self.fillRect(.{ .x = cx - 5 * s, .y = bar.y + 5 * s, .w = 1, .h = bar.h - 10 * s }, config.Theme.hairline);
+            var rb: [80]u8 = undefined;
+            const preview = relaunch_buf[0..@min(relaunch_len, 28)];
+            const rs = std.fmt.bufPrint(&rb, "> {s}", .{preview}) catch "> run";
+            const rw = @min(190 * s, self.atlas.measureTextWidth(rs, xs_px, true) + 12 * s);
+            const rr = Rect{ .x = cx, .y = bar.y + 4 * s, .w = rw, .h = bar.h - 8 * s };
+            const r_hov = rr.contains(mouse_x, mouse_y);
+            self.drawRoundedRect(rr, 2 * s, if (r_hov) config.Theme.pane_focus_bar else config.GroupColor.cobalt.palette().row_active);
+            self.drawTextTruncated(rs, rr.x + 6 * s, ty, rw - 10 * s, xs_px, true, if (r_hov) config.Theme.app_bg else config.Theme.text_primary);
+            self.pushHit(rr, .status_relaunch_btn, 0, 0);
+            cx += rw + 10 * s;
         }
 
         // Exit status (subtle flat text, no pill clutter)
@@ -1750,13 +2035,13 @@ pub const Renderer = struct {
             cx += sw + 10 * s;
         }
 
-        // Right side: crisp linear telemetry & split/tag/history hints
-        var info_buf: [112]u8 = undefined;
+        // Right side: crisp linear telemetry & shortcuts
+        var info_buf: [128]u8 = undefined;
         const tab_word = if (ws.tabs.items.len == 1) "tab" else "tabs";
         const info_str = if (tab.panes.items.len > 1)
-            std.fmt.bufPrint(&info_buf, "{d} {s}  |  pane {d}/{d}  |  Ctrl+R history  |  Ctrl+Space split", .{ ws.tabs.items.len, tab_word, tab.active_pane_idx + 1, tab.panes.items.len }) catch ""
+            std.fmt.bufPrint(&info_buf, "{d} {s}  |  pane {d}/{d}  |  Ctrl+P cmds  |  Ctrl+R hist", .{ ws.tabs.items.len, tab_word, tab.active_pane_idx + 1, tab.panes.items.len }) catch ""
         else
-            std.fmt.bufPrint(&info_buf, "{d} {s}  |  Ctrl+R history  |  Ctrl+Space split  |  F3 tag", .{ ws.tabs.items.len, tab_word }) catch "";
+            std.fmt.bufPrint(&info_buf, "{d} {s}  |  Ctrl+P cmds  |  Ctrl+R hist  |  Ctrl+Space split", .{ ws.tabs.items.len, tab_word }) catch "";
 
         const info_w = self.atlas.measureTextWidth(info_str, xs_px, false);
         const info_x = bar.x + bar.w - 10 * s - info_w;
@@ -2214,5 +2499,15 @@ fn buildCircleTexture(sdl_renderer: *sdl.SDL_Renderer, comptime sz: usize) !*sdl
     _ = sdl.SDL_SetTextureBlendMode(tex, sdl.SDL_BLENDMODE_BLEND);
     _ = sdl.SDL_SetTextureScaleMode(tex, sdl.SDL_SCALEMODE_LINEAR);
     _ = sdl.SDL_UpdateTexture(tex, null, &pixels, sz * 4);
+    return tex;
+}
+
+fn loadEmbeddedPngTexture(sdl_renderer: *sdl.SDL_Renderer, png_bytes: []const u8) ?*sdl.SDL_Texture {
+    const io_stream = sdl.SDL_IOFromConstMem(png_bytes.ptr, png_bytes.len) orelse return null;
+    const surf = sdl.SDL_LoadPNG_IO(io_stream, true) orelse return null;
+    defer sdl.SDL_DestroySurface(surf);
+    const tex = sdl.SDL_CreateTextureFromSurface(sdl_renderer, surf) orelse return null;
+    _ = sdl.SDL_SetTextureBlendMode(tex, sdl.SDL_BLENDMODE_BLEND);
+    _ = sdl.SDL_SetTextureScaleMode(tex, sdl.SDL_SCALEMODE_LINEAR);
     return tex;
 }

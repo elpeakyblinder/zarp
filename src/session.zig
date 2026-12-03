@@ -75,8 +75,21 @@ pub const Session = struct {
     last_command: [128]u8 = undefined,
     last_command_len: usize = 0,
 
+    // Persisted primary command for 1-click relaunch (`↻`) after restarts (ignores trivial cd/clear/ls)
+    relaunch_cmd: [256]u8 = undefined,
+    relaunch_cmd_len: usize = 0,
+    relaunch_cmd_dirty: bool = false,
+    has_run_in_session: bool = false,
+
+    // Active Python VIRTUAL_ENV leaf name reported silently by shell integration
+    active_venv: [48]u8 = undefined,
+    active_venv_len: usize = 0,
+
     last_notification: [160]u8 = undefined,
     last_notification_len: usize = 0,
+    pending_os_notify: bool = false,
+    pending_os_notify_body: [160]u8 = undefined,
+    pending_os_notify_body_len: usize = 0,
 
     git: git_info.GitInfo = .{},
     last_git_check_ms: i64 = 0,
@@ -120,6 +133,7 @@ pub const Session = struct {
         shell_override: []const u8 = "",
         integration_script: []const u8 = "",
         custom_name: []const u8 = "",
+        saved_relaunch_cmd: []const u8 = "",
         cfg: *const config.AppConfig,
         wakeup_fn: ?WakeupFn = null,
     };
@@ -195,6 +209,11 @@ pub const Session = struct {
         self.git = git_info.detect(io, self.cwdSlice());
         self.last_git_check_ms = nowMs(io);
         self.last_output_ms = self.last_git_check_ms;
+        if (opts.saved_relaunch_cmd.len > 0) {
+            const rn = @min(opts.saved_relaunch_cmd.len, self.relaunch_cmd.len);
+            @memcpy(self.relaunch_cmd[0..rn], opts.saved_relaunch_cmd[0..rn]);
+            self.relaunch_cmd_len = rn;
+        }
 
         // Wire Ghostty VT stream + full Effects callbacks (now that `self` has a permanent heap address!)
         self.stream = self.terminal.vtStream();
@@ -401,9 +420,35 @@ pub const Session = struct {
         const n = @min(trimmed.len, self.last_command.len);
         @memcpy(self.last_command[0..n], trimmed[0..n]);
         self.last_command_len = n;
+        self.has_run_in_session = true;
         if (containsIgnoreCase(trimmed, "claude")) {
             self.is_claude = true;
         }
+        if (isMeaningfulRelaunchCmd(trimmed)) {
+            const rn = @min(trimmed.len, self.relaunch_cmd.len);
+            if (rn != self.relaunch_cmd_len or !std.mem.eql(u8, self.relaunch_cmd[0..self.relaunch_cmd_len], trimmed[0..rn])) {
+                @memcpy(self.relaunch_cmd[0..rn], trimmed[0..rn]);
+                self.relaunch_cmd_len = rn;
+                self.relaunch_cmd_dirty = true;
+            }
+        }
+    }
+
+    pub fn relaunchSlice(self: *const Session) []const u8 {
+        return self.relaunch_cmd[0..self.relaunch_cmd_len];
+    }
+
+    pub fn activeVenvSlice(self: *const Session) []const u8 {
+        return self.active_venv[0..self.active_venv_len];
+    }
+
+    fn queueOsNotify(self: *Session, body: []const u8) void {
+        const trimmed = std.mem.trim(u8, body, " \t\r\n");
+        const msg = if (trimmed.len > 0) trimmed else "Task finished";
+        const n = @min(msg.len, self.pending_os_notify_body.len);
+        @memcpy(self.pending_os_notify_body[0..n], msg[0..n]);
+        self.pending_os_notify_body_len = n;
+        self.pending_os_notify = true;
     }
 
     pub fn setNotification(self: *Session, s: []const u8) void {
@@ -580,13 +625,23 @@ pub const Session = struct {
         notif: ghostty_vt.StreamAction.ShowDesktopNotification,
     ) void {
         const self = fromHandler(handler);
-        if (notif.body.len > 0) {
-            self.setNotification(notif.body);
-        } else if (notif.title.len > 0) {
-            self.setNotification(notif.title);
+        const raw = if (notif.body.len > 0) notif.body else notif.title;
+        // Silent venv telemetry emitted by zarp.ps1 / zarp.zsh on prompt
+        const venv_prefix = "__zarp_venv__:";
+        if (std.mem.startsWith(u8, raw, venv_prefix)) {
+            const vname = std.mem.trim(u8, raw[venv_prefix.len..], " \t\r\n");
+            const vn = @min(vname.len, self.active_venv.len);
+            @memcpy(self.active_venv[0..vn], vname[0..vn]);
+            self.active_venv_len = vn;
+            return;
+        }
+
+        if (raw.len > 0) {
+            self.setNotification(raw);
         }
         self.unread = true;
         self.status = .done;
+        self.queueOsNotify(if (raw.len > 0) raw else "Needs your attention");
     }
 
     fn onColorScheme(_: *ghostty_vt.TerminalStream.Handler) ?ghostty_vt.device_status.ColorScheme {
@@ -666,10 +721,12 @@ pub const Session = struct {
             .done => {
                 self.status = .done;
                 self.unread = true;
+                self.queueOsNotify(if (self.last_notification_len > 0) self.last_notification[0..self.last_notification_len] else "Done");
             },
             .blocked, .@"error" => {
                 self.status = .waiting_input;
                 self.unread = true;
+                self.queueOsNotify(if (self.last_notification_len > 0) self.last_notification[0..self.last_notification_len] else "Waiting for input");
             },
             .idle, .clear => self.status = .idle,
         }
@@ -736,6 +793,16 @@ pub const Session = struct {
                 if (dur >= 1500 or (sp.exit_code != null and sp.exit_code.? != 0)) {
                     self.status = .done;
                     self.unread = true;
+                    if (dur >= 15_000) {
+                        var msg_buf: [96]u8 = undefined;
+                        const secs = dur / 1000;
+                        const code = sp.exit_code orelse 0;
+                        const msg = if (code == 0)
+                            std.fmt.bufPrint(&msg_buf, "Command finished ({d}s)", .{secs}) catch "Command finished"
+                        else
+                            std.fmt.bufPrint(&msg_buf, "Command exited {d} ({d}s)", .{ code, secs }) catch "Command exited";
+                        self.queueOsNotify(msg);
+                    }
                 } else {
                     self.status = .idle;
                 }
@@ -754,6 +821,21 @@ pub const Session = struct {
 pub fn nowMs(io: std.Io) i64 {
     const ts = std.Io.Clock.awake.now(io);
     return @intCast(@divTrunc(ts.nanoseconds, std.time.ns_per_ms));
+}
+
+pub fn isMeaningfulRelaunchCmd(cmd: []const u8) bool {
+    if (cmd.len < 2) return false;
+    const trivial = [_][]const u8{
+        "cd", "cd ", "cls", "clear", "ls", "ls ", "dir", "dir ", "pwd", "exit", "history", "whoami",
+    };
+    for (trivial) |t| {
+        if (t[t.len - 1] == ' ') {
+            if (cmd.len >= t.len and std.ascii.eqlIgnoreCase(cmd[0..t.len], t)) return false;
+        } else {
+            if (std.ascii.eqlIgnoreCase(cmd, t)) return false;
+        }
+    }
+    return true;
 }
 
 pub fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {

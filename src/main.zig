@@ -7,6 +7,7 @@ const session_mod = @import("session.zig");
 const workspace_mod = @import("workspace.zig");
 const key_encoder = @import("key_encoder.zig");
 const renderer_mod = @import("renderer.zig");
+const notify_mod = @import("notify.zig");
 
 const sdl = renderer_mod.sdl;
 
@@ -135,6 +136,9 @@ pub fn main(init: std.process.Init) !void {
     var ws = try workspace_mod.Workspace.init(io, gpa, init.environ_map, &onPtyWakeup);
     defer ws.deinit();
 
+    var notifier = notify_mod.Notifier.init(window);
+    defer notifier.deinit();
+
     var fb_w: c_int = 1360;
     var fb_h: c_int = 840;
     _ = sdl.SDL_GetWindowSizeInPixels(window, &fb_w, &fb_h);
@@ -200,6 +204,18 @@ pub fn main(init: std.process.Init) !void {
         if (now2 - last_tick_ms >= 400) {
             last_tick_ms = now2;
             ws.tick();
+            if (ws.pending_notify) {
+                ws.pending_notify = false;
+                const unfocused = (sdl.SDL_GetWindowFlags(window) & sdl.SDL_WINDOW_INPUT_FOCUS) == 0;
+                if (ws.pending_notify_from_bg or unfocused) {
+                    notifier.send(
+                        window,
+                        ws.pending_notify_title[0..ws.pending_notify_title_len],
+                        ws.pending_notify_body[0..ws.pending_notify_body_len],
+                        now2,
+                    );
+                }
+            }
             needs_redraw = true;
         }
 
@@ -277,6 +293,11 @@ fn handleEvent(
             const txt = std.mem.span(raw_ptr);
             if (txt.len == 0) return false;
 
+            if (ws.cmd_palette_open) {
+                appendTextToBuf(&ws.cmd_query, &ws.cmd_query_len, txt);
+                ws.refreshCommandPalette();
+                return true;
+            }
             if (ws.history_palette_open) {
                 appendTextToBuf(&ws.history_query, &ws.history_query_len, txt);
                 ws.refreshHistoryPalette();
@@ -320,8 +341,115 @@ fn handleEvent(
                 return true;
             }
 
-            // 0. Ctrl+R Fuzzy Command History Palette modal
+            // 0a. Ctrl+P Project Commands & Memory Palette modal
+            if (ws.cmd_palette_open) {
+                const save_mod = if (is_macos) gui else ctrl;
+                if (save_mod and !alt and key == sdl.SDLK_S) {
+                    if (ws.cmd_query_len > 0) {
+                        _ = ws.pinTypedCommand();
+                    } else if (ws.cmd_count > 0 and ws.cmd_selected_idx < ws.cmd_count) {
+                        var cwd_buf: [512]u8 = undefined;
+                        const cwd = ws.activeCwdCopy(&cwd_buf);
+                        const item = ws.cmd_results[ws.cmd_selected_idx];
+                        if (item.source.isPinned()) {
+                            _ = ws.commands.unpin(cwd, item.cmd);
+                        } else {
+                            ws.commands.pin(cwd, item.label, item.cmd);
+                        }
+                        ws.refreshCommandPalette();
+                    }
+                    return true;
+                }
+                switch (key) {
+                    sdl.SDLK_ESCAPE => {
+                        ws.cmd_palette_open = false;
+                        return true;
+                    },
+                    sdl.SDLK_UP => {
+                        if (ws.cmd_count > 0) {
+                            ws.cmd_selected_idx = if (ws.cmd_selected_idx == 0)
+                                ws.cmd_count - 1
+                            else
+                                ws.cmd_selected_idx - 1;
+                        }
+                        return true;
+                    },
+                    sdl.SDLK_DOWN => {
+                        if (ws.cmd_count > 0) {
+                            ws.cmd_selected_idx = (ws.cmd_selected_idx + 1) % ws.cmd_count;
+                        }
+                        return true;
+                    },
+                    sdl.SDLK_P => {
+                        if (ctrl and ws.cmd_count > 0) {
+                            ws.cmd_selected_idx = if (ws.cmd_selected_idx == 0)
+                                ws.cmd_count - 1
+                            else
+                                ws.cmd_selected_idx - 1;
+                            return true;
+                        }
+                        return false;
+                    },
+                    sdl.SDLK_N => {
+                        if (ctrl and ws.cmd_count > 0) {
+                            ws.cmd_selected_idx = (ws.cmd_selected_idx + 1) % ws.cmd_count;
+                            return true;
+                        }
+                        return false;
+                    },
+                    sdl.SDLK_V => {
+                        if ((if (is_macos) gui else ctrl) and !alt) {
+                            pasteClipboardIntoBuf(&ws.cmd_query, &ws.cmd_query_len);
+                            ws.refreshCommandPalette();
+                            return true;
+                        }
+                        return false;
+                    },
+                    sdl.SDLK_DELETE => {
+                        if (ws.cmd_count > 0 and ws.cmd_selected_idx < ws.cmd_count) {
+                            const item = ws.cmd_results[ws.cmd_selected_idx];
+                            if (item.source.isPinned()) {
+                                var cwd_buf: [512]u8 = undefined;
+                                const cwd = ws.activeCwdCopy(&cwd_buf);
+                                _ = ws.commands.unpin(cwd, item.cmd);
+                                ws.refreshCommandPalette();
+                                return true;
+                            }
+                        }
+                        return false;
+                    },
+                    sdl.SDLK_BACKSPACE => {
+                        if (ctrl) {
+                            ws.cmd_query_len = 0;
+                        } else {
+                            popUtf8Char(&ws.cmd_query, &ws.cmd_query_len);
+                        }
+                        ws.refreshCommandPalette();
+                        return true;
+                    },
+                    sdl.SDLK_RETURN, sdl.SDLK_KP_ENTER => {
+                        if (ws.cmd_count > 0 and ws.cmd_selected_idx < ws.cmd_count) {
+                            acceptCommandPaletteItem(ws, ws.cmd_selected_idx, !shift);
+                        } else {
+                            ws.cmd_palette_open = false;
+                        }
+                        return true;
+                    },
+                    else => return false,
+                }
+            }
+
+            // 0b. Ctrl+R Fuzzy Command History Palette modal
             if (ws.history_palette_open) {
+                const pin_mod = if (is_macos) gui else ctrl;
+                if (pin_mod and !alt and key == sdl.SDLK_S) {
+                    if (ws.history_count > 0 and ws.history_selected_idx < ws.history_count) {
+                        var cwd_buf: [512]u8 = undefined;
+                        const cwd = ws.activeCwdCopy(&cwd_buf);
+                        _ = ws.commands.togglePin(cwd, ws.history_results[ws.history_selected_idx].cmd);
+                    }
+                    return true;
+                }
                 if (ctrl and !alt and !shift and key == sdl.SDLK_R) {
                     if (ws.history_count > 1) {
                         ws.history_selected_idx = (ws.history_selected_idx + 1) % ws.history_count;
@@ -480,6 +608,34 @@ fn handleEvent(
             }
 
             // 3. Global Zarp Shortcuts
+
+            // Ctrl+P (or Cmd+P on macOS): Open Project Commands & Memory Palette (Pinned + venv/FastAPI/pnpm/deno)
+            if (((!is_macos and ctrl) or (is_macos and gui)) and !shift and !alt and key == sdl.SDLK_P) {
+                var in_alt_screen = false;
+                if (ws.activeSession()) |active| {
+                    active.mutex.lockUncancelable(io);
+                    in_alt_screen = (active.terminal.screens.active_key == .alternate);
+                    active.mutex.unlock(io);
+                }
+                if (!in_alt_screen or (is_macos and gui)) {
+                    ws.cmd_palette_open = true;
+                    ws.cmd_query_len = 0;
+                    ws.cmd_selected_idx = 0;
+                    ws.history_palette_open = false;
+                    ws.search_focused = false;
+                    ws.edit_mode = .none;
+                    ws.color_picker_target = .none;
+                    ws.ac_dismissed = true;
+                    ws.refreshCommandPalette();
+                    return true;
+                }
+            }
+
+            // Ctrl+Shift+R (or Cmd+Shift+R on macOS): Relaunch saved last command in active pane
+            if (app_mod and key == sdl.SDLK_R) {
+                relaunchSavedPaneCommand(ws);
+                return true;
+            }
 
             // Ctrl+R (or Cmd+R on macOS): Open Warp-style Fuzzy Command History Picker
             if (((!is_macos and ctrl) or (is_macos and (ctrl or gui))) and !shift and !alt and key == sdl.SDLK_R) {
@@ -826,11 +982,71 @@ fn handleEvent(
                 if (hit.kind != .color_swatch_pick and hit.kind != .group_color_swatch and hit.kind != .tab_color_btn) {
                     ws.color_picker_target = .none;
                 }
-                if (hit.kind != .hist_item and hit.kind != .hist_scope_toggle) {
+                if (hit.kind != .hist_item and hit.kind != .hist_scope_toggle and hit.kind != .hist_pin_toggle) {
                     ws.history_palette_open = false;
+                }
+                if (hit.kind != .cmd_item and hit.kind != .cmd_toggle_pin and hit.kind != .cmd_pin_typed) {
+                    ws.cmd_palette_open = false;
                 }
 
                 switch (hit.kind) {
+                    .cmd_pin_typed => {
+                        if (btn == sdl.SDL_BUTTON_LEFT) {
+                            _ = ws.pinTypedCommand();
+                        }
+                        return true;
+                    },
+                    .cmd_toggle_pin => {
+                        if (btn == sdl.SDL_BUTTON_LEFT) {
+                            const idx: usize = @intCast(hit.id);
+                            if (idx < ws.cmd_count) {
+                                var cwd_buf: [512]u8 = undefined;
+                                const cwd = ws.activeCwdCopy(&cwd_buf);
+                                const item = ws.cmd_results[idx];
+                                if (item.source.isPinned()) {
+                                    _ = ws.commands.unpin(cwd, item.cmd);
+                                } else {
+                                    ws.commands.pin(cwd, item.label, item.cmd);
+                                }
+                                ws.refreshCommandPalette();
+                            }
+                        }
+                        return true;
+                    },
+                    .cmd_item => {
+                        if (btn == sdl.SDL_BUTTON_LEFT) {
+                            const shift_held = (sdl.SDL_GetModState() & sdl.SDL_KMOD_SHIFT) != 0;
+                            acceptCommandPaletteItem(ws, @intCast(hit.id), !shift_held);
+                        }
+                        return true;
+                    },
+                    .hist_pin_toggle => {
+                        if (btn == sdl.SDL_BUTTON_LEFT) {
+                            const idx: usize = @intCast(hit.id);
+                            if (idx < ws.history_count) {
+                                var cwd_buf: [512]u8 = undefined;
+                                const cwd = ws.activeCwdCopy(&cwd_buf);
+                                _ = ws.commands.togglePin(cwd, ws.history_results[idx].cmd);
+                            }
+                        }
+                        return true;
+                    },
+                    .status_venv_btn => {
+                        if (btn == sdl.SDL_BUTTON_LEFT and ws.commands.cached_venv.found) {
+                            if (ws.activeSession()) |active| {
+                                active.sel_active = false;
+                                active.writeInput(ws.commands.cached_venv.activateSlice());
+                                active.writeInput("\r");
+                            }
+                        }
+                        return true;
+                    },
+                    .status_relaunch_btn => {
+                        if (btn == sdl.SDL_BUTTON_LEFT) {
+                            relaunchSavedPaneCommand(ws);
+                        }
+                        return true;
+                    },
                     .hist_scope_toggle => {
                         ws.history_project_only = !ws.history_project_only;
                         ws.refreshHistoryPalette();
@@ -970,7 +1186,13 @@ fn handleEvent(
                 }
             }
 
-            // Click inside Ctrl+R palette box (e.g. search input) keeps it open; clicking outside closes it
+            // Click inside Ctrl+P or Ctrl+R palette keeps it open; clicking outside closes it
+            if (ws.cmd_palette_open) {
+                if (rend.cmd_palette_rect.contains(mouse_x.*, mouse_y.*)) {
+                    return true;
+                }
+                ws.cmd_palette_open = false;
+            }
             if (ws.history_palette_open) {
                 if (rend.hist_palette_rect.contains(mouse_x.*, mouse_y.*)) {
                     return true;
@@ -1128,6 +1350,19 @@ fn handleEvent(
                 return true;
             }
 
+            if (ws.cmd_palette_open and rend.cmd_palette_rect.contains(mouse_x.*, mouse_y.*)) {
+                if (ws.cmd_count > 1) {
+                    if (dy > 0) {
+                        ws.cmd_selected_idx = if (ws.cmd_selected_idx == 0)
+                            ws.cmd_count - 1
+                        else
+                            ws.cmd_selected_idx - 1;
+                    } else if (dy < 0) {
+                        ws.cmd_selected_idx = (ws.cmd_selected_idx + 1) % ws.cmd_count;
+                    }
+                }
+                return true;
+            }
             if (ws.history_palette_open and rend.hist_palette_rect.contains(mouse_x.*, mouse_y.*)) {
                 if (ws.history_count > 1) {
                     if (dy > 0) {
@@ -1292,7 +1527,7 @@ fn updateHoveredLink(
     else
         (mod & sdl.SDL_KMOD_CTRL) != 0;
 
-    if (link_mod and !ws.history_palette_open and ws.color_picker_target == .none and rend.layout.term_rect.contains(mx, my)) {
+    if (link_mod and !ws.history_palette_open and !ws.cmd_palette_open and ws.color_picker_target == .none and rend.layout.term_rect.contains(mx, my)) {
         if (rend.paneIndexAt(mx, my)) |pidx| {
             if (ws.activeTab()) |tab| {
                 if (pidx < tab.panes.items.len) {
@@ -1347,6 +1582,39 @@ fn acceptAutocompleteSuggestion(ws: *workspace_mod.Workspace, idx: usize) void {
     }
     ws.ac_dismissed = true;
     ws.ac_count = 0;
+}
+
+fn acceptCommandPaletteItem(ws: *workspace_mod.Workspace, idx: usize, run_now: bool) void {
+    ws.cmd_palette_open = false;
+    if (idx >= ws.cmd_count) return;
+    const active = ws.activeSession() orelse return;
+    const cmd = ws.cmd_results[idx].cmd;
+    if (cmd.len == 0) return;
+
+    active.sel_active = false;
+    active.writeInput("\x15");
+    active.writeInput(cmd);
+    if (run_now) active.writeInput("\r");
+    ws.ac_dismissed = true;
+    ws.ac_count = 0;
+}
+
+fn relaunchSavedPaneCommand(ws: *workspace_mod.Workspace) void {
+    const active = ws.activeSession() orelse return;
+    var cmd_buf: [256]u8 = undefined;
+    var cmd_len: usize = 0;
+    {
+        active.mutex.lockUncancelable(ws.io);
+        const rc = active.relaunchSlice();
+        cmd_len = @min(rc.len, cmd_buf.len);
+        @memcpy(cmd_buf[0..cmd_len], rc[0..cmd_len]);
+        active.mutex.unlock(ws.io);
+    }
+    if (cmd_len == 0) return;
+    active.sel_active = false;
+    active.writeInput("\x15");
+    active.writeInput(cmd_buf[0..cmd_len]);
+    active.writeInput("\r");
 }
 
 fn acceptHistoryPaletteItem(ws: *workspace_mod.Workspace, idx: usize, run_now: bool) void {

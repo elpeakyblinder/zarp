@@ -24,6 +24,12 @@ Zarp keeps the fast sidebar + split-pane UX while staying strictly native, flat,
 - **Only-visible GPU architecture**: only the visible panes of the active tab hold a `ghostty_vt.RenderState`. All 19+ background tabs run VT parsing in memory with bounded scrollback (`2 MB` / `6,000` lines per pane) and **0% GPU work**.
 - **Atomic crash-safe workspace persistence**: automatically saves groups, exact tab order, split layouts, pane weights, working directories (`cwd`), custom names, tags, and colors via atomic rename (`workspace.json.tmp` → `workspace.json` + `.bak`). Closing Zarp or rebooting never wipes your tabs.
 - **Split panes per project**: `Ctrl + Space` splits left/right and `Ctrl + Shift + Space` splits top/bottom inside the same project directory, with draggable dividers, a clean `22px` header with `×` close button when split, and automatic pane close on `exit`.
+- **Project Commands & Memory (`Ctrl + P` / `Cmd + P`)**:
+  - Pin long project commands (e.g. `api :: uvicorn app.main:app --reload --port 8000`) per repository so they survive restarts, sync cleanly across Windows & macOS by project name, and rank **first** in live inline autocomplete (matching either command prefix or alias).
+  - Zero-spawn auto-detection for Python `.venv` / FastAPI / Alembic / Django / Pytest, `package.json` (`pnpm`) scripts, `deno.json` tasks, `build.zig`, Docker Compose, and repo `.zarp-commands`.
+  - One-click **Python `.venv` status chip** in the bottom bar + **1-click relaunch (`Ctrl + Shift + R`)** of each pane's last primary command after restarts.
+- **Native background notifications & official Claude mark**:
+  - Official terracotta Claude starburst icon in the sidebar & tooltip for Claude Code sessions, plus native OS desktop notifications (Windows Notification Center / macOS Notification Center + taskbar/Dock flash) when background Claude sessions or long builds finish.
 - **Warp-style autocomplete + per-project history**:
   - Automatically persists commands per project in `history.tsv` and seeds on first launch from PowerShell (`ConsoleHost_history.txt`) or Zsh (`~/.zsh_history`).
   - **Context-aware `↑` / `↓`**: every new pane preloads recent commands from its folder and filters by prefix.
@@ -86,7 +92,9 @@ zig build -Doptimize=ReleaseFast
 | Close individual split pane | Pane `×` button, `Ctrl + Shift + W`, or `exit` | Pane `×`, `Cmd + W`, or `exit` |
 | New standalone group / console | Top `+` button or `Ctrl + Shift + T` | Top `+` button or `Cmd + T` |
 | New tab inside same group | Group header `+` button | Group header `+` button |
-| Fuzzy command history palette | `Ctrl + R` (`Tab`: project / global) | `Ctrl + R` / `Cmd + R` |
+| Project commands & memory palette | `Ctrl + P` (`Ctrl + S` pin, `Del` unpin) | `Cmd + P` (`Cmd + S` pin) |
+| Fuzzy command history palette | `Ctrl + R` (`Ctrl + S` pin, `Tab` scope) | `Ctrl + R` / `Cmd + R` |
+| Relaunch pane's saved last command | `Ctrl + Shift + R` or status bar chip | `Cmd + Shift + R` or chip |
 | Accept inline autocomplete | `→` (at end), `Alt + Enter`, or click | `→`, `Alt + Enter`, or click |
 | Pick inline suggestion | `Alt + ↑` / `Alt + ↓` (`Esc` hides) | `Alt + ↑` / `Alt + ↓` |
 | Prefix / per-project history | `↑` / `↓` at prompt (`Tab` menu) | `↑` / `↓` at prompt |
