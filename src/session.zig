@@ -310,7 +310,7 @@ pub const Session = struct {
     }
 
     fn checkClaudeHeuristics(self: *Session, chunk: []const u8) void {
-        if (!self.is_claude) {
+        if (!self.is_claude and !self.at_prompt) {
             if (std.mem.indexOf(u8, chunk, "Claude Code") != null or
                 std.mem.indexOf(u8, chunk, "\xe2\x9c\xb3") != null) // ✳ U+2733
             {
@@ -410,9 +410,10 @@ pub const Session = struct {
         @memcpy(self.title[0..n], trimmed[0..n]);
         self.title_len = n;
 
-        // Detect Claude Code titles (e.g. "✳ Aviso de uso..." or "claude")
-        if (std.mem.indexOf(u8, trimmed, "\xe2\x9c\xb3") != null or
-            containsIgnoreCase(trimmed, "claude"))
+        // Detect authentic Claude Code window titles set by a running Claude session
+        // (e.g. "✳ Session title" or "Claude Code" — never raw shell preexec "claude")
+        if (!self.at_prompt and (std.mem.indexOf(u8, trimmed, "\xe2\x9c\xb3") != null or
+            std.mem.indexOf(u8, trimmed, "Claude Code") != null))
         {
             self.is_claude = true;
         }
@@ -428,9 +429,6 @@ pub const Session = struct {
         @memcpy(self.last_command[0..n], trimmed[0..n]);
         self.last_command_len = n;
         self.has_run_in_session = true;
-        if (containsIgnoreCase(trimmed, "claude")) {
-            self.is_claude = true;
-        }
         if (isMeaningfulRelaunchCmd(trimmed)) {
             const rn = @min(trimmed.len, self.relaunch_cmd.len);
             if (rn != self.relaunch_cmd_len or !std.mem.eql(u8, self.relaunch_cmd[0..self.relaunch_cmd_len], trimmed[0..rn])) {
@@ -753,12 +751,14 @@ pub const Session = struct {
         switch (sp.kind) {
             .prompt_start => {
                 self.at_prompt = false;
+                self.is_claude = false;
                 if (self.status == .running) {
                     self.status = .idle;
                 }
             },
             .input_start => {
                 self.at_prompt = true;
+                self.is_claude = false;
                 if (self.status == .running) {
                     self.status = .idle;
                 }
@@ -790,6 +790,16 @@ pub const Session = struct {
             },
             .command_end => {
                 self.at_prompt = false;
+                if (self.is_claude) {
+                    self.is_claude = false;
+                    if (self.title_len > 0 and std.mem.indexOf(u8, self.title[0..self.title_len], "\xe2\x9c\xb3") != null) {
+                        self.title_len = 0;
+                    }
+                }
+                if (sp.exit_code != null and sp.exit_code.? == 127) {
+                    self.title_len = 0;
+                    self.last_command_len = 0;
+                }
                 self.last_exit_code = sp.exit_code;
                 const dur: u64 = if (self.cmd_start_ms > 0 and now >= self.cmd_start_ms)
                     @intCast(now - self.cmd_start_ms)

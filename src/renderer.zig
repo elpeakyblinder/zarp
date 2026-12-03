@@ -1161,7 +1161,7 @@ pub const Renderer = struct {
                 const display_name = tab.displayName(ws.io, &name_buf);
                 var branch_buf: [96]u8 = undefined;
                 var branch_len: usize = 0;
-                var is_claude = session_mod.containsIgnoreCase(display_name, "claude");
+                var is_claude = false;
                 var unread = false;
                 var status: session_mod.TaskStatus = .idle;
                 for (tab.panes.items, 0..) |p, pi| {
@@ -1886,7 +1886,7 @@ pub const Renderer = struct {
             const br = sess.git.branchSlice();
             branch_len = @min(br.len, branch_buf.len);
             @memcpy(branch_buf[0..branch_len], br[0..branch_len]);
-            is_claude = sess.is_claude or session_mod.containsIgnoreCase(title_buf[0..title_len], "claude");
+            is_claude = sess.is_claude;
             status = sess.status;
             sess.mutex.unlock(ws.io);
         }
