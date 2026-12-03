@@ -112,6 +112,20 @@ pub const PosixPty = struct {
             _ = c.setenv("LANG", "en_US.UTF-8", 0);
             if (script_z) |sz| {
                 _ = c.setenv("ZARP_ZSH_INTEGRATION", sz.ptr, 1);
+                // Zero-config automatic Zsh shell integration (like Ghostty/VS Code):
+                // point ZDOTDIR to ~/.config/zarp/zsh when spawning zsh so the user never edits ~/.zshrc!
+                if (std.mem.endsWith(u8, shell_path_slice, "zsh")) {
+                    if (std.mem.lastIndexOfScalar(u8, opts.integration_script, '/')) |slash| {
+                        var zdir_buf: [560]u8 = undefined;
+                        if (std.fmt.bufPrint(zdir_buf[0 .. zdir_buf.len - 1], "{s}/zsh", .{opts.integration_script[0..slash]})) |zdir| {
+                            zdir_buf[zdir.len] = 0;
+                            if (c.getenv("ZDOTDIR")) |orig_z| {
+                                _ = c.setenv("ZARP_ORIG_ZDOTDIR", orig_z, 1);
+                            }
+                            _ = c.setenv("ZDOTDIR", @ptrCast(zdir_buf[0..zdir.len :0].ptr), 1);
+                        } else |_| {}
+                    }
+                }
             }
 
             var argv = [_:null]?[*:0]const u8{

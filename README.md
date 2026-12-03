@@ -48,36 +48,34 @@ Zarp keeps the fast sidebar + split-pane UX while staying strictly native, flat,
 
 ## Installation
 
-### Prebuilt Binaries
+Zero configuration required — shell integration (Zsh on macOS via automatic `ZDOTDIR`, PowerShell on Windows) loads automatically out of the box without editing `~/.zshrc` or your PowerShell profile.
 
-Download the latest release from [GitHub Releases](https://github.com/elpeakyblinder/zarp/releases) or [zarp.guijosa.dev](https://zarp.guijosa.dev):
+### One-Line Install
 
-- **Windows (`x86_64`)**: extract `zarp-windows-x86_64.zip` and run `zarp.exe`.
-- **macOS (`Apple Silicon arm64`)**: extract `zarp-macos-arm64.tar.gz`, drag `Zarp.app` to `/Applications`.
-  - *(Because open-source builds are unsigned, macOS Gatekeeper may ask on first launch — run `xattr -dr com.apple.quarantine /Applications/Zarp.app` once to open it.)*
+**macOS (Apple Silicon M1/M2/M3/M4):**
+```bash
+curl -fsSL https://raw.githubusercontent.com/elpeakyblinder/zarp/main/install.sh | bash
+```
+
+**Windows (`x86_64` PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/elpeakyblinder/zarp/main/install.ps1 | iex
+```
+
+### Manual Download
+
+Download the latest binaries from [GitHub Releases](https://github.com/elpeakyblinder/zarp/releases) or [zarp.guijosa.dev](https://zarp.guijosa.dev):
+
+- **macOS (`arm64`)**: `Zarp-macos-arm64.dmg` (drag to Applications) or `zarp-macos-arm64.tar.gz`.
+- **Windows (`x86_64`)**: `zarp-windows-x86_64.zip` (`zarp.exe`).
 
 ### Build from Source
 
 Requires **Zig 0.17.0+** (no Visual Studio, CMake, or Node.js needed).
 
-#### Windows
-
-```powershell
-zig build -Doptimize=ReleaseFast
-.\zig-out\bin\zarp.exe
-```
-
-#### macOS (Apple Silicon M1/M2/M3/M4)
-
 ```bash
 zig build -Doptimize=ReleaseFast
-./zig-out/bin/zarp
-```
-
-*(Optional on macOS Zsh — enable `OSC 7` directory reporting, per-project Up-Arrow history, and inline autocomplete by adding this line to `~/.zshrc`)*:
-
-```zsh
-[[ -f "$HOME/.config/zarp/zarp.zsh" ]] && source "$HOME/.config/zarp/zarp.zsh"
+./zig-out/bin/zarp   # or .\zig-out\bin\zarp.exe on Windows
 ```
 
 ---

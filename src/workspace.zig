@@ -263,6 +263,64 @@ pub const Workspace = struct {
             .data = script_bytes,
         }) catch {};
 
+        // On macOS/Linux, also write transparent ZDOTDIR bootstrap files so Zsh loads
+        // zarp.zsh automatically with ZERO manual edits to ~/.zshrc!
+        if (builtin.os.tag != .windows) {
+            if (std.fmt.allocPrint(gpa, "{s}/zsh", .{cfg_dir})) |zdir| {
+                defer gpa.free(zdir);
+                std.Io.Dir.cwd().createDirPath(io, zdir) catch {};
+
+                const zsh_files = [_]struct { name: []const u8, body: []const u8 }{
+                    .{
+                        .name = ".zshenv",
+                        .body =
+                        \\_zarp_orig="${ZARP_ORIG_ZDOTDIR:-$HOME}"
+                        \\[[ -f "$_zarp_orig/.zshenv" ]] && source "$_zarp_orig/.zshenv"
+                        \\
+                        ,
+                    },
+                    .{
+                        .name = ".zprofile",
+                        .body =
+                        \\_zarp_orig="${ZARP_ORIG_ZDOTDIR:-$HOME}"
+                        \\[[ -f "$_zarp_orig/.zprofile" ]] && source "$_zarp_orig/.zprofile"
+                        \\
+                        ,
+                    },
+                    .{
+                        .name = ".zshrc",
+                        .body =
+                        \\_zarp_orig="${ZARP_ORIG_ZDOTDIR:-$HOME}"
+                        \\if [[ -n "$ZARP_ORIG_ZDOTDIR" ]]; then
+                        \\  export ZDOTDIR="$ZARP_ORIG_ZDOTDIR"
+                        \\else
+                        \\  unset ZDOTDIR
+                        \\fi
+                        \\unset ZARP_ORIG_ZDOTDIR
+                        \\[[ -f "$_zarp_orig/.zshrc" ]] && source "$_zarp_orig/.zshrc"
+                        \\[[ -n "$ZARP_ZSH_INTEGRATION" && -f "$ZARP_ZSH_INTEGRATION" ]] && source "$ZARP_ZSH_INTEGRATION"
+                        \\unset _zarp_orig
+                        \\
+                        ,
+                    },
+                    .{
+                        .name = ".zlogin",
+                        .body =
+                        \\_zarp_orig="${ZARP_ORIG_ZDOTDIR:-$HOME}"
+                        \\[[ -f "$_zarp_orig/.zlogin" ]] && source "$_zarp_orig/.zlogin"
+                        \\
+                        ,
+                    },
+                };
+                for (zsh_files) |zf| {
+                    if (std.fmt.allocPrint(gpa, "{s}/{s}", .{ zdir, zf.name })) |fp| {
+                        defer gpa.free(fp);
+                        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fp, .data = zf.body }) catch {};
+                    } else |_| {}
+                }
+            } else |_| {}
+        }
+
         const state_path = try std.fmt.allocPrint(gpa, "{s}{s}workspace.json", .{ cfg_dir, sep });
         errdefer gpa.free(state_path);
         const tmp_path = try std.fmt.allocPrint(gpa, "{s}{s}workspace.json.tmp", .{ cfg_dir, sep });

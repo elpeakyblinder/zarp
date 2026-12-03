@@ -104,6 +104,12 @@ jobs:
 
           tar -C dist -czf dist/zarp-macos-arm64.tar.gz Zarp.app
 
+          # Also create a native drag-to-Applications .dmg installer!
+          mkdir -p dist/dmg_root
+          cp -R dist/Zarp.app dist/dmg_root/Zarp.app
+          ln -s /Applications dist/dmg_root/Applications
+          hdiutil create -volname "Zarp" -srcfolder dist/dmg_root -ov -format UDZO dist/Zarp-macos-arm64.dmg
+
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
@@ -111,6 +117,7 @@ jobs:
           path: |
             dist/zarp-windows-x86_64.zip
             dist/zarp-macos-arm64.tar.gz
+            dist/Zarp-macos-arm64.dmg
 
   publish:
     name: Publish GitHub Release

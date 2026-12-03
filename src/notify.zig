@@ -186,11 +186,13 @@ fn macosNotify(title: []const u8, body: []const u8) void {
     const b_clean = sanitizeAppleScript(&b_buf, body);
 
     var script_buf: [384]u8 = undefined;
-    const script = std.fmt.bufPrintZ(
-        &script_buf,
+    const formatted = std.fmt.bufPrint(
+        script_buf[0 .. script_buf.len - 1],
         "display notification \"{s}\" with title \"{s}\"",
         .{ b_clean, t_clean },
     ) catch return;
+    script_buf[formatted.len] = 0;
+    const script: [:0]const u8 = script_buf[0..formatted.len :0];
 
     // Double-fork so osascript never leaves a zombie process or blocks UI
     const pid1 = posix_c.fork();
