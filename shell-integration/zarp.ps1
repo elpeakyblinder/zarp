@@ -81,6 +81,27 @@ if (Get-Module -Name PSReadLine -ErrorAction SilentlyContinue) {
     }
 }
 
+function script:__zarp_refresh_path {
+    try {
+        $cur = ($env:Path -split ';') | Where-Object { $_ }
+        $set = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($p in $cur) { [void]$set.Add($p.TrimEnd('\')) }
+        $added = $false
+        foreach ($scope in @("User", "Machine")) {
+            $raw = [Environment]::GetEnvironmentVariable("Path", $scope)
+            if (-not $raw) { continue }
+            foreach ($p in ($raw -split ';')) {
+                $tp = $p.Trim()
+                if ($tp -and $set.Add($tp.TrimEnd('\'))) {
+                    $env:Path = "$env:Path;$tp"
+                    $added = $true
+                }
+            }
+        }
+    } catch {}
+}
+__zarp_refresh_path
+
 function global:prompt {
     $lastSuccess = $?
     $exitCode = if ($lastSuccess) { 0 } elseif ($LASTEXITCODE) { $LASTEXITCODE } else { 1 }
@@ -88,6 +109,7 @@ function global:prompt {
     if ($script:__zarp_has_ran) {
         [Console]::Write("$($script:__zarp_esc)]133;D;$exitCode$($script:__zarp_bel)")
         $script:__zarp_has_ran = $false
+        __zarp_refresh_path
     }
 
     __zarp_emit_osc7

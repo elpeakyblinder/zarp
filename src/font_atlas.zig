@@ -150,7 +150,8 @@ pub const FontAtlas = struct {
         const asc: f32 = @floatFromInt(m.ascender >> 6);
         const desc: f32 = @floatFromInt(-(m.descender >> 6));
         const raw_h: f32 = @floatFromInt(m.height >> 6);
-        const cell_h = @ceil(@max(raw_h, asc + desc) * 1.12);
+        // JetBrains Mono already ships with ~1.32em natural line height; avoid inflating it further.
+        const cell_h = @ceil(@max(raw_h, asc + desc));
 
         // Measure 'M' advance for exact monospace cell width
         const g_idx = ft.FT_Get_Char_Index(self.face_regular, 'M');
