@@ -27,6 +27,7 @@ const c = struct {
     extern "c" fn fork() std.posix.pid_t;
     extern "c" fn getpid() std.posix.pid_t;
     extern "c" fn setsid() std.posix.pid_t;
+    extern "c" fn tcsetpgrp(fd: c_int, pgrp: std.posix.pid_t) c_int;
     extern "c" fn dup2(oldfd: c_int, newfd: c_int) c_int;
     extern "c" fn close(fd: c_int) c_int;
     extern "c" fn chdir(path: [*:0]const u8) c_int;
@@ -151,7 +152,7 @@ pub const PosixPty = struct {
             if (slave > 2) _ = c.close(slave);
 
             // Make this shell the foreground process group and ensure ISIG + VINTR (^C) are active.
-            std.posix.tcsetpgrp(0, c.getpid()) catch {};
+            _ = c.tcsetpgrp(0, c.getpid());
             if (std.posix.tcgetattr(0)) |orig_tios| {
                 var tios = orig_tios;
                 tios.lflag.ISIG = true;
@@ -313,3 +314,13 @@ pub const PosixPty = struct {
         }
     }
 };
+
+test "PosixPty semantic check" {
+    _ = &PosixPty.spawn;
+    _ = &PosixPty.read;
+    _ = &PosixPty.write;
+    _ = &PosixPty.writeWithTimeout;
+    _ = &PosixPty.resize;
+    _ = &PosixPty.close;
+    _ = &PosixPty.finalize;
+}
