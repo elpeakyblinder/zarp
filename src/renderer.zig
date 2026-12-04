@@ -591,6 +591,7 @@ pub const Renderer = struct {
         const term_px: u16 = self.cached_term_px;
         const rows_slice = slot.state.row_data.slice();
         const row_cells_list = rows_slice.items(.cells);
+        const row_selections = rows_slice.items(.selection);
         const num_rows: usize = @min(slot.state.rows, rows_slice.len);
         const num_cols: usize = slot.state.cols;
         const palette = &slot.state.colors.palette;
@@ -600,15 +601,6 @@ pub const Renderer = struct {
         self.glyph_verts.clearRetainingCapacity();
         self.glyph_indices.clearRetainingCapacity();
 
-        var sel_r0 = sess.sel_start_row;
-        var sel_c0 = sess.sel_start_col;
-        var sel_r1 = sess.sel_end_row;
-        var sel_c1 = sess.sel_end_col;
-        if (sel_r0 > sel_r1 or (sel_r0 == sel_r1 and sel_c0 > sel_c1)) {
-            std.mem.swap(i32, &sel_r0, &sel_r1);
-            std.mem.swap(i32, &sel_c0, &sel_c1);
-        }
-
         var y: usize = 0;
         while (y < num_rows) : (y += 1) {
             const row_y = pl.grid_rect.y + @as(f32, @floatFromInt(y)) * m.cell_h;
@@ -617,7 +609,7 @@ pub const Renderer = struct {
             const styles = cells_slice.items(.style);
             const col_count = @min(num_cols, raw_cells.len);
 
-            // Pass A: Pure cell backgrounds + selection (NO block chrome, 100% pure lines!)
+            // Pass A: Pure cell backgrounds (NO block chrome, 100% pure lines!)
             var x: usize = 0;
             while (x < col_count) : (x += 1) {
                 const raw = raw_cells[x];
@@ -638,22 +630,19 @@ pub const Renderer = struct {
                         self.fillRect(.{ .x = cell_x, .y = row_y, .w = m.cell_w * span + 0.5, .h = m.cell_h + 0.5 }, bg);
                     }
                 }
+            }
 
-                if (sess.sel_active) {
-                    const iy: i32 = @intCast(y);
-                    const ix: i32 = @intCast(x);
-                    const in_sel = (iy > sel_r0 and iy < sel_r1) or
-                        (iy == sel_r0 and iy == sel_r1 and ix >= sel_c0 and ix <= sel_c1) or
-                        (iy == sel_r0 and iy < sel_r1 and ix >= sel_c0) or
-                        (iy == sel_r1 and iy > sel_r0 and ix <= sel_c1);
-                    if (in_sel) {
-                        self.fillRect(.{
-                            .x = pl.grid_rect.x + @as(f32, @floatFromInt(x)) * m.cell_w,
-                            .y = row_y,
-                            .w = m.cell_w + 0.5,
-                            .h = m.cell_h + 0.5,
-                        }, config.Theme.selection_bg);
-                    }
+            // Ghostty-tracked selection span for this row (stays synced across scrollback & wide glyphs!)
+            if (row_selections[y]) |sel_range| {
+                const sx0: usize = @min(@as(usize, sel_range[0]), col_count);
+                const sx1: usize = @min(@as(usize, sel_range[1]) + 1, col_count);
+                if (sx1 > sx0) {
+                    self.fillRect(.{
+                        .x = pl.grid_rect.x + @as(f32, @floatFromInt(sx0)) * m.cell_w,
+                        .y = row_y,
+                        .w = @as(f32, @floatFromInt(sx1 - sx0)) * m.cell_w + 0.5,
+                        .h = m.cell_h + 0.5,
+                    }, config.Theme.selection_bg);
                 }
             }
 

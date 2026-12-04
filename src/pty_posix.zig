@@ -25,6 +25,7 @@ const c = struct {
         winp: ?*const Winsize,
     ) c_int;
     extern "c" fn fork() std.posix.pid_t;
+    extern "c" fn getpid() std.posix.pid_t;
     extern "c" fn setsid() std.posix.pid_t;
     extern "c" fn dup2(oldfd: c_int, newfd: c_int) c_int;
     extern "c" fn close(fd: c_int) c_int;
@@ -124,6 +125,22 @@ pub const PosixPty = struct {
         if (pid < 0) return error.ForkFailed;
 
         if (pid == 0) {
+            // Reset inherited signal mask and handlers (SDL3 / launchd GUI apps on macOS can
+            // leave SIGINT/SIGTERM/SIGTSTP ignored or masked, which breaks Ctrl+C in shells).
+            const empty_mask = std.posix.sigemptyset();
+            std.posix.sigprocmask(std.posix.SIG.SETMASK, &empty_mask, null);
+            const dfl_action = std.posix.Sigaction{
+                .handler = .{ .handler = std.posix.SIG.DFL },
+                .mask = empty_mask,
+                .flags = 0,
+            };
+            const reset_sigs = [_]std.posix.SIG{
+                .HUP, .INT, .QUIT, .PIPE, .ALRM, .TERM, .CHLD, .TSTP, .TTIN, .TTOU,
+            };
+            for (reset_sigs) |sig| {
+                std.posix.sigaction(sig, &dfl_action, null);
+            }
+
             _ = c.close(master);
             _ = c.setsid();
             _ = c.ioctl(slave, TIOCSCTTY, @as(c_int, 0));
@@ -132,6 +149,23 @@ pub const PosixPty = struct {
             _ = c.dup2(slave, 1);
             _ = c.dup2(slave, 2);
             if (slave > 2) _ = c.close(slave);
+
+            // Make this shell the foreground process group and ensure ISIG + VINTR (^C) are active.
+            std.posix.tcsetpgrp(0, c.getpid()) catch {};
+            if (std.posix.tcgetattr(0)) |orig_tios| {
+                var tios = orig_tios;
+                tios.lflag.ISIG = true;
+                tios.lflag.ICANON = true;
+                tios.lflag.ECHO = true;
+                if (@hasField(@TypeOf(tios.iflag), "IUTF8")) {
+                    tios.iflag.IUTF8 = true;
+                }
+                tios.cc[@intFromEnum(std.posix.V.INTR)] = 0x03; // Ctrl+C -> SIGINT
+                tios.cc[@intFromEnum(std.posix.V.QUIT)] = 0x1c; // Ctrl+\ -> SIGQUIT
+                tios.cc[@intFromEnum(std.posix.V.SUSP)] = 0x1a; // Ctrl+Z -> SIGTSTP
+                tios.cc[@intFromEnum(std.posix.V.EOF)] = 0x04; // Ctrl+D -> EOF
+                std.posix.tcsetattr(0, .NOW, tios) catch {};
+            } else |_| {}
 
             if (cwd_z) |dir| {
                 _ = c.chdir(dir.ptr);

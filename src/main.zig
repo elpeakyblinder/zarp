@@ -82,6 +82,9 @@ const MouseTrackState = struct {
     last_row: i32 = -1,
     last_pane_idx: usize = 0,
     held_btn: ?u8 = null,
+    sel_pane_idx: usize = 0,
+    sel_autoscroll: ghostty_vt.SelectionGesture.Autoscroll = .none,
+    last_autoscroll_ms: i64 = 0,
     dragging_divider: ?usize = null,
     dragging_scrollbar: bool = false,
     cursor_default: ?*sdl.SDL_Cursor = null,
@@ -95,6 +98,9 @@ pub fn main(init: std.process.Init) !void {
 
     pty_mod.initProcessEnv(gpa);
     ghostty_vt.sys.decode_png = &decodePngSdl;
+
+    // Do not hijack SIGINT/SIGTERM inside SDL so forked shells inherit clean default signals.
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_NO_SIGNAL_HANDLERS, "1");
 
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO | sdl.SDL_INIT_EVENTS)) {
         std.log.err("SDL_Init failed: {s}", .{sdl.SDL_GetError()});
@@ -168,7 +174,14 @@ pub fn main(init: std.process.Init) !void {
     while (running) {
         const now = session_mod.nowMs(io);
 
-        const wait_ms: i32 = if (needs_redraw) 0 else if (ws.hovered_tab_id != 0 or ws.dragging_tab_id != 0 or ws.dragging_group_id != 0) 32 else 250;
+        const wait_ms: i32 = if (needs_redraw)
+            0
+        else if (dragging_selection and mouse_track.sel_autoscroll != .none)
+            16
+        else if (ws.hovered_tab_id != 0 or ws.dragging_tab_id != 0 or ws.dragging_group_id != 0)
+            32
+        else
+            250;
         var ev: sdl.SDL_Event = undefined;
         if (sdl.SDL_WaitEventTimeout(&ev, wait_ms)) {
             while (true) {
@@ -198,9 +211,54 @@ pub fn main(init: std.process.Init) !void {
 
         if (!running) break;
 
+        // Flush any pending OSC 52 / Kitty clipboard writes emitted by TUIs (e.g. Claude Code)
+        for (ws.tabs.items) |tab| {
+            for (tab.panes.items) |p| {
+                if (p.takePendingClipboard()) |clip_txt| {
+                    defer gpa.free(clip_txt);
+                    _ = sdl.SDL_SetClipboardText(clip_txt.ptr);
+                }
+            }
+        }
+
         syncVisiblePaneIds(&ws);
 
         const now2 = session_mod.nowMs(io);
+
+        // Smooth edge autoscroll while dragging a text selection past top/bottom of the terminal
+        if (dragging_selection and mouse_track.sel_autoscroll != .none and (now2 - mouse_track.last_autoscroll_ms) >= 28) {
+            mouse_track.last_autoscroll_ms = now2;
+            if (ws.activeTab()) |tab| {
+                if (tab.panes.items.len > 0 and rend.layout.pane_count > 0) {
+                    const pidx = @min(mouse_track.sel_pane_idx, @min(tab.panes.items.len - 1, rend.layout.pane_count - 1));
+                    const pl = rend.layout.panes[pidx];
+                    const pos = selectionGridPos(pl, rend.layout, mouse_x, mouse_y);
+                    const outside_px: f32 = if (mouse_y < pl.grid_rect.y)
+                        pl.grid_rect.y - mouse_y
+                    else if (mouse_y > pl.grid_rect.y + pl.grid_rect.h)
+                        mouse_y - (pl.grid_rect.y + pl.grid_rect.h)
+                    else
+                        0.0;
+                    const outside_rows: usize = @intFromFloat(@floor(outside_px / @max(1.0, rend.layout.cell_h)));
+                    const steps: usize = std.math.clamp(1 + outside_rows / 2, 1, 4);
+                    const mod_now = sdl.SDL_GetModState();
+                    const rect_sel = (builtin.os.tag != .macos) and ((mod_now & sdl.SDL_KMOD_ALT) != 0);
+                    if (tab.panes.items[pidx].autoscrollSelectionTick(
+                        pos.col,
+                        pos.row,
+                        pos.rel_x,
+                        pos.rel_y,
+                        pos.cell_w_u32,
+                        pos.screen_h_u32,
+                        rect_sel,
+                        steps,
+                    )) {
+                        needs_redraw = true;
+                    }
+                }
+            }
+        }
+
         if (now2 - last_tick_ms >= 400) {
             last_tick_ms = now2;
             ws.tick();
@@ -292,6 +350,9 @@ fn handleEvent(
             if (raw_ptr == null) return false;
             const txt = std.mem.span(raw_ptr);
             if (txt.len == 0) return false;
+            // Control keys (Ctrl+C, Enter, Tab, Esc) are encoded in SDL_EVENT_KEY_DOWN;
+            // never forward raw ASCII control bytes from TEXT_INPUT (prevents double ^C on macOS).
+            if (txt.len == 1 and txt[0] < 0x20) return false;
 
             if (ws.cmd_palette_open) {
                 appendTextToBuf(&ws.cmd_query, &ws.cmd_query_len, txt);
@@ -313,7 +374,6 @@ fn handleEvent(
                 return true;
             }
             if (ws.activeSession()) |active| {
-                active.sel_active = false;
                 active.writeInput(txt);
             }
             return true;
@@ -778,21 +838,19 @@ fn handleEvent(
                     if (active.copySelectionText(gpa) catch null) |txt| {
                         defer gpa.free(txt);
                         _ = sdl.SDL_SetClipboardText(txt.ptr);
-                        active.sel_active = false;
-                        active.dirty.store(true, .release);
+                        active.clearSelection();
                     }
                 }
                 return true;
             }
             if (!is_macos and ctrl and !shift and !alt and key == sdl.SDLK_C) {
                 if (ws.activeSession()) |active| {
-                    if (active.sel_active) {
+                    if (active.hasSelection()) {
                         if (active.copySelectionText(gpa) catch null) |txt| {
                             defer gpa.free(txt);
                             _ = sdl.SDL_SetClipboardText(txt.ptr);
                         }
-                        active.sel_active = false;
-                        active.dirty.store(true, .release);
+                        active.clearSelection();
                         return true;
                     }
                 }
@@ -840,7 +898,6 @@ fn handleEvent(
                 var seq_buf: [32]u8 = undefined;
                 const seq = key_encoder.encodeKeyDown(key, mod, app_cursor, &seq_buf);
                 if (seq.len > 0) {
-                    active.sel_active = false;
                     active.writeInput(seq);
                     return true;
                 }
@@ -931,15 +988,25 @@ fn handleEvent(
             }
             if (ws.dragging_group_id != 0) return true;
 
-            // 3. Text Selection Drag
+            // 3. Text Selection Drag (Ghostty Pin-tracked across scrollback + edge autoscroll)
             if (dragging_selection.*) {
                 if (ws.activeTab()) |tab| {
-                    if (tab.activePane()) |active| {
-                        const pl = rend.layout.panes[@min(tab.active_pane_idx, rend.layout.pane_count - 1)];
-                        const cell = pixelToCell(pl, rend.layout, mouse_x.*, mouse_y.*);
-                        active.sel_end_col = cell.col;
-                        active.sel_end_row = cell.row;
-                        active.sel_active = (active.sel_start_col != active.sel_end_col or active.sel_start_row != active.sel_end_row);
+                    if (tab.panes.items.len > 0 and rend.layout.pane_count > 0) {
+                        const pidx = @min(mouse_track.sel_pane_idx, @min(tab.panes.items.len - 1, rend.layout.pane_count - 1));
+                        const active = tab.panes.items[pidx];
+                        const pl = rend.layout.panes[pidx];
+                        const pos = selectionGridPos(pl, rend.layout, mouse_x.*, mouse_y.*);
+                        const mod_now = sdl.SDL_GetModState();
+                        const rect_sel = (builtin.os.tag != .macos) and ((mod_now & sdl.SDL_KMOD_ALT) != 0);
+                        mouse_track.sel_autoscroll = active.dragSelection(
+                            pos.col,
+                            pos.row,
+                            pos.rel_x,
+                            pos.rel_y,
+                            pos.cell_w_u32,
+                            pos.screen_h_u32,
+                            rect_sel,
+                        );
                         return true;
                     }
                 }
@@ -948,13 +1015,19 @@ fn handleEvent(
             // 4. Ctrl+Hover (Cmd+Hover on macOS) URL highlight + pointer cursor
             _ = updateHoveredLink(ws, rend, mouse_x.*, mouse_y.*, mouse_track);
 
-            // 5. VT Mouse Hover / Drag forwarding (required for Claude Code + image-preview@better-claude!)
-            if (rend.layout.term_rect.contains(mouse_x.*, mouse_y.*) and ws.color_picker_target == .none) {
+            // 5. VT Mouse Hover / Drag forwarding (required for Claude Code fullscreen & image-preview!)
+            if ((mouse_track.held_btn != null or rend.layout.term_rect.contains(mouse_x.*, mouse_y.*)) and ws.color_picker_target == .none) {
                 const mod = sdl.SDL_GetModState();
-                if ((mod & sdl.SDL_KMOD_SHIFT) == 0) {
-                    if (rend.paneIndexAt(mouse_x.*, mouse_y.*)) |pidx| {
+                const bypass_mouse = (mod & sdl.SDL_KMOD_SHIFT) != 0 or (builtin.os.tag == .macos and (mod & sdl.SDL_KMOD_ALT) != 0);
+                if (mouse_track.held_btn != null or !bypass_mouse) {
+                    const target_pidx: ?usize = if (mouse_track.held_btn != null)
+                        mouse_track.last_pane_idx
+                    else
+                        rend.paneIndexAt(mouse_x.*, mouse_y.*);
+                    if (target_pidx) |raw_pidx| {
                         if (ws.activeTab()) |tab| {
-                            if (pidx < tab.panes.items.len) {
+                            if (tab.panes.items.len > 0 and rend.layout.pane_count > 0) {
+                                const pidx = @min(raw_pidx, @min(tab.panes.items.len - 1, rend.layout.pane_count - 1));
                                 const sess = tab.panes.items[pidx];
                                 const m_modes = queryMouseModes(sess, io);
                                 const want_motion = m_modes.any_event or (m_modes.button_event and mouse_track.held_btn != null);
@@ -1041,7 +1114,6 @@ fn handleEvent(
                     .status_venv_btn => {
                         if (btn == sdl.SDL_BUTTON_LEFT and ws.commands.cached_venv.found) {
                             if (ws.activeSession()) |active| {
-                                active.sel_active = false;
                                 active.writeInput(ws.commands.cached_venv.activateSlice());
                                 active.writeInput("\r");
                             }
@@ -1249,12 +1321,15 @@ fn handleEvent(
                         }
                     }
 
-                    const shift_bypass = (mod & sdl.SDL_KMOD_SHIFT) != 0;
+                    // Shift+drag (and Option+drag on macOS) bypasses TUI mouse reporting for native selection!
+                    const bypass_mouse = (mod & sdl.SDL_KMOD_SHIFT) != 0 or
+                        (builtin.os.tag == .macos and (mod & sdl.SDL_KMOD_ALT) != 0);
 
-                    if (!shift_bypass) {
+                    if (!bypass_mouse) {
                         if (ws.activeSession()) |active| {
                             const m_modes = queryMouseModes(active, io);
                             if (m_modes.enabled) {
+                                active.resetSelectionGesture();
                                 const btn_code: u8 = switch (btn) {
                                     sdl.SDL_BUTTON_LEFT => 0,
                                     sdl.SDL_BUTTON_MIDDLE => 1,
@@ -1266,6 +1341,7 @@ fn handleEvent(
                                 mouse_track.last_row = cell.row;
                                 mouse_track.last_pane_idx = pidx;
                                 mouse_track.held_btn = btn_code;
+                                _ = sdl.SDL_CaptureMouse(true);
                                 var seq_buf: [32]u8 = undefined;
                                 const seq = key_encoder.encodeMouse(.press, btn_code, cell.col, cell.row, mod, m_modes.sgr, &seq_buf);
                                 if (seq.len > 0) active.pty.write(seq) catch {};
@@ -1275,18 +1351,27 @@ fn handleEvent(
                     }
 
                     if (btn == sdl.SDL_BUTTON_RIGHT) {
+                        if (ws.activeSession()) |active| {
+                            if (active.hasSelection()) {
+                                if (active.copySelectionText(gpa) catch null) |txt| {
+                                    defer gpa.free(txt);
+                                    _ = sdl.SDL_SetClipboardText(txt.ptr);
+                                }
+                                active.clearSelection();
+                                return true;
+                            }
+                        }
                         pasteClipboard(ws, io);
                         return true;
                     }
                     if (btn == sdl.SDL_BUTTON_LEFT) {
                         if (ws.activeSession()) |active| {
-                            const cell = pixelToCell(rend.layout.panes[pidx], rend.layout, mouse_x.*, mouse_y.*);
-                            active.sel_start_col = cell.col;
-                            active.sel_start_row = cell.row;
-                            active.sel_end_col = cell.col;
-                            active.sel_end_row = cell.row;
-                            active.sel_active = false;
+                            const pos = selectionGridPos(rend.layout.panes[pidx], rend.layout, mouse_x.*, mouse_y.*);
+                            active.pressSelection(pos.col, pos.row, pos.rel_x, pos.rel_y, @floatFromInt(pos.cell_w_u32));
+                            mouse_track.sel_pane_idx = pidx;
+                            mouse_track.sel_autoscroll = .none;
                             dragging_selection.* = true;
+                            _ = sdl.SDL_CaptureMouse(true);
                         }
                     }
                 }
@@ -1300,7 +1385,18 @@ fn handleEvent(
             const btn = ev.button.button;
 
             if (btn == sdl.SDL_BUTTON_LEFT) {
-                dragging_selection.* = false;
+                if (dragging_selection.*) {
+                    dragging_selection.* = false;
+                    mouse_track.sel_autoscroll = .none;
+                    _ = sdl.SDL_CaptureMouse(false);
+                    if (ws.activeTab()) |tab| {
+                        if (tab.panes.items.len > 0 and rend.layout.pane_count > 0) {
+                            const pidx = @min(mouse_track.sel_pane_idx, @min(tab.panes.items.len - 1, rend.layout.pane_count - 1));
+                            const cell = pixelToCell(rend.layout.panes[pidx], rend.layout, mouse_x.*, mouse_y.*);
+                            tab.panes.items[pidx].releaseSelection(cell.col, cell.row);
+                        }
+                    }
+                }
 
                 if (mouse_track.dragging_scrollbar) {
                     mouse_track.dragging_scrollbar = false;
@@ -1348,6 +1444,7 @@ fn handleEvent(
 
             if (mouse_track.held_btn) |held| {
                 mouse_track.held_btn = null;
+                _ = sdl.SDL_CaptureMouse(false);
                 if (ws.activeTab()) |tab| {
                     const pidx = @min(mouse_track.last_pane_idx, tab.panes.items.len - 1);
                     const sess = tab.panes.items[pidx];
@@ -1425,8 +1522,10 @@ fn handleEvent(
                     if (pidx < tab.panes.items.len) {
                         const sess = tab.panes.items[pidx];
                         const mod = sdl.SDL_GetModState();
+                        const bypass_mouse = (mod & sdl.SDL_KMOD_SHIFT) != 0 or
+                            (builtin.os.tag == .macos and (mod & sdl.SDL_KMOD_ALT) != 0);
                         const m_modes = queryMouseModes(sess, io);
-                        if (m_modes.enabled and (mod & sdl.SDL_KMOD_SHIFT) == 0) {
+                        if (!dragging_selection.* and m_modes.enabled and !bypass_mouse) {
                             const cell = pixelToCell(rend.layout.panes[pidx], rend.layout, mouse_x.*, mouse_y.*);
                             const kind: key_encoder.MouseEventKind = if (dy > 0) .wheel_up else .wheel_down;
                             var seq_buf: [32]u8 = undefined;
@@ -1436,6 +1535,21 @@ fn handleEvent(
                         }
                         const lines: isize = if (dy > 0) -3 else 3;
                         sess.scrollBy(lines);
+                        if (dragging_selection.*) {
+                            const spidx = @min(mouse_track.sel_pane_idx, @min(tab.panes.items.len - 1, rend.layout.pane_count - 1));
+                            const sel_sess = tab.panes.items[spidx];
+                            const pos = selectionGridPos(rend.layout.panes[spidx], rend.layout, mouse_x.*, mouse_y.*);
+                            const rect_sel = (builtin.os.tag != .macos) and ((mod & sdl.SDL_KMOD_ALT) != 0);
+                            mouse_track.sel_autoscroll = sel_sess.dragSelection(
+                                pos.col,
+                                pos.row,
+                                pos.rel_x,
+                                pos.rel_y,
+                                pos.cell_w_u32,
+                                pos.screen_h_u32,
+                                rect_sel,
+                            );
+                        }
                         return true;
                     }
                 }
@@ -1476,7 +1590,6 @@ fn pasteClipboard(ws: *workspace_mod.Workspace, io: std.Io) void {
     const active = ws.activeSession() orelse return;
 
     if (!sdl.SDL_HasClipboardText() and hasClipboardImage()) {
-        active.sel_active = false;
         active.writeInput(if (builtin.os.tag == .windows) "\x1bv" else "\x16");
         return;
     }
@@ -1487,13 +1600,11 @@ fn pasteClipboard(ws: *workspace_mod.Workspace, io: std.Io) void {
     const slice = std.mem.span(raw);
     if (slice.len == 0) {
         if (hasClipboardImage()) {
-            active.sel_active = false;
             active.writeInput(if (builtin.os.tag == .windows) "\x1bv" else "\x16");
         }
         return;
     }
 
-    active.sel_active = false;
     active.mutex.lockUncancelable(io);
     const bracketed = active.terminal.modes.get(.bracketed_paste);
     active.mutex.unlock(io);
@@ -1559,6 +1670,29 @@ fn pixelToCell(pl: renderer_mod.PaneLayout, m: renderer_mod.LayoutMetrics, px: f
     return .{
         .col = std.math.clamp(c_raw, 0, @as(i32, pl.cols) - 1),
         .row = std.math.clamp(r_raw, 0, @as(i32, pl.rows) - 1),
+    };
+}
+
+fn selectionGridPos(
+    pl: renderer_mod.PaneLayout,
+    m: renderer_mod.LayoutMetrics,
+    px: f32,
+    py: f32,
+) struct { col: i32, row: i32, rel_x: f64, rel_y: f64, cell_w_u32: u32, screen_h_u32: u32 } {
+    const cell = pixelToCell(pl, m, px, py);
+    const cell_w_u32: u32 = @max(@as(u32, 1), @as(u32, @intFromFloat(@round(m.cell_w))));
+    const screen_h_u32: u32 = @max(@as(u32, 1), @as(u32, @intFromFloat(@round(pl.grid_rect.h))));
+    const raw_col_f = (px - pl.grid_rect.x) / @max(1.0, m.cell_w);
+    const clamped_col_f = std.math.clamp(raw_col_f, 0.0, @as(f32, @floatFromInt(pl.cols)));
+    const rel_x: f64 = @as(f64, clamped_col_f) * @as(f64, @floatFromInt(cell_w_u32));
+    const rel_y: f64 = @as(f64, py - pl.grid_rect.y);
+    return .{
+        .col = cell.col,
+        .row = cell.row,
+        .rel_x = rel_x,
+        .rel_y = rel_y,
+        .cell_w_u32 = cell_w_u32,
+        .screen_h_u32 = screen_h_u32,
     };
 }
 
@@ -1629,7 +1763,6 @@ fn acceptAutocompleteSuggestion(ws: *workspace_mod.Workspace, idx: usize) void {
     if (cmd.len == 0) return;
 
     const prefix = ws.ac_prefix[0..ws.ac_prefix_len];
-    active.sel_active = false;
     if (ws.ac_cursor_at_end and cmd.len > prefix.len and std.ascii.eqlIgnoreCase(cmd[0..prefix.len], prefix)) {
         active.writeInput(cmd[prefix.len..]);
     } else {
@@ -1647,7 +1780,6 @@ fn acceptCommandPaletteItem(ws: *workspace_mod.Workspace, idx: usize, run_now: b
     const cmd = ws.cmd_results[idx].cmd;
     if (cmd.len == 0) return;
 
-    active.sel_active = false;
     active.writeInput("\x15");
     active.writeInput(cmd);
     if (run_now) active.writeInput("\r");
@@ -1667,7 +1799,6 @@ fn relaunchSavedPaneCommand(ws: *workspace_mod.Workspace) void {
         active.mutex.unlock(ws.io);
     }
     if (cmd_len == 0) return;
-    active.sel_active = false;
     active.writeInput("\x15");
     active.writeInput(cmd_buf[0..cmd_len]);
     active.writeInput("\r");
@@ -1680,7 +1811,6 @@ fn acceptHistoryPaletteItem(ws: *workspace_mod.Workspace, idx: usize, run_now: b
     const cmd = ws.history_results[idx].cmd;
     if (cmd.len == 0) return;
 
-    active.sel_active = false;
     active.writeInput("\x15");
     active.writeInput(cmd);
     if (run_now) active.writeInput("\r");

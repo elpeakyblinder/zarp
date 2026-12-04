@@ -146,3 +146,85 @@ test "line_edit selection replace, select all and UTF-8 boundaries" {
     st2.insert(&small, &slen, "aññ"); // second ñ would be split: keep only "añ"
     try std.testing.expectEqualStrings("añ", small[0..slen]);
 }
+
+const ghostty_vt = @import("ghostty-vt");
+
+test "tracked selection stays locked to selected text across streaming output and scrollback" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var term = try ghostty_vt.Terminal.init(io, alloc, .{
+        .cols = 40,
+        .rows = 6,
+        .max_scrollback_bytes = 256 * 1024,
+        .max_scrollback_lines = 1000,
+    });
+    defer term.deinit(alloc);
+
+    var stream = term.vtStream();
+    defer stream.deinit();
+
+    // Simulate Claude CLI printing 12 numbered lines (lines 01..06 in scrollback, 07..12 visible)
+    var line_buf: [32]u8 = undefined;
+    for (1..13) |i| {
+        const s = try std.fmt.bufPrint(&line_buf, "CLAUDE_LINE_{d:0>2}\r\n", .{i});
+        stream.nextSlice(s);
+    }
+
+    // Select visible lines 09..10 via tracked Pins (viewport rows 1..2 before trailing blank prompt)
+    const screen = term.screens.active;
+    const start_pin = screen.pages.pin(.{ .viewport = .{ .x = 0, .y = 1 } }).?;
+    const end_pin = screen.pages.pin(.{ .viewport = .{ .x = 13, .y = 2 } }).?;
+    try screen.select(ghostty_vt.Selection.init(start_pin, end_pin, false));
+
+    const initial = try screen.selectionString(alloc, .{ .sel = screen.selection.?, .trim = true });
+    defer alloc.free(initial);
+    try std.testing.expectEqualStrings("CLAUDE_LINE_09\nCLAUDE_LINE_10", initial);
+
+    // Stream 10 more lines of output (pushing selected lines deep into scrollback) AND scroll up!
+    for (13..23) |i| {
+        const s = try std.fmt.bufPrint(&line_buf, "CLAUDE_LINE_{d:0>2}\r\n", .{i});
+        stream.nextSlice(s);
+    }
+    term.scrollViewport(.{ .delta = -5 });
+
+    // Selection MUST still extract the exact original lines 09..10 — never drifting to the top!
+    const after_scroll = try screen.selectionString(alloc, .{ .sel = screen.selection.?, .trim = true });
+    defer alloc.free(after_scroll);
+    try std.testing.expectEqualStrings("CLAUDE_LINE_09\nCLAUDE_LINE_10", after_scroll);
+}
+
+test "OSC 52 clipboard_write callback decodes UTF-8 payload from TUIs like Claude Code" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var term = try ghostty_vt.Terminal.init(io, alloc, .{ .cols = 80, .rows = 24 });
+    defer term.deinit(alloc);
+
+    const Capture = struct {
+        var got: [128]u8 = undefined;
+        var len: usize = 0;
+
+        fn onClip(_: *ghostty_vt.TerminalStream.Handler, write: ghostty_vt.clipboard.Write) void {
+            for (write.contents) |item| {
+                if (item.mime.len == 0 or ghostty_vt.clipboard.isTextMime(item.mime)) {
+                    const n = @min(item.data.len, got.len);
+                    @memcpy(got[0..n], item.data[0..n]);
+                    len = n;
+                    write.reply(.{ .success = .{} });
+                    return;
+                }
+            }
+            write.reply(.unsupported);
+        }
+    };
+    Capture.len = 0;
+
+    var stream = term.vtStream();
+    defer stream.deinit();
+    stream.handler.effects.clipboard_write = &Capture.onClip;
+
+    // Base64 of "uvicorn app.main:app --reload" = "dXZpY29ybiBhcHAubWFpbjphcHAgLS1yZWxvYWQ="
+    stream.nextSlice("\x1b]52;c;dXZpY29ybiBhcHAubWFpbjphcHAgLS1yZWxvYWQ=\x07");
+    try std.testing.expectEqualStrings("uvicorn app.main:app --reload", Capture.got[0..Capture.len]);
+}

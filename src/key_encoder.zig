@@ -74,10 +74,14 @@ pub fn encodeKeyDown(
         else => {},
     }
 
-    // Ctrl + letter / symbol
+    // Ctrl + letter / symbol (accept both lowercase and uppercase in case of Caps Lock / layout quirks)
     if (ctrl and !alt) {
         if (key >= 'a' and key <= 'z') {
             buf[0] = @intCast((key - 'a') + 1);
+            return buf[0..1];
+        }
+        if (key >= 'A' and key <= 'Z') {
+            buf[0] = @intCast((key - 'A') + 1);
             return buf[0..1];
         }
         switch (key) {

@@ -113,12 +113,18 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Build and launch Zarp terminal");
     run_step.dependOn(&run_cmd.step);
 
-    // Unit tests for non-GUI modules (git_info, config, etc.)
+    // Unit tests for non-GUI modules (git_info, config, VT selection, OSC 52, etc.)
     const test_mod = b.createModule(.{
         .root_source_file = b.path("src/tests.zig"),
         .target = target,
         .optimize = optimize,
     });
+    if (b.lazyDependency("ghostty", .{
+        .target = target,
+        .optimize = optimize,
+    })) |ghostty_dep| {
+        test_mod.addImport("ghostty-vt", ghostty_dep.module("ghostty-vt"));
+    }
     const unit_tests = b.addTest(.{ .root_module = test_mod });
     const run_tests = b.addRunArtifact(unit_tests);
     const test_step = b.step("test", "Run unit tests");

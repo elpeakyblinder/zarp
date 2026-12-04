@@ -117,12 +117,12 @@ pub const Session = struct {
     cell_w_px: u32 = 8,
     cell_h_px: u32 = 16,
 
-    // Selection state (viewport coords)
-    sel_active: bool = false,
-    sel_start_col: i32 = 0,
-    sel_start_row: i32 = 0,
-    sel_end_col: i32 = 0,
-    sel_end_row: i32 = 0,
+    // Native Ghostty scrollback-tracked selection gesture (Pin-based: survives scrolling & streaming!)
+    sel_gesture: ghostty_vt.SelectionGesture = .init,
+
+    // Pending OSC 52 / Kitty clipboard write decoded on the PTY reader thread, applied on the UI thread
+    pending_clipboard: ?[:0]u8 = null,
+    has_pending_clipboard: std.atomic.Value(bool) = .init(false),
 
     pub const CreateOptions = struct {
         id: u64,
@@ -233,7 +233,7 @@ pub const Session = struct {
             .semantic_prompt = &onSemanticPrompt,
             .reset = &onReset,
             .resize_window = null,
-            .clipboard_write = null,
+            .clipboard_write = &onClipboardWrite,
             .clipboard_read = null,
             .xtversion = &onXtVersion,
             .render_hold = null,
@@ -262,6 +262,11 @@ pub const Session = struct {
         if (self.stream_initialized) {
             self.stream.deinit();
             self.stream_initialized = false;
+        }
+        self.sel_gesture.deinit(&self.terminal);
+        if (self.pending_clipboard) |buf| {
+            self.gpa.free(buf);
+            self.pending_clipboard = null;
         }
         self.blocks.deinit(self.gpa);
         self.terminal.deinit(self.gpa);
@@ -294,7 +299,8 @@ pub const Session = struct {
 
             self.dirty.store(true, .release);
             if (self.wakeup_fn) |wake| {
-                wake(self.id, !should_notify_sidebar);
+                const urgent = should_notify_sidebar or self.has_pending_clipboard.load(.acquire);
+                wake(self.id, !urgent);
             }
         }
 
@@ -321,8 +327,9 @@ pub const Session = struct {
 
     pub fn writeInput(self: *Session, data: []const u8) void {
         if (!self.alive.load(.acquire) or data.len == 0) return;
-        // Snap viewport back to bottom on typing
+        // Clear selection and snap viewport back to bottom on typing
         self.mutex.lockUncancelable(self.io);
+        self.terminal.screens.active.clearSelection();
         self.terminal.scrollViewport(.bottom);
         self.mutex.unlock(self.io);
         self.pty.write(data) catch {};
@@ -463,33 +470,176 @@ pub const Session = struct {
         self.last_notification_len = n;
     }
 
-    /// Extract selected viewport text using Ghostty's native Selection formatter
-    /// (unwraps soft-wrapped lines, handles wide glyphs, and trims trailing spaces).
-    pub fn copySelectionText(self: *Session, gpa: std.mem.Allocator) !?[:0]const u8 {
-        if (!self.sel_active) return null;
+    const word_boundary_codepoints = [_]u21{
+        0, ' ', '\t', '\'', '"', '│', '`', '|', ':', ';', ',', '(', ')', '[', ']', '{', '}', '<', '>', '$',
+    };
+
+    pub fn hasSelection(self: *Session) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        return self.terminal.screens.active.selection != null;
+    }
 
-        var r0 = self.sel_start_row;
-        var c0 = self.sel_start_col;
-        var r1 = self.sel_end_row;
-        var c1 = self.sel_end_col;
-        if (r0 > r1 or (r0 == r1 and c0 > c1)) {
-            std.mem.swap(i32, &r0, &r1);
-            std.mem.swap(i32, &c0, &c1);
+    pub fn clearSelection(self: *Session) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.terminal.screens.active.selection != null) {
+            self.terminal.screens.active.clearSelection();
+            self.dirty.store(true, .release);
         }
+    }
 
+    pub fn resetSelectionGesture(self: *Session) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.sel_gesture.reset(&self.terminal);
+    }
+
+    /// Starts a tracked selection gesture (supports single click, double-click word, triple-click line).
+    pub fn pressSelection(self: *Session, col: i32, row: i32, rel_x: f64, rel_y: f64, cell_w: f64) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
         const screen = self.terminal.screens.active;
         const max_x: u16 = if (screen.pages.cols > 0) screen.pages.cols - 1 else 0;
         const max_y: u16 = if (screen.pages.rows > 0) screen.pages.rows - 1 else 0;
-        const x0: u16 = @intCast(std.math.clamp(c0, 0, @as(i32, max_x)));
-        const y0: u16 = @intCast(std.math.clamp(r0, 0, @as(i32, max_y)));
-        const x1: u16 = @intCast(std.math.clamp(c1, 0, @as(i32, max_x)));
-        const y1: u16 = @intCast(std.math.clamp(r1, 0, @as(i32, max_y)));
+        const x: u16 = @intCast(std.math.clamp(col, 0, @as(i32, max_x)));
+        const y: u16 = @intCast(std.math.clamp(row, 0, @as(i32, max_y)));
+        const pin = screen.pages.pin(.{ .viewport = .{ .x = x, .y = y } }) orelse return;
 
-        const start_pin = screen.pages.pin(.{ .viewport = .{ .x = x0, .y = y0 } }) orelse return null;
-        const end_pin = screen.pages.pin(.{ .viewport = .{ .x = x1, .y = y1 } }) orelse return null;
-        const sel = ghostty_vt.Selection.init(start_pin, end_pin, false);
+        const sel = self.sel_gesture.press(&self.terminal, .{
+            .time = std.Io.Clock.awake.now(self.io),
+            .pin = pin,
+            .xpos = rel_x,
+            .ypos = rel_y,
+            .max_distance = @max(cell_w, 12.0),
+            .repeat_interval = 450 * std.time.ns_per_ms,
+            .word_boundary_codepoints = &word_boundary_codepoints,
+        }) catch null;
+        screen.select(sel) catch {};
+        self.dirty.store(true, .release);
+    }
+
+    /// Updates the active tracked selection while dragging; returns the requested autoscroll direction.
+    pub fn dragSelection(
+        self: *Session,
+        col: i32,
+        row: i32,
+        rel_x: f64,
+        rel_y: f64,
+        cell_w: u32,
+        screen_h: u32,
+        rectangle: bool,
+    ) ghostty_vt.SelectionGesture.Autoscroll {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const screen = self.terminal.screens.active;
+        const max_x: u16 = if (screen.pages.cols > 0) screen.pages.cols - 1 else 0;
+        const max_y: u16 = if (screen.pages.rows > 0) screen.pages.rows - 1 else 0;
+        const x: u16 = @intCast(std.math.clamp(col, 0, @as(i32, max_x)));
+        const y: u16 = @intCast(std.math.clamp(row, 0, @as(i32, max_y)));
+        const pin = screen.pages.pin(.{ .viewport = .{ .x = x, .y = y } }) orelse return .none;
+
+        if (self.sel_gesture.drag(&self.terminal, .{
+            .pin = pin,
+            .xpos = rel_x,
+            .ypos = rel_y,
+            .rectangle = rectangle,
+            .word_boundary_codepoints = &word_boundary_codepoints,
+            .geometry = .{
+                .columns = screen.pages.cols,
+                .cell_width = @max(@as(u32, 1), cell_w),
+                .padding_left = 0,
+                .screen_height = @max(@as(u32, 1), screen_h),
+            },
+        })) |sel| {
+            screen.select(sel) catch {};
+            self.dirty.store(true, .release);
+        } else if (self.sel_gesture.left_click_behavior == .cell and screen.selection != null) {
+            screen.clearSelection();
+            self.dirty.store(true, .release);
+        }
+        return self.sel_gesture.left_drag_autoscroll;
+    }
+
+    /// Scrolls the viewport while dragging past the top or bottom edge and extends selection across scrollback.
+    pub fn autoscrollSelectionTick(
+        self: *Session,
+        col: i32,
+        row: i32,
+        rel_x: f64,
+        rel_y: f64,
+        cell_w: u32,
+        screen_h: u32,
+        rectangle: bool,
+        steps: usize,
+    ) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.sel_gesture.left_drag_autoscroll == .none) return false;
+        const screen = self.terminal.screens.active;
+        const max_x: u16 = if (screen.pages.cols > 0) screen.pages.cols - 1 else 0;
+        const max_y: u16 = if (screen.pages.rows > 0) screen.pages.rows - 1 else 0;
+        const x: u16 = @intCast(std.math.clamp(col, 0, @as(i32, max_x)));
+        const y: u16 = @intCast(std.math.clamp(row, 0, @as(i32, max_y)));
+
+        var changed = false;
+        var i: usize = 0;
+        while (i < steps) : (i += 1) {
+            if (self.sel_gesture.autoscrollTick(&self.terminal, .{
+                .viewport = .{ .x = x, .y = y },
+                .xpos = rel_x,
+                .ypos = rel_y,
+                .rectangle = rectangle,
+                .word_boundary_codepoints = &word_boundary_codepoints,
+                .geometry = .{
+                    .columns = screen.pages.cols,
+                    .cell_width = @max(@as(u32, 1), cell_w),
+                    .padding_left = 0,
+                    .screen_height = @max(@as(u32, 1), screen_h),
+                },
+            })) |sel| {
+                screen.select(sel) catch {};
+                changed = true;
+            } else {
+                break;
+            }
+        }
+        if (changed) self.dirty.store(true, .release);
+        return changed;
+    }
+
+    pub fn releaseSelection(self: *Session, col: i32, row: i32) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const screen = self.terminal.screens.active;
+        const max_x: u16 = if (screen.pages.cols > 0) screen.pages.cols - 1 else 0;
+        const max_y: u16 = if (screen.pages.rows > 0) screen.pages.rows - 1 else 0;
+        const x: u16 = @intCast(std.math.clamp(col, 0, @as(i32, max_x)));
+        const y: u16 = @intCast(std.math.clamp(row, 0, @as(i32, max_y)));
+        const pin = screen.pages.pin(.{ .viewport = .{ .x = x, .y = y } });
+        self.sel_gesture.release(&self.terminal, .{ .pin = pin });
+    }
+
+    /// Takes any pending OSC 52 / Kitty clipboard text written by a TUI (e.g. Claude Code).
+    /// Caller owns the returned slice and must free it with `self.gpa`.
+    pub fn takePendingClipboard(self: *Session) ?[:0]u8 {
+        if (!self.has_pending_clipboard.load(.acquire)) return null;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const txt = self.pending_clipboard;
+        self.pending_clipboard = null;
+        self.has_pending_clipboard.store(false, .release);
+        return txt;
+    }
+
+    /// Extract tracked selection text using Ghostty's native Selection formatter
+    /// (tracks scrollback pins across scrolling/output, unwraps soft-wrapped lines, trims trailing spaces).
+    pub fn copySelectionText(self: *Session, gpa: std.mem.Allocator) !?[:0]const u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const screen = self.terminal.screens.active;
+        const sel = screen.selection orelse return null;
         const txt = try screen.selectionString(gpa, .{ .sel = sel, .trim = true });
         if (txt.len == 0) {
             gpa.free(txt);
@@ -612,7 +762,7 @@ pub const Session = struct {
     // ---- Ghostty VT Stream Effects Callbacks (called with `self.mutex` held) ----
 
     fn fromHandler(handler: *ghostty_vt.TerminalStream.Handler) *Session {
-        return @fieldParentPtr("terminal", handler.terminal);
+        return @alignCast(@fieldParentPtr("terminal", handler.terminal));
     }
 
     fn onWritePty(handler: *ghostty_vt.TerminalStream.Handler, data: []const u8) void {
@@ -711,6 +861,38 @@ pub const Session = struct {
 
     fn onXtVersion(_: *ghostty_vt.TerminalStream.Handler) []const u8 {
         return "zarp 0.1.0";
+    }
+
+    fn onClipboardWrite(
+        handler: *ghostty_vt.TerminalStream.Handler,
+        write: ghostty_vt.clipboard.Write,
+    ) void {
+        const self = fromHandler(handler);
+        const max_bytes: usize = 4 * 1024 * 1024;
+        for (write.contents) |item| {
+            if (item.mime.len == 0 or ghostty_vt.clipboard.isTextMime(item.mime)) {
+                if (item.data.len == 0) {
+                    write.reply(.{ .success = .{} });
+                    return;
+                }
+                const n = @min(item.data.len, max_bytes);
+                const buf = self.gpa.allocSentinel(u8, n, 0) catch {
+                    write.reply(.io_error);
+                    return;
+                };
+                for (item.data[0..n], 0..) |b, i| {
+                    buf[i] = if (b == 0) ' ' else b;
+                }
+                if (self.pending_clipboard) |old| {
+                    self.gpa.free(old);
+                }
+                self.pending_clipboard = buf;
+                self.has_pending_clipboard.store(true, .release);
+                write.reply(.{ .success = .{} });
+                return;
+            }
+        }
+        write.reply(.unsupported);
     }
 
     fn onProgramStatus(
@@ -835,6 +1017,7 @@ pub const Session = struct {
 
     fn onReset(handler: *ghostty_vt.TerminalStream.Handler) void {
         const self = fromHandler(handler);
+        self.sel_gesture.reset(&self.terminal);
         self.status = .idle;
         self.blocks.clearRetainingCapacity();
     }
