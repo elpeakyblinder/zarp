@@ -202,6 +202,17 @@ pub const Workspace = struct {
     cmd_results: [12]project_commands.PaletteItem = undefined,
     cmd_count: usize = 0,
 
+    // Warp-style Git Branch Switcher Popover (click branch in status bar or Ctrl+Shift+G / Cmd+G)
+    branch_picker_open: bool = false,
+    branch_query: [96]u8 = undefined,
+    branch_query_len: usize = 0,
+    branch_selected_idx: usize = 0,
+    branch_scroll_offset: usize = 0,
+    branch_all: [git_info.MAX_BRANCHES]git_info.BranchEntry = undefined,
+    branch_all_count: usize = 0,
+    branch_filtered: [git_info.MAX_BRANCHES]usize = undefined,
+    branch_filtered_count: usize = 0,
+
     // Pending OS desktop notification drained by main loop
     pending_notify: bool = false,
     pending_notify_from_bg: bool = false,
@@ -636,6 +647,7 @@ pub const Workspace = struct {
         self.ensure_active_tab_visible = true;
         self.ac_count = 0;
         self.ac_dismissed = false;
+        self.branch_picker_open = false;
         if (self.findTab(id)) |t| {
             for (t.panes.items) |p| {
                 p.mutex.lockUncancelable(self.io);
@@ -850,6 +862,98 @@ pub const Workspace = struct {
         } else if (self.history_selected_idx >= self.history_count) {
             self.history_selected_idx = self.history_count - 1;
         }
+    }
+
+    pub fn openBranchPicker(self: *Workspace) bool {
+        const active = self.activeSession() orelse return false;
+        var cwd_buf: [512]u8 = undefined;
+        var cwd_len: usize = 0;
+        var cur_buf: [96]u8 = undefined;
+        var cur_len: usize = 0;
+        var is_repo = false;
+        {
+            active.mutex.lockUncancelable(self.io);
+            cwd_len = active.cwd_len;
+            @memcpy(cwd_buf[0..cwd_len], active.cwd[0..cwd_len]);
+            is_repo = active.git.is_repo;
+            const br = active.git.branchSlice();
+            cur_len = @min(br.len, cur_buf.len);
+            @memcpy(cur_buf[0..cur_len], br[0..cur_len]);
+            active.mutex.unlock(self.io);
+        }
+        if (!is_repo) return false;
+
+        self.branch_all_count = git_info.listLocalBranches(
+            self.io,
+            self.gpa,
+            cwd_buf[0..cwd_len],
+            cur_buf[0..cur_len],
+            &self.branch_all,
+        );
+        self.branch_query_len = 0;
+        self.branch_selected_idx = 0;
+        self.branch_scroll_offset = 0;
+        self.branch_picker_open = true;
+        self.cmd_palette_open = false;
+        self.history_palette_open = false;
+        self.search_focused = false;
+        self.edit_mode = .none;
+        self.color_picker_target = .none;
+        self.ac_dismissed = true;
+        self.refreshBranchFilter();
+        return true;
+    }
+
+    pub fn branchQueryTrimmed(self: *const Workspace) []const u8 {
+        return std.mem.trim(u8, self.branch_query[0..self.branch_query_len], " \t\r\n");
+    }
+
+    pub fn branchCanCreate(self: *const Workspace) bool {
+        const q = self.branchQueryTrimmed();
+        if (!git_info.isValidBranchName(q)) return false;
+        for (self.branch_all[0..self.branch_all_count]) |*b| {
+            if (std.mem.eql(u8, b.slice(), q)) return false;
+        }
+        return true;
+    }
+
+    pub fn branchTotalRows(self: *const Workspace) usize {
+        return self.branch_filtered_count + (if (self.branchCanCreate()) @as(usize, 1) else 0);
+    }
+
+    pub fn refreshBranchFilter(self: *Workspace) void {
+        const q = self.branchQueryTrimmed();
+        var n: usize = 0;
+        for (0..self.branch_all_count) |i| {
+            if (q.len == 0 or session_mod.containsIgnoreCase(self.branch_all[i].slice(), q)) {
+                self.branch_filtered[n] = i;
+                n += 1;
+            }
+        }
+        self.branch_filtered_count = n;
+        const total = self.branchTotalRows();
+        if (total == 0) {
+            self.branch_selected_idx = 0;
+            self.branch_scroll_offset = 0;
+        } else {
+            if (self.branch_selected_idx >= total) self.branch_selected_idx = total - 1;
+            self.ensureBranchSelectedVisible(8);
+        }
+    }
+
+    pub fn ensureBranchSelectedVisible(self: *Workspace, visible_rows: usize) void {
+        const total = self.branchTotalRows();
+        if (total <= visible_rows) {
+            self.branch_scroll_offset = 0;
+            return;
+        }
+        if (self.branch_selected_idx < self.branch_scroll_offset) {
+            self.branch_scroll_offset = self.branch_selected_idx;
+        } else if (self.branch_selected_idx >= self.branch_scroll_offset + visible_rows) {
+            self.branch_scroll_offset = self.branch_selected_idx - visible_rows + 1;
+        }
+        const max_off = total - visible_rows;
+        if (self.branch_scroll_offset > max_off) self.branch_scroll_offset = max_off;
     }
 
     pub fn activeCwdCopy(self: *Workspace, out: []u8) []const u8 {

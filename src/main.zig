@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const ghostty_vt = @import("ghostty-vt");
 const config = @import("config.zig");
+const git_info = @import("git_info.zig");
 const pty_mod = @import("pty.zig");
 const session_mod = @import("session.zig");
 const workspace_mod = @import("workspace.zig");
@@ -359,6 +360,11 @@ fn handleEvent(
                 ws.refreshCommandPalette();
                 return true;
             }
+            if (ws.branch_picker_open) {
+                appendTextToBuf(&ws.branch_query, &ws.branch_query_len, txt);
+                ws.refreshBranchFilter();
+                return true;
+            }
             if (ws.history_palette_open) {
                 appendTextToBuf(&ws.history_query, &ws.history_query_len, txt);
                 ws.refreshHistoryPalette();
@@ -398,6 +404,79 @@ fn handleEvent(
             if (ws.color_picker_target != .none and key == sdl.SDLK_ESCAPE) {
                 ws.color_picker_target = .none;
                 return true;
+            }
+
+            // 0. Warp-style Git Branch Switcher Popover modal
+            if (ws.branch_picker_open) {
+                const total = ws.branchTotalRows();
+                switch (key) {
+                    sdl.SDLK_ESCAPE => {
+                        ws.branch_picker_open = false;
+                        return true;
+                    },
+                    sdl.SDLK_UP => {
+                        if (total > 0) {
+                            ws.branch_selected_idx = if (ws.branch_selected_idx == 0)
+                                total - 1
+                            else
+                                ws.branch_selected_idx - 1;
+                            ws.ensureBranchSelectedVisible(8);
+                        }
+                        return true;
+                    },
+                    sdl.SDLK_DOWN => {
+                        if (total > 0) {
+                            ws.branch_selected_idx = (ws.branch_selected_idx + 1) % total;
+                            ws.ensureBranchSelectedVisible(8);
+                        }
+                        return true;
+                    },
+                    sdl.SDLK_P => {
+                        if (ctrl and total > 0) {
+                            ws.branch_selected_idx = if (ws.branch_selected_idx == 0)
+                                total - 1
+                            else
+                                ws.branch_selected_idx - 1;
+                            ws.ensureBranchSelectedVisible(8);
+                            return true;
+                        }
+                        return false;
+                    },
+                    sdl.SDLK_N => {
+                        if (ctrl and total > 0) {
+                            ws.branch_selected_idx = (ws.branch_selected_idx + 1) % total;
+                            ws.ensureBranchSelectedVisible(8);
+                            return true;
+                        }
+                        return false;
+                    },
+                    sdl.SDLK_V => {
+                        if ((if (is_macos) gui else ctrl) and !alt) {
+                            pasteClipboardIntoBuf(&ws.branch_query, &ws.branch_query_len);
+                            ws.refreshBranchFilter();
+                            return true;
+                        }
+                        return false;
+                    },
+                    sdl.SDLK_BACKSPACE => {
+                        if (ctrl) {
+                            ws.branch_query_len = 0;
+                        } else {
+                            popUtf8Char(&ws.branch_query, &ws.branch_query_len);
+                        }
+                        ws.refreshBranchFilter();
+                        return true;
+                    },
+                    sdl.SDLK_RETURN, sdl.SDLK_KP_ENTER => {
+                        if (total > 0 and ws.branch_selected_idx < total) {
+                            acceptBranchPickerRow(ws, ws.branch_selected_idx);
+                        } else {
+                            ws.branch_picker_open = false;
+                        }
+                        return true;
+                    },
+                    else => return false,
+                }
             }
 
             // 0a. Ctrl+P Project Commands & Memory Palette modal
@@ -670,6 +749,16 @@ fn handleEvent(
 
             // 3. Global Zarp Shortcuts
 
+            // Ctrl+Shift+G (or Cmd+G on macOS): Toggle Warp-style Git Branch Switcher
+            if (app_mod and key == sdl.SDLK_G) {
+                if (ws.branch_picker_open) {
+                    ws.branch_picker_open = false;
+                } else {
+                    _ = ws.openBranchPicker();
+                }
+                return true;
+            }
+
             // Ctrl+P (or Cmd+P on macOS): Open Project Commands & Memory Palette (Pinned + venv/FastAPI/pnpm/deno)
             if (((!is_macos and ctrl) or (is_macos and gui)) and !shift and !alt and key == sdl.SDLK_P) {
                 var in_alt_screen = false;
@@ -683,6 +772,7 @@ fn handleEvent(
                     ws.cmd_query_len = 0;
                     ws.cmd_selected_idx = 0;
                     ws.history_palette_open = false;
+                    ws.branch_picker_open = false;
                     ws.search_focused = false;
                     commitEdit(ws);
                     ws.color_picker_target = .none;
@@ -710,6 +800,7 @@ fn handleEvent(
                     ws.history_palette_open = true;
                     ws.history_query_len = 0;
                     ws.history_selected_idx = 0;
+                    ws.branch_picker_open = false;
                     ws.search_focused = false;
                     commitEdit(ws);
                     ws.color_picker_target = .none;
@@ -1068,8 +1159,33 @@ fn handleEvent(
                 if (hit.kind != .cmd_item and hit.kind != .cmd_toggle_pin and hit.kind != .cmd_pin_typed) {
                     ws.cmd_palette_open = false;
                 }
+                if (hit.kind != .status_branch_btn and hit.kind != .branch_item and hit.kind != .branch_create_item) {
+                    ws.branch_picker_open = false;
+                }
 
                 switch (hit.kind) {
+                    .status_branch_btn => {
+                        if (btn == sdl.SDL_BUTTON_LEFT) {
+                            if (ws.branch_picker_open) {
+                                ws.branch_picker_open = false;
+                            } else {
+                                _ = ws.openBranchPicker();
+                            }
+                        }
+                        return true;
+                    },
+                    .branch_item => {
+                        if (btn == sdl.SDL_BUTTON_LEFT) {
+                            acceptBranchPickerRow(ws, @intCast(hit.id));
+                        }
+                        return true;
+                    },
+                    .branch_create_item => {
+                        if (btn == sdl.SDL_BUTTON_LEFT) {
+                            acceptBranchPickerRow(ws, ws.branch_filtered_count);
+                        }
+                        return true;
+                    },
                     .cmd_pin_typed => {
                         if (btn == sdl.SDL_BUTTON_LEFT) {
                             _ = ws.pinTypedCommand();
@@ -1293,6 +1409,12 @@ fn handleEvent(
                 }
                 ws.history_palette_open = false;
             }
+            if (ws.branch_picker_open) {
+                if (rend.branch_picker_rect.contains(mouse_x.*, mouse_y.*)) {
+                    return true;
+                }
+                ws.branch_picker_open = false;
+            }
 
             // Click outside sidebar/popovers -> dismiss popovers & focus clicked split pane
             ws.search_focused = false;
@@ -1483,6 +1605,24 @@ fn handleEvent(
                 return true;
             }
 
+            if (ws.branch_picker_open and rend.branch_picker_rect.contains(mouse_x.*, mouse_y.*)) {
+                const total = ws.branchTotalRows();
+                if (total > 8) {
+                    const max_off = total - 8;
+                    if (dy > 0 and ws.branch_scroll_offset > 0) {
+                        ws.branch_scroll_offset -= 1;
+                    } else if (dy < 0 and ws.branch_scroll_offset < max_off) {
+                        ws.branch_scroll_offset += 1;
+                    }
+                } else if (total > 1) {
+                    if (dy > 0) {
+                        ws.branch_selected_idx = if (ws.branch_selected_idx == 0) total - 1 else ws.branch_selected_idx - 1;
+                    } else if (dy < 0) {
+                        ws.branch_selected_idx = (ws.branch_selected_idx + 1) % total;
+                    }
+                }
+                return true;
+            }
             if (ws.cmd_palette_open and rend.cmd_palette_rect.contains(mouse_x.*, mouse_y.*)) {
                 if (ws.cmd_count > 1) {
                     if (dy > 0) {
@@ -1717,7 +1857,7 @@ fn updateHoveredLink(
     else
         (mod & sdl.SDL_KMOD_CTRL) != 0;
 
-    if (link_mod and !ws.history_palette_open and !ws.cmd_palette_open and ws.color_picker_target == .none and rend.layout.term_rect.contains(mx, my)) {
+    if (link_mod and !ws.history_palette_open and !ws.cmd_palette_open and !ws.branch_picker_open and ws.color_picker_target == .none and rend.layout.term_rect.contains(mx, my)) {
         if (rend.paneIndexAt(mx, my)) |pidx| {
             if (ws.activeTab()) |tab| {
                 if (pidx < tab.panes.items.len) {
@@ -1783,6 +1923,29 @@ fn acceptCommandPaletteItem(ws: *workspace_mod.Workspace, idx: usize, run_now: b
     active.writeInput("\x15");
     active.writeInput(cmd);
     if (run_now) active.writeInput("\r");
+    ws.ac_dismissed = true;
+    ws.ac_count = 0;
+}
+
+fn acceptBranchPickerRow(ws: *workspace_mod.Workspace, row_idx: usize) void {
+    ws.branch_picker_open = false;
+    const active = ws.activeSession() orelse return;
+    var cmd_buf: [160]u8 = undefined;
+    const cmd: []const u8 = if (row_idx < ws.branch_filtered_count) blk: {
+        const entry = ws.branch_all[ws.branch_filtered[row_idx]];
+        if (entry.is_current) return;
+        const name = entry.slice();
+        if (!git_info.isValidBranchName(name)) return;
+        break :blk std.fmt.bufPrint(&cmd_buf, "git checkout {s}", .{name}) catch return;
+    } else if (ws.branchCanCreate()) blk: {
+        const new_name = ws.branchQueryTrimmed();
+        break :blk std.fmt.bufPrint(&cmd_buf, "git checkout -b {s}", .{new_name}) catch return;
+    } else return;
+
+    active.writeInput("\x15");
+    active.writeInput(cmd);
+    active.writeInput("\r");
+    active.last_git_check_ms = 0;
     ws.ac_dismissed = true;
     ws.ac_count = 0;
 }

@@ -228,3 +228,32 @@ test "OSC 52 clipboard_write callback decodes UTF-8 payload from TUIs like Claud
     stream.nextSlice("\x1b]52;c;dXZpY29ybiBhcHAubWFpbjphcHAgLS1yZWxvYWQ=\x07");
     try std.testing.expectEqualStrings("uvicorn app.main:app --reload", Capture.got[0..Capture.len]);
 }
+
+test "git_info validates branch names and parses packed-refs cleanly" {
+    try std.testing.expect(git_info.isValidBranchName("main"));
+    try std.testing.expect(git_info.isValidBranchName("feat/branch-switcher"));
+    try std.testing.expect(git_info.isValidBranchName("release/v0.4.7"));
+    try std.testing.expect(!git_info.isValidBranchName(""));
+    try std.testing.expect(!git_info.isValidBranchName("-bad"));
+    try std.testing.expect(!git_info.isValidBranchName("a..b"));
+    try std.testing.expect(!git_info.isValidBranchName("feat;rm -rf /"));
+    try std.testing.expect(!git_info.isValidBranchName("feat/name.lock"));
+
+    const packed_sample =
+        \\# pack-refs with: peeled fully-peeled sorted
+        \\aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/heads/main
+        \\bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb refs/heads/feat/ui-polish
+        \\cccccccccccccccccccccccccccccccccccccccc refs/remotes/origin/main
+        \\dddddddddddddddddddddddddddddddddddddddd refs/tags/v0.4.6
+        \\^eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+        \\
+    ;
+    var out: [16]git_info.BranchEntry = undefined;
+    var count: usize = 0;
+    git_info.parsePackedRefs(packed_sample, "feat/ui-polish", &out, &count);
+    try std.testing.expectEqual(@as(usize, 2), count);
+    try std.testing.expectEqualStrings("main", out[0].slice());
+    try std.testing.expect(!out[0].is_current);
+    try std.testing.expectEqualStrings("feat/ui-polish", out[1].slice());
+    try std.testing.expect(out[1].is_current);
+}

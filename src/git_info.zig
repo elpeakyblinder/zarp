@@ -29,65 +29,298 @@ pub const GitInfo = struct {
     }
 };
 
+pub const MAX_BRANCHES: usize = 64;
+
+pub const BranchEntry = struct {
+    name: [96]u8 = undefined,
+    len: usize = 0,
+    is_current: bool = false,
+
+    pub fn slice(self: *const BranchEntry) []const u8 {
+        return self.name[0..self.len];
+    }
+
+    pub fn setName(self: *BranchEntry, s: []const u8) void {
+        const n = @min(s.len, self.name.len);
+        @memcpy(self.name[0..n], s[0..n]);
+        self.len = n;
+    }
+};
+
 /// Zero-spawn Git repository & branch detector.
 /// Walks up parent directories reading `.git/HEAD` directly from disk.
 /// Never spawns `git.exe`, making 20+ concurrent tabs practically free on Windows & macOS.
 pub fn detect(io: std.Io, cwd_raw: []const u8) GitInfo {
     var info: GitInfo = .{};
-    if (cwd_raw.len == 0) return info;
+    var gitdir_buf: [640]u8 = undefined;
+    var root_buf: [512]u8 = undefined;
+    const resolved = resolveGitDir(io, cwd_raw, &gitdir_buf, &root_buf) orelse return info;
+
+    const sep: u8 = if (builtin.os.tag == .windows) '\\' else '/';
+    var head_path_buf: [700]u8 = undefined;
+    const head_path = std.fmt.bufPrint(&head_path_buf, "{s}{c}HEAD", .{ resolved.gitdir, sep }) catch return info;
+
+    var content_buf: [256]u8 = undefined;
+    if (readSmallFile(io, head_path, &content_buf)) |content| {
+        info.is_repo = true;
+        info.setRepoRoot(resolved.repo_root);
+        parseHeadContent(content, &info);
+    }
+    return info;
+}
+
+const ResolvedGitDir = struct {
+    gitdir: []const u8,
+    repo_root: []const u8,
+};
+
+fn resolveGitDir(
+    io: std.Io,
+    cwd_raw: []const u8,
+    gitdir_out: *[640]u8,
+    root_out: *[512]u8,
+) ?ResolvedGitDir {
+    if (cwd_raw.len == 0) return null;
 
     var cur_buf: [512]u8 = undefined;
     var cur_len = normalizePath(cwd_raw, &cur_buf);
-    if (cur_len == 0) return info;
+    if (cur_len == 0) return null;
 
     const sep: u8 = if (builtin.os.tag == .windows) '\\' else '/';
     var depth: usize = 0;
     while (depth < 24 and cur_len > 0) : (depth += 1) {
         const dir_path = cur_buf[0..cur_len];
 
-        // Try `<dir>/.git/HEAD` (normal repo)
+        // Normal repo: `<dir>/.git/HEAD`
         var head_path_buf: [600]u8 = undefined;
         const head_path = std.fmt.bufPrint(&head_path_buf, "{s}{c}.git{c}HEAD", .{ dir_path, sep, sep }) catch break;
-
         var content_buf: [256]u8 = undefined;
-        if (readSmallFile(io, head_path, &content_buf)) |content| {
-            info.is_repo = true;
-            info.setRepoRoot(dir_path);
-            parseHeadContent(content, &info);
-            return info;
+        if (readSmallFile(io, head_path, &content_buf) != null) {
+            const gd = std.fmt.bufPrint(gitdir_out, "{s}{c}.git", .{ dir_path, sep }) catch return null;
+            @memcpy(root_out[0..dir_path.len], dir_path);
+            return .{ .gitdir = gd, .repo_root = root_out[0..dir_path.len] };
         }
 
-        // Try `<dir>/.git` as a file (worktree / submodule: `gitdir: <path>`)
+        // Worktree / submodule: `<dir>/.git` file with `gitdir: <path>`
         var dotgit_buf: [560]u8 = undefined;
         const dotgit_path = std.fmt.bufPrint(&dotgit_buf, "{s}{c}.git", .{ dir_path, sep }) catch break;
         if (readSmallFile(io, dotgit_path, &content_buf)) |content| {
             const trimmed = std.mem.trim(u8, content, " \t\r\n");
             const prefix = "gitdir:";
             if (std.mem.startsWith(u8, trimmed, prefix)) {
-                const gitdir = std.mem.trim(u8, trimmed[prefix.len..], " \t\r\n");
-                var wt_head_buf: [640]u8 = undefined;
-                const wt_head_path = if (std.fs.path.isAbsolute(gitdir))
-                    std.fmt.bufPrint(&wt_head_buf, "{s}{c}HEAD", .{ gitdir, sep }) catch break
+                const raw_gd = std.mem.trim(u8, trimmed[prefix.len..], " \t\r\n");
+                var norm_gd: [560]u8 = undefined;
+                const norm_len = normalizePath(raw_gd, &norm_gd);
+                const gitdir = norm_gd[0..norm_len];
+                const resolved_gd = if (std.fs.path.isAbsolute(gitdir))
+                    std.fmt.bufPrint(gitdir_out, "{s}", .{gitdir}) catch return null
                 else
-                    std.fmt.bufPrint(&wt_head_buf, "{s}{c}{s}{c}HEAD", .{ dir_path, sep, gitdir, sep }) catch break;
+                    std.fmt.bufPrint(gitdir_out, "{s}{c}{s}", .{ dir_path, sep, gitdir }) catch return null;
 
+                var wt_head_buf: [700]u8 = undefined;
+                const wt_head_path = std.fmt.bufPrint(&wt_head_buf, "{s}{c}HEAD", .{ resolved_gd, sep }) catch return null;
                 var wt_content: [256]u8 = undefined;
-                if (readSmallFile(io, wt_head_path, &wt_content)) |head_data| {
-                    info.is_repo = true;
-                    info.setRepoRoot(dir_path);
-                    parseHeadContent(head_data, &info);
-                    return info;
+                if (readSmallFile(io, wt_head_path, &wt_content) != null) {
+                    @memcpy(root_out[0..dir_path.len], dir_path);
+                    return .{ .gitdir = resolved_gd, .repo_root = root_out[0..dir_path.len] };
                 }
             }
         }
 
-        // Walk to parent directory
         const parent = parentDir(dir_path);
         if (parent.len == 0 or parent.len == cur_len) break;
         cur_len = parent.len;
     }
+    return null;
+}
 
-    return info;
+/// Resolves git's commondir (for worktrees where `refs/heads` and `packed-refs` live in the main `.git` dir).
+fn resolveCommonDir(io: std.Io, gitdir: []const u8, out: *[640]u8) []const u8 {
+    const sep: u8 = if (builtin.os.tag == .windows) '\\' else '/';
+    var cd_path_buf: [700]u8 = undefined;
+    const cd_path = std.fmt.bufPrint(&cd_path_buf, "{s}{c}commondir", .{ gitdir, sep }) catch {
+        const n = @min(gitdir.len, out.len);
+        @memcpy(out[0..n], gitdir[0..n]);
+        return out[0..n];
+    };
+    var content_buf: [512]u8 = undefined;
+    if (readSmallFile(io, cd_path, &content_buf)) |raw| {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len > 0) {
+            var norm_buf: [512]u8 = undefined;
+            const nlen = normalizePath(trimmed, &norm_buf);
+            const rel = norm_buf[0..nlen];
+            if (std.fs.path.isAbsolute(rel)) {
+                return std.fmt.bufPrint(out, "{s}", .{rel}) catch gitdir;
+            }
+            return std.fmt.bufPrint(out, "{s}{c}{s}", .{ gitdir, sep, rel }) catch gitdir;
+        }
+    }
+    const n = @min(gitdir.len, out.len);
+    @memcpy(out[0..n], gitdir[0..n]);
+    return out[0..n];
+}
+
+/// Lists local Git branches directly from `.git/refs/heads/**` and `.git/packed-refs` (zero process spawns).
+/// Sorted with the current branch first, then default branches (`main`, `master`, `develop`), then alphabetically.
+pub fn listLocalBranches(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    cwd_raw: []const u8,
+    current_branch: []const u8,
+    out: []BranchEntry,
+) usize {
+    if (out.len == 0) return 0;
+    var gitdir_buf: [640]u8 = undefined;
+    var root_buf: [512]u8 = undefined;
+    const resolved = resolveGitDir(io, cwd_raw, &gitdir_buf, &root_buf) orelse return 0;
+
+    var common_buf: [640]u8 = undefined;
+    const commondir = resolveCommonDir(io, resolved.gitdir, &common_buf);
+    const sep: u8 = if (builtin.os.tag == .windows) '\\' else '/';
+
+    var count: usize = 0;
+
+    // 1. Loose branch refs under `<commondir>/refs/heads/**`
+    var heads_path_buf: [700]u8 = undefined;
+    if (std.fmt.bufPrint(&heads_path_buf, "{s}{c}refs{c}heads", .{ commondir, sep, sep })) |heads_path| {
+        if (std.Io.Dir.cwd().openDir(io, heads_path, .{ .iterate = true })) |dir_val| {
+            var dir = dir_val;
+            defer dir.close(io);
+            collectBranchesFromDir(io, dir, "", 0, current_branch, out, &count);
+        } else |_| {}
+    } else |_| {}
+
+    // 2. Packed refs under `<commondir>/packed-refs`
+    var packed_path_buf: [700]u8 = undefined;
+    if (std.fmt.bufPrint(&packed_path_buf, "{s}{c}packed-refs", .{ commondir, sep })) |packed_path| {
+        if (std.Io.Dir.cwd().readFileAlloc(io, packed_path, gpa, .limited(256 * 1024))) |bytes| {
+            defer gpa.free(bytes);
+            parsePackedRefs(bytes, current_branch, out, &count);
+        } else |_| {}
+    } else |_| {}
+
+    // 3. Unborn current branch (e.g. fresh `git init` before first commit has HEAD -> refs/heads/main)
+    if (current_branch.len > 0 and isValidBranchName(current_branch)) {
+        appendUniqueBranch(out, &count, current_branch, true);
+    }
+
+    // 4. Sort: current first, then main/master/develop, then case-insensitive alphabetical
+    if (count > 1) {
+        std.mem.sort(BranchEntry, out[0..count], {}, branchLessThan);
+    }
+    return count;
+}
+
+fn collectBranchesFromDir(
+    io: std.Io,
+    dir: std.Io.Dir,
+    prefix: []const u8,
+    depth: usize,
+    current_branch: []const u8,
+    out: []BranchEntry,
+    count: *usize,
+) void {
+    if (depth >= 6 or count.* >= out.len) return;
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (count.* >= out.len) break;
+        if (entry.name.len == 0 or entry.name[0] == '.') continue;
+        if (std.mem.endsWith(u8, entry.name, ".lock")) continue;
+
+        var full_buf: [128]u8 = undefined;
+        const full_name = if (prefix.len == 0)
+            std.fmt.bufPrint(&full_buf, "{s}", .{entry.name}) catch continue
+        else
+            std.fmt.bufPrint(&full_buf, "{s}/{s}", .{ prefix, entry.name }) catch continue;
+
+        switch (entry.kind) {
+            .directory => {
+                if (dir.openDir(io, entry.name, .{ .iterate = true })) |sub_val| {
+                    var sub = sub_val;
+                    defer sub.close(io);
+                    collectBranchesFromDir(io, sub, full_name, depth + 1, current_branch, out, count);
+                } else |_| {}
+            },
+            .file, .sym_link => {
+                if (isValidBranchName(full_name)) {
+                    appendUniqueBranch(out, count, full_name, std.mem.eql(u8, full_name, current_branch));
+                }
+            },
+            else => {},
+        }
+    }
+}
+
+pub fn parsePackedRefs(
+    bytes: []const u8,
+    current_branch: []const u8,
+    out: []BranchEntry,
+    count: *usize,
+) void {
+    const heads_prefix = "refs/heads/";
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |raw| {
+        if (count.* >= out.len) break;
+        const line = std.mem.trim(u8, raw, "\r \t");
+        if (line.len == 0 or line[0] == '#' or line[0] == '^') continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse continue;
+        const ref_name = std.mem.trimStart(u8, line[sp + 1 ..], " \t");
+        if (!std.mem.startsWith(u8, ref_name, heads_prefix)) continue;
+        const bname = ref_name[heads_prefix.len..];
+        if (isValidBranchName(bname)) {
+            appendUniqueBranch(out, count, bname, std.mem.eql(u8, bname, current_branch));
+        }
+    }
+}
+
+fn appendUniqueBranch(out: []BranchEntry, count: *usize, name: []const u8, is_current: bool) void {
+    if (name.len == 0 or name.len > 96) return;
+    for (out[0..count.*]) |*existing| {
+        if (std.mem.eql(u8, existing.slice(), name)) {
+            if (is_current) existing.is_current = true;
+            return;
+        }
+    }
+    if (count.* >= out.len) return;
+    out[count.*] = .{ .is_current = is_current };
+    out[count.*].setName(name);
+    count.* += 1;
+}
+
+fn branchPriority(name: []const u8) u8 {
+    if (std.mem.eql(u8, name, "main")) return 0;
+    if (std.mem.eql(u8, name, "master")) return 1;
+    if (std.mem.eql(u8, name, "develop") or std.mem.eql(u8, name, "dev")) return 2;
+    return 3;
+}
+
+fn branchLessThan(_: void, a: BranchEntry, b: BranchEntry) bool {
+    if (a.is_current != b.is_current) return a.is_current;
+    const pa = branchPriority(a.slice());
+    const pb = branchPriority(b.slice());
+    if (pa != pb) return pa < pb;
+    return std.ascii.orderIgnoreCase(a.slice(), b.slice()) == .lt;
+}
+
+/// Validates a Git branch name (prevents invalid git refs and shell metacharacters).
+pub fn isValidBranchName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 96) return false;
+    if (name[0] == '-' or name[0] == '.' or name[0] == '/') return false;
+    if (name[name.len - 1] == '/' or name[name.len - 1] == '.') return false;
+    if (std.mem.endsWith(u8, name, ".lock")) return false;
+    if (std.mem.indexOf(u8, name, "..") != null) return false;
+    if (std.mem.indexOf(u8, name, "//") != null) return false;
+    if (std.mem.indexOf(u8, name, "@{") != null) return false;
+    if (std.mem.eql(u8, name, "@")) return false;
+    for (name) |ch| {
+        if (ch <= 0x20 or ch >= 0x7f) return false;
+        switch (ch) {
+            '~', '^', ':', '?', '*', '[', '\\', ';', '&', '|', '$', '`', '"', '\'', '(', ')', '<', '>' => return false,
+            else => {},
+        }
+    }
+    return true;
 }
 
 fn readSmallFile(io: std.Io, path: []const u8, buf: []u8) ?[]const u8 {

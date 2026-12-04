@@ -59,6 +59,9 @@ pub const HitKind = enum {
     cmd_item,
     cmd_toggle_pin,
     cmd_pin_typed,
+    status_branch_btn,
+    branch_item,
+    branch_create_item,
     status_venv_btn,
     status_relaunch_btn,
 };
@@ -167,6 +170,8 @@ pub const Renderer = struct {
     edit_px: u16 = 12,
     edit_bold: bool = false,
     cmd_palette_rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    branch_btn_rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    branch_picker_rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
     hover_hint: []const u8 = "",
     hover_hint_y: f32 = 0,
     hovered_link: ?HoveredLink = null,
@@ -391,7 +396,7 @@ pub const Renderer = struct {
         }
 
         // 4. Floating Hover Tooltip (suppressed during drag, modals, or color picker)
-        if (ws.cfg.sidebar_visible and ws.edit_mode == .none and ws.dragging_tab_id == 0 and ws.dragging_group_id == 0 and ws.color_picker_target == .none and !ws.history_palette_open and !ws.cmd_palette_open) {
+        if (ws.cfg.sidebar_visible and ws.edit_mode == .none and ws.dragging_tab_id == 0 and ws.dragging_group_id == 0 and ws.color_picker_target == .none and !ws.history_palette_open and !ws.cmd_palette_open and !ws.branch_picker_open) {
             if (self.hover_hint.len > 0) {
                 self.renderButtonHint(ws, m);
             } else if (ws.hovered_tab_id != 0 and (now_ms - ws.hover_start_ms) >= 240) {
@@ -400,7 +405,7 @@ pub const Renderer = struct {
         }
 
         // 5. Warp-style Inline Autocomplete Dropdown (floats cleanly below cursor at shell prompt)
-        if (!ws.history_palette_open and !ws.cmd_palette_open and !ws.ac_dismissed and ws.ac_count > 0 and ws.ac_prefix_len > 0) {
+        if (!ws.history_palette_open and !ws.cmd_palette_open and !ws.branch_picker_open and !ws.ac_dismissed and ws.ac_count > 0 and ws.ac_prefix_len > 0) {
             self.renderAutocompleteDropdown(ws, m, mouse_x, mouse_y);
         }
 
@@ -412,6 +417,11 @@ pub const Renderer = struct {
         // 6b. Ctrl+P Project Commands & Memory Palette
         if (ws.cmd_palette_open) {
             self.renderCommandPalette(ws, m, mouse_x, mouse_y, now_ms);
+        }
+
+        // 6c. Warp-style Git Branch Switcher Popover (anchored above status bar branch chip)
+        if (ws.branch_picker_open) {
+            self.renderBranchPickerPopover(ws, m, mouse_x, mouse_y, now_ms);
         }
 
         // 7. Floating Inline 7-Color Swatch Popover (top-most layer)
@@ -1723,6 +1733,163 @@ pub const Renderer = struct {
         );
     }
 
+    fn renderBranchPickerPopover(
+        self: *Renderer,
+        ws: *workspace_mod.Workspace,
+        m: LayoutMetrics,
+        mouse_x: f32,
+        mouse_y: f32,
+        now_ms: i64,
+    ) void {
+        const s = m.dpi_scale;
+        const sm_px: u16 = @intFromFloat(@round((ws.cfg.ui_font_size - 0.5) * s));
+        const xs_px: u16 = @intFromFloat(@round((ws.cfg.ui_font_size - 2.0) * s));
+
+        const max_visible: usize = 8;
+        const total = ws.branchTotalRows();
+        const visible_rows = @max(@as(usize, 1), @min(total, max_visible));
+        const has_scroll = total > max_visible;
+
+        const pop_w = @min(296.0 * s, @max(180.0 * s, m.term_rect.w - 16 * s));
+        const head_h = 32.0 * s;
+        const row_h = 26.0 * s;
+        const foot_h = 20.0 * s;
+        const pop_h = head_h + @as(f32, @floatFromInt(visible_rows)) * row_h + foot_h + 8 * s;
+
+        const anchor_x = if (self.branch_btn_rect.w > 0) self.branch_btn_rect.x else (m.term_rect.x + 12 * s);
+        const min_x = m.term_rect.x + 6 * s;
+        const max_x = @max(min_x, m.term_rect.x + m.term_rect.w - pop_w - 6 * s);
+        const px = std.math.clamp(anchor_x, min_x, max_x);
+        const py = @max(8 * s, m.statusbar_rect.y - pop_h - 4 * s);
+        const box = Rect{ .x = px, .y = py, .w = pop_w, .h = pop_h };
+        self.branch_picker_rect = box;
+
+        self.fillRect(.{ .x = box.x + 2 * s, .y = box.y + 4 * s, .w = box.w, .h = box.h }, .{ .r = 0, .g = 0, .b = 0, .a = 165 });
+        self.fillRect(box, config.Theme.popover_bg);
+        self.drawBorder1px(box, config.Theme.popover_border);
+
+        // Header filter input + branch count badge
+        var cnt_buf: [16]u8 = undefined;
+        const cnt_str = std.fmt.bufPrint(&cnt_buf, "{d}", .{ws.branch_all_count}) catch "";
+        const cnt_w = @max(22.0 * s, self.atlas.measureTextWidth(cnt_str, xs_px, true) + 10 * s);
+        const cnt_r = Rect{ .x = box.x + box.w - cnt_w - 8 * s, .y = box.y + 7 * s, .w = cnt_w, .h = 18 * s };
+        self.drawRoundedRect(cnt_r, 2 * s, config.Theme.hairline);
+        self.drawTextCentered(cnt_str, cnt_r, xs_px, true, config.Theme.text_secondary);
+
+        const q = ws.branch_query[0..ws.branch_query_len];
+        const qx = box.x + 10 * s;
+        const qy = box.y + 9 * s;
+        const qw = @max(60.0, cnt_r.x - qx - 8 * s);
+        if (q.len == 0) {
+            self.drawTextTruncated("Switch or create branch...", qx, qy, qw, sm_px, false, config.Theme.text_muted);
+        } else {
+            self.drawTextTruncated(q, qx, qy, qw, sm_px, false, config.Theme.text_primary);
+        }
+        if (@mod(@divTrunc(now_ms, 500), 2) == 0) {
+            const tw = self.atlas.measureTextWidth(q, sm_px, false);
+            self.fillRect(.{ .x = @min(qx + tw + 1, qx + qw), .y = box.y + 8 * s, .w = @max(1.5, 1.5 * s), .h = 16 * s }, config.Theme.branch_gold);
+        }
+
+        self.fillRect(.{ .x = box.x + 1, .y = box.y + head_h, .w = box.w - 2, .h = 1 }, config.Theme.hairline);
+
+        const list_top = box.y + head_h + 4 * s;
+        const row_right_pad: f32 = if (has_scroll) 10 * s else 4 * s;
+        var ry = list_top;
+
+        if (total == 0) {
+            self.drawTextTruncated("No matching branches", box.x + 10 * s, ry + 6 * s, box.w - 20 * s, xs_px, false, config.Theme.text_muted);
+            ry += row_h;
+        } else {
+            const max_off = if (total > max_visible) total - max_visible else 0;
+            const start_i = @min(ws.branch_scroll_offset, max_off);
+            const end_i = @min(total, start_i + max_visible);
+            var idx = start_i;
+            while (idx < end_i) : (idx += 1) {
+                const rr = Rect{ .x = box.x + 4 * s, .y = ry, .w = box.w - 4 * s - row_right_pad, .h = row_h };
+                const is_sel = (idx == ws.branch_selected_idx);
+                const is_hov = rr.contains(mouse_x, mouse_y);
+                if (is_sel) {
+                    self.fillRect(rr, config.GroupColor.cobalt.palette().row_active);
+                    self.drawBorder1px(rr, config.GroupColor.cobalt.palette().border_active);
+                } else if (is_hov) {
+                    self.fillRect(rr, config.Theme.hairline);
+                }
+
+                if (idx < ws.branch_filtered_count) {
+                    const entry = ws.branch_all[ws.branch_filtered[idx]];
+                    const name = entry.slice();
+
+                    // Active dot / git branch glyph
+                    const dot_r = Rect{ .x = rr.x + 8 * s, .y = rr.y + (row_h - 6 * s) * 0.5, .w = 6 * s, .h = 6 * s };
+                    if (entry.is_current) {
+                        self.drawCircle(dot_r, config.Theme.branch_gold);
+                    }
+
+                    var right_limit = rr.x + rr.w - 8 * s;
+                    if (entry.is_current) {
+                        const cur_lbl = "current";
+                        const cw = self.atlas.measureTextWidth(cur_lbl, xs_px, true) + 8 * s;
+                        const cr = Rect{ .x = right_limit - cw, .y = rr.y + 5 * s, .w = cw, .h = row_h - 10 * s };
+                        self.drawRoundedRect(cr, 2 * s, config.Theme.hairline_strong);
+                        self.drawTextCentered(cur_lbl, cr, xs_px, true, config.Theme.branch_gold);
+                        right_limit = cr.x - 6 * s;
+                    }
+
+                    const tx = rr.x + 20 * s;
+                    const text_col = if (entry.is_current)
+                        config.Theme.branch_gold
+                    else if (is_sel or is_hov)
+                        config.Theme.text_primary
+                    else
+                        config.Theme.text_secondary;
+                    self.drawTextTruncated(name, tx, rr.y + 6 * s, @max(24.0, right_limit - tx), sm_px, entry.is_current or is_sel, text_col);
+                    self.pushHit(rr, .branch_item, idx, 0);
+                } else {
+                    // Create new branch row (`git checkout -b <query>`)
+                    const new_name = ws.branchQueryTrimmed();
+                    var create_buf: [128]u8 = undefined;
+                    const create_str = std.fmt.bufPrint(&create_buf, "+ Create \"{s}\"", .{new_name}) catch "+ Create branch";
+                    const new_lbl = "new";
+                    const nw = self.atlas.measureTextWidth(new_lbl, xs_px, true) + 10 * s;
+                    const nr = Rect{ .x = rr.x + rr.w - nw - 6 * s, .y = rr.y + 5 * s, .w = nw, .h = row_h - 10 * s };
+                    self.drawRoundedRect(nr, 2 * s, config.Theme.status_done_bg);
+                    self.drawTextCentered(new_lbl, nr, xs_px, true, config.Theme.status_done_fg);
+
+                    self.drawTextTruncated(
+                        create_str,
+                        rr.x + 8 * s,
+                        rr.y + 6 * s,
+                        @max(24.0, nr.x - rr.x - 14 * s),
+                        sm_px,
+                        true,
+                        config.Theme.status_done_fg,
+                    );
+                    self.pushHit(rr, .branch_create_item, 0, 0);
+                }
+                ry += row_h;
+            }
+
+            if (has_scroll) {
+                const track_h = @as(f32, @floatFromInt(visible_rows)) * row_h - 4 * s;
+                const thumb_h = @max(18 * s, track_h * (@as(f32, @floatFromInt(max_visible)) / @as(f32, @floatFromInt(total))));
+                const frac = @as(f32, @floatFromInt(start_i)) / @as(f32, @floatFromInt(max_off));
+                const thumb_y = list_top + 2 * s + frac * (track_h - thumb_h);
+                self.fillRect(.{ .x = box.x + box.w - 5 * s, .y = thumb_y, .w = 3 * s, .h = thumb_h }, config.Theme.hairline_strong);
+            }
+        }
+
+        self.fillRect(.{ .x = box.x + 1, .y = ry + 2 * s, .w = box.w - 2, .h = 1 }, config.Theme.hairline);
+        self.drawTextTruncated(
+            "Enter switch  |  Type to filter/create  |  Esc close",
+            box.x + 10 * s,
+            ry + 5 * s,
+            box.w - 20 * s,
+            xs_px,
+            false,
+            config.Theme.text_muted,
+        );
+    }
+
     fn renderColorPickerPopover(
         self: *Renderer,
         ws: *workspace_mod.Workspace,
@@ -2005,13 +2172,34 @@ pub const Renderer = struct {
         self.drawPathTruncated(sp, cx, ty, @max(40 * s, max_cwd_w), xs_px, config.Theme.text_secondary);
         cx += @max(40 * s, max_cwd_w) + 10 * s;
 
-        // Branch segment
+        // Clickable Git branch chip (Warp-style branch switcher!)
+        self.branch_btn_rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
         if (branch_len > 0) {
             self.fillRect(.{ .x = cx - 5 * s, .y = bar.y + 5 * s, .w = 1, .h = bar.h - 10 * s }, config.Theme.hairline);
-            var br_line: [110]u8 = undefined;
-            const br_str = std.fmt.bufPrint(&br_line, "\xee\x82\xa0 {s}", .{branch_buf[0..branch_len]}) catch branch_buf[0..branch_len];
-            const bw = @min(130 * s, self.atlas.measureTextWidth(br_str, xs_px, false) + 4 * s);
-            self.drawTextTruncated(br_str, cx, ty, bw, xs_px, false, config.Theme.branch_gold);
+            var br_line: [120]u8 = undefined;
+            const caret = if (ws.branch_picker_open) "\xe2\x96\xb4" else "\xe2\x96\xbe";
+            const br_str = std.fmt.bufPrint(&br_line, "\xee\x82\xa0 {s} {s}", .{ branch_buf[0..branch_len], caret }) catch branch_buf[0..branch_len];
+            const bw = @min(156 * s, self.atlas.measureTextWidth(br_str, xs_px, false) + 12 * s);
+            const br_rect = Rect{ .x = cx, .y = bar.y + 3 * s, .w = bw, .h = bar.h - 6 * s };
+            const br_hov = br_rect.contains(mouse_x, mouse_y);
+            if (ws.branch_picker_open) {
+                self.fillRect(br_rect, config.Theme.hairline_strong);
+                self.drawBorder1px(br_rect, config.Theme.branch_gold);
+            } else if (br_hov) {
+                self.fillRect(br_rect, config.Theme.hairline);
+                self.drawBorder1px(br_rect, config.Theme.hairline_strong);
+            }
+            self.drawTextTruncated(
+                br_str,
+                br_rect.x + 6 * s,
+                ty,
+                br_rect.w - 10 * s,
+                xs_px,
+                ws.branch_picker_open or br_hov,
+                config.Theme.branch_gold,
+            );
+            self.branch_btn_rect = br_rect;
+            self.pushHit(br_rect, .status_branch_btn, 0, 0);
             cx += bw + 10 * s;
         }
 
