@@ -194,6 +194,62 @@ test "tracked selection stays locked to selected text across streaming output an
     try std.testing.expectEqualStrings("CLAUDE_LINE_09\nCLAUDE_LINE_10", after_scroll);
 }
 
+test "Claude-style full redraw (ESC[2J ESC[3J) collapses selection pins; viewport re-anchor restores text" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var term = try ghostty_vt.Terminal.init(io, alloc, .{
+        .cols = 40,
+        .rows = 6,
+        .max_scrollback_bytes = 256 * 1024,
+        .max_scrollback_lines = 1000,
+    });
+    defer term.deinit(alloc);
+
+    var stream = term.vtStream();
+    defer stream.deinit();
+
+    var line_buf: [32]u8 = undefined;
+    for (1..13) |i| {
+        const s = try std.fmt.bufPrint(&line_buf, "CLAUDE_LINE_{d:0>2}\r\n", .{i});
+        stream.nextSlice(s);
+    }
+
+    const screen = term.screens.active;
+    const start_pin = screen.pages.pin(.{ .viewport = .{ .x = 0, .y = 1 } }).?;
+    const end_pin = screen.pages.pin(.{ .viewport = .{ .x = 13, .y = 2 } }).?;
+    try screen.select(ghostty_vt.Selection.init(start_pin, end_pin, false));
+
+    // Snapshot as rows above the bottom of the screen, like Session.snapshotSelection.
+    const br0 = screen.pages.getBottomRight(.screen).?;
+    const bottom0 = screen.pages.pointFromPin(.screen, br0).?.screen.y;
+    const start_dy = bottom0 - screen.pages.pointFromPin(.screen, start_pin).?.screen.y;
+    const end_dy = bottom0 - screen.pages.pointFromPin(.screen, end_pin).?.screen.y;
+
+    // Claude Code redraws its whole frame: clear screen + scrollback, home, reprint identical lines.
+    stream.nextSlice("\x1b[2J\x1b[3J\x1b[H");
+    for (1..13) |i| {
+        const s = try std.fmt.bufPrint(&line_buf, "CLAUDE_LINE_{d:0>2}\r\n", .{i});
+        stream.nextSlice(s);
+    }
+
+    // The clear moves the pins to the top of the screen: copying grabs the top lines (the bug).
+    const moved = try screen.selectionString(alloc, .{ .sel = screen.selection.?, .trim = true });
+    defer alloc.free(moved);
+    try std.testing.expectEqualStrings("CLAUDE_LINE_02\nCLAUDE_LINE_03", moved);
+
+    // Session.feedOutput re-anchors with rows counted from the bottom of the screen, which hold
+    // the same text once the frame is reprinted.
+    const br = screen.pages.getBottomRight(.screen).?;
+    const bottom_y = screen.pages.pointFromPin(.screen, br).?.screen.y;
+    const sp = screen.pages.pin(.{ .screen = .{ .x = 0, .y = bottom_y - start_dy } }).?;
+    const ep = screen.pages.pin(.{ .screen = .{ .x = 13, .y = bottom_y - end_dy } }).?;
+    try screen.select(ghostty_vt.Selection.init(sp, ep, false));
+    const repaired = try screen.selectionString(alloc, .{ .sel = screen.selection.?, .trim = true });
+    defer alloc.free(repaired);
+    try std.testing.expectEqualStrings("CLAUDE_LINE_09\nCLAUDE_LINE_10", repaired);
+}
+
 test "OSC 52 clipboard_write callback decodes UTF-8 payload from TUIs like Claude Code" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;

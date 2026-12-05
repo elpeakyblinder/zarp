@@ -120,6 +120,11 @@ pub const Session = struct {
     // Native Ghostty scrollback-tracked selection gesture (Pin-based: survives scrolling & streaming!)
     sel_gesture: ghostty_vt.SelectionGesture = .init,
 
+    // Viewport snapshot used to re-anchor a selection after a TUI full redraw (e.g. Claude Code's
+    // ESC[2J ESC[3J) erases its rows. Ghostty marks those pins garbage and moves them to the
+    // top-left, which made copies grab text from the top of the screen.
+    sel_repair: ?SelSnapshot = null,
+
     // Pending OSC 52 / Kitty clipboard write decoded on the PTY reader thread, applied on the UI thread
     pending_clipboard: ?[:0]u8 = null,
     has_pending_clipboard: std.atomic.Value(bool) = .init(false),
@@ -283,7 +288,7 @@ pub const Session = struct {
             const now = nowMs(self.io);
 
             self.mutex.lockUncancelable(self.io);
-            self.stream.nextSlice(chunk);
+            self.feedOutput(chunk);
             self.last_output_ms = now;
             if (self.status == .idle and n > 32) {
                 // Heuristically recognize sustained activity when shell doesn't emit OSC 133
@@ -329,6 +334,7 @@ pub const Session = struct {
         if (!self.alive.load(.acquire) or data.len == 0) return;
         // Clear selection and snap viewport back to bottom on typing
         self.mutex.lockUncancelable(self.io);
+        self.sel_repair = null;
         self.terminal.screens.active.clearSelection();
         self.terminal.scrollViewport(.bottom);
         self.mutex.unlock(self.io);
@@ -474,15 +480,156 @@ pub const Session = struct {
         0, ' ', '\t', '\'', '"', '│', '`', '|', ':', ';', ',', '(', ')', '[', ']', '{', '}', '<', '>', '$',
     };
 
+    const SelSnapshot = struct {
+        alt_screen: bool,
+        // Selection bounds as (column, rows above the bottom of the screen); null when there is no selection.
+        sel: ?struct { sx: u16, sy: u32, ex: u16, ey: u32, rect: bool },
+        // Drag anchor of the in-progress gesture, same coordinates.
+        anchor: ?struct { x: u16, y: u32 },
+    };
+
+    /// Index of the last row of the screen (scrollback + active area).
+    fn screenBottomY(screen: anytype) ?u32 {
+        const br = screen.pages.getBottomRight(.screen) orelse return null;
+        const pt = screen.pages.pointFromPin(.screen, br) orelse return null;
+        return pt.screen.y;
+    }
+
+    /// Converts a pin to (column, rows above the bottom). Bottom-relative coordinates survive a
+    /// redraw that reprints the same frame, even if the scrollback length changes.
+    fn bottomCoord(screen: anytype, bottom_y: u32, p: ghostty_vt.Pin) ?struct { x: u16, y: u32 } {
+        if (p.garbage) return null;
+        const pt = screen.pages.pointFromPin(.screen, p) orelse return null;
+        if (pt.screen.y > bottom_y) return null;
+        return .{ .x = pt.screen.x, .y = bottom_y - pt.screen.y };
+    }
+
+    fn pinFromBottom(screen: anytype, bottom_y: u32, x: u16, dy: u32) ?ghostty_vt.Pin {
+        if (dy > bottom_y) return null;
+        const max_x: u16 = if (screen.pages.cols > 0) screen.pages.cols - 1 else 0;
+        return screen.pages.pin(.{ .screen = .{ .x = @min(x, max_x), .y = bottom_y - dy } });
+    }
+
+    /// True when the chunk erases the whole display or scrollback (Claude Code repaints with
+    /// ESC[2J ESC[3J ESC[H). Ghostty then moves the selection pins to the top of the screen.
+    fn chunkClearsDisplay(chunk: []const u8) bool {
+        return std.mem.indexOf(u8, chunk, "\x1b[3J") != null or
+            std.mem.indexOf(u8, chunk, "\x1b[2J") != null or
+            std.mem.indexOf(u8, chunk, "\x1bc") != null;
+    }
+
+    /// Captures the selection and drag anchor in bottom-relative coordinates. Caller holds the mutex.
+    fn snapshotSelection(self: *Session) ?SelSnapshot {
+        const screen = self.terminal.screens.active;
+        const anchor_pin = self.sel_gesture.validatedLeftClickPin(&self.terminal.screens);
+        if (screen.selection == null and anchor_pin == null) return null;
+        const bottom_y = screenBottomY(screen) orelse return null;
+
+        var snap: SelSnapshot = .{
+            .alt_screen = self.terminal.screens.active_key == .alternate,
+            .sel = null,
+            .anchor = null,
+        };
+        if (screen.selection) |sel| {
+            const s = bottomCoord(screen, bottom_y, sel.start()) orelse return null;
+            const e = bottomCoord(screen, bottom_y, sel.end()) orelse return null;
+            snap.sel = .{ .sx = s.x, .sy = s.y, .ex = e.x, .ey = e.y, .rect = sel.rectangle };
+        }
+        if (anchor_pin) |ap| {
+            const a = bottomCoord(screen, bottom_y, ap.*) orelse return null;
+            snap.anchor = .{ .x = a.x, .y = a.y };
+        }
+        return snap;
+    }
+
+    /// True when output erased the rows under the selection or the drag anchor. Caller holds the mutex.
+    fn selectionPinsErased(self: *Session) bool {
+        const screen = self.terminal.screens.active;
+        if (screen.selection) |sel| {
+            if (sel.start().garbage or sel.end().garbage) return true;
+        }
+        if (self.sel_gesture.left_click_pin) |ap| {
+            if (ap.garbage) return true;
+        }
+        return false;
+    }
+
+    /// Drops the selection and the drag anchor. Caller holds the mutex.
+    fn dropSelectionState(self: *Session) void {
+        self.terminal.screens.active.clearSelection();
+        self.sel_gesture.reset(&self.terminal);
+        self.sel_repair = null;
+    }
+
+    /// Re-anchors a selection moved by a redraw onto the same cells of the reprinted frame. Caller holds the mutex.
+    fn applySelectionRepair(self: *Session) void {
+        const snap = self.sel_repair orelse return;
+        self.sel_repair = null;
+        if (snap.alt_screen != (self.terminal.screens.active_key == .alternate)) {
+            self.dropSelectionState();
+            return;
+        }
+        const screen = self.terminal.screens.active;
+        const bottom_y = screenBottomY(screen) orelse {
+            self.dropSelectionState();
+            return;
+        };
+
+        if (snap.anchor) |a| {
+            const ap = self.sel_gesture.validatedLeftClickPin(&self.terminal.screens) orelse {
+                self.dropSelectionState();
+                return;
+            };
+            const np = pinFromBottom(screen, bottom_y, a.x, a.y) orelse {
+                self.dropSelectionState();
+                return;
+            };
+            ap.* = np;
+        }
+        if (snap.sel) |s| {
+            const sp = pinFromBottom(screen, bottom_y, s.sx, s.sy);
+            const ep = pinFromBottom(screen, bottom_y, s.ex, s.ey);
+            if (sp != null and ep != null) {
+                screen.select(ghostty_vt.Selection.init(sp.?, ep.?, s.rect)) catch screen.clearSelection();
+            } else {
+                screen.clearSelection();
+            }
+        } else {
+            screen.clearSelection();
+        }
+    }
+
+    /// Feeds PTY output while keeping the selection on the cells the user picked. Caller holds the mutex.
+    fn feedOutput(self: *Session, chunk: []const u8) void {
+        const clears = chunkClearsDisplay(chunk);
+        const snap = if (clears and self.sel_repair == null) self.snapshotSelection() else null;
+        self.stream.nextSlice(chunk);
+
+        if (self.sel_repair == null and (clears or self.selectionPinsErased())) {
+            if (snap) |s| {
+                self.sel_repair = s;
+                // Hide the moved selection until the redraw finishes.
+                self.terminal.screens.active.clearSelection();
+            } else {
+                self.dropSelectionState();
+            }
+        }
+        if (self.sel_repair != null and !self.terminal.modes.get(.synchronized_output)) {
+            self.applySelectionRepair();
+        }
+    }
+
     pub fn hasSelection(self: *Session) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        self.applySelectionRepair();
         return self.terminal.screens.active.selection != null;
     }
 
     pub fn clearSelection(self: *Session) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        self.sel_repair = null;
         if (self.terminal.screens.active.selection != null) {
             self.terminal.screens.active.clearSelection();
             self.dirty.store(true, .release);
@@ -492,6 +639,7 @@ pub const Session = struct {
     pub fn resetSelectionGesture(self: *Session) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        self.sel_repair = null;
         self.sel_gesture.reset(&self.terminal);
     }
 
@@ -499,6 +647,7 @@ pub const Session = struct {
     pub fn pressSelection(self: *Session, col: i32, row: i32, rel_x: f64, rel_y: f64, cell_w: f64) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        self.sel_repair = null;
         const screen = self.terminal.screens.active;
         const max_x: u16 = if (screen.pages.cols > 0) screen.pages.cols - 1 else 0;
         const max_y: u16 = if (screen.pages.rows > 0) screen.pages.rows - 1 else 0;
@@ -532,6 +681,7 @@ pub const Session = struct {
     ) ghostty_vt.SelectionGesture.Autoscroll {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        self.applySelectionRepair();
         const screen = self.terminal.screens.active;
         const max_x: u16 = if (screen.pages.cols > 0) screen.pages.cols - 1 else 0;
         const max_y: u16 = if (screen.pages.rows > 0) screen.pages.rows - 1 else 0;
@@ -575,6 +725,7 @@ pub const Session = struct {
     ) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        self.applySelectionRepair();
         if (self.sel_gesture.left_drag_autoscroll == .none) return false;
         const screen = self.terminal.screens.active;
         const max_x: u16 = if (screen.pages.cols > 0) screen.pages.cols - 1 else 0;
@@ -611,6 +762,7 @@ pub const Session = struct {
     pub fn releaseSelection(self: *Session, col: i32, row: i32) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        self.applySelectionRepair();
         const screen = self.terminal.screens.active;
         const max_x: u16 = if (screen.pages.cols > 0) screen.pages.cols - 1 else 0;
         const max_y: u16 = if (screen.pages.rows > 0) screen.pages.rows - 1 else 0;
@@ -637,6 +789,7 @@ pub const Session = struct {
     pub fn copySelectionText(self: *Session, gpa: std.mem.Allocator) !?[:0]const u8 {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        self.applySelectionRepair();
 
         const screen = self.terminal.screens.active;
         const sel = screen.selection orelse return null;
