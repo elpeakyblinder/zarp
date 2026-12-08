@@ -683,7 +683,7 @@ pub const Renderer = struct {
                     if (self.drawBlockElement(cp, cell_x, row_y, m.cell_w, m.cell_h, fg)) continue;
                 }
 
-                if (self.atlas.getGlyph(cp, term_px, style.flags.bold)) |g| {
+                if (self.atlas.getCellGlyph(cp, term_px, style.flags.bold, raw.wide == .wide)) |g| {
                     if (g.has_pixels) {
                         self.pushGlyphQuad(@round(cell_x + g.bearing_x), @round(baseline_y - g.bearing_y), g.w, g.h, g.tu0, g.tv0, g.tu1, g.tv1, fg);
                     }

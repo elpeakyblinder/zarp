@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const sdl = @import("sdl");
 pub const ft = @import("freetype");
@@ -7,10 +8,69 @@ const font_mono_regular_bytes = @embedFile("font_mono_regular");
 const font_mono_bold_bytes = @embedFile("font_mono_bold");
 const font_nerd_symbols_bytes = @embedFile("font_nerd_symbols");
 
+/// System fonts tried, in order, when neither JetBrains Mono nor the Nerd Fonts
+/// symbols cover a codepoint. Claude Code alone prints several of these (⏺ ⎿ ✻ ✳ ✢ ✽).
+/// They are opened lazily from disk on the first miss; paths that do not exist are skipped.
+/// On Windows each path is relative to the Windows directory (usually C:\Windows).
+const fallback_font_paths: []const []const u8 = switch (builtin.os.tag) {
+    .windows => &.{
+        "\\Fonts\\seguisym.ttf", // Segoe UI Symbol: misc technical, dingbats, arrows, shapes
+        "\\Fonts\\seguiemj.ttf", // Segoe UI Emoji (monochrome outlines)
+        "\\Fonts\\msyh.ttc", // Microsoft YaHei: CJK
+        "\\Fonts\\YuGothM.ttc", // Yu Gothic: Japanese
+        "\\Fonts\\malgun.ttf", // Malgun Gothic: Korean
+    },
+    .macos => &.{
+        "/System/Library/Fonts/Apple Symbols.ttf",
+        "/System/Library/Fonts/Menlo.ttc",
+        "/System/Library/Fonts/ZapfDingbats.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+    },
+    else => &.{
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/google-noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    },
+};
+const max_fallback_faces = 8;
+
+extern "kernel32" fn GetWindowsDirectoryA(buffer: [*]u8, size: u32) callconv(.winapi) u32;
+
+/// Last resort when no font has the codepoint: a lookalike JetBrains Mono does have,
+/// so the screen shows a close shape instead of U+FFFD.
+fn lookalike(cp: u21) ?u21 {
+    return switch (cp) {
+        0x23FA => 0x25CF, // ⏺ -> ●
+        0x23BF => 0x2514, // ⎿ -> └
+        0x2722 => '+', // ✢
+        0x2733 => '*', // ✳
+        0x2731, 0x2732, 0x2734, 0x2735, 0x2737...0x273D, 0x2726, 0x2727 => 0x2736, // ✻ ✽ ✦ ... -> ✶
+        0x23F5 => 0x25B8, // ⏵ -> ▸
+        0x23F8 => 0x2016, // ⏸ -> ‖
+        0x2714 => 0x2713, // ✔ -> ✓
+        0x2718 => 0x2717, // ✘ -> ✗
+        0x2610 => 0x25A1, // ☐ -> □
+        0x2611 => 0x25A0, // ☑ -> ■
+        0x2612 => 0x22A0, // ☒ -> ⊠
+        0x21B5 => 0x23CE, // ↵ -> ⏎
+        0x23BA => 0x203E, // ⎺ -> ‾
+        else => null,
+    };
+}
+
 pub const GlyphKey = struct {
     cp: u21,
     px_size: u16,
     bold: bool,
+    /// Terminal cell is double width (CJK, some emoji): fallback glyphs may fill two cells.
+    wide: bool = false,
 };
 
 pub const Glyph = struct {
@@ -42,6 +102,11 @@ pub const FontAtlas = struct {
     face_regular: ft.FT_Face,
     face_bold: ft.FT_Face,
     face_nerd: ft.FT_Face,
+
+    // System fallback fonts, opened on the first codepoint the embedded fonts lack
+    fallback_faces: [max_fallback_faces]ft.FT_Face = @splat(null),
+    fallback_count: usize = 0,
+    fallbacks_loaded: bool = false,
 
     texture: *sdl.SDL_Texture,
     glyphs: std.AutoHashMapUnmanaged(GlyphKey, Glyph) = .empty,
@@ -107,6 +172,7 @@ pub const FontAtlas = struct {
         self.upload_buf.deinit(self.gpa);
         self.glyphs.deinit(self.gpa);
         sdl.SDL_DestroyTexture(self.texture);
+        for (self.fallback_faces[0..self.fallback_count]) |face| _ = ft.FT_Done_Face(face);
         _ = ft.FT_Done_Face(self.face_nerd);
         _ = ft.FT_Done_Face(self.face_bold);
         _ = ft.FT_Done_Face(self.face_regular);
@@ -170,16 +236,49 @@ pub const FontAtlas = struct {
     }
 
     pub fn getGlyph(self: *FontAtlas, cp: u21, px_size: u16, bold: bool) ?Glyph {
+        return self.getCellGlyph(cp, px_size, bold, false);
+    }
+
+    /// Same as getGlyph, for a terminal cell: `wide` lets a fallback glyph fill two cells.
+    pub fn getCellGlyph(self: *FontAtlas, cp: u21, px_size: u16, bold: bool, wide: bool) ?Glyph {
         const clamped = @max(@as(u16, 8), px_size);
-        const key = GlyphKey{ .cp = cp, .px_size = clamped, .bold = bold };
+        const key = GlyphKey{ .cp = cp, .px_size = clamped, .bold = bold, .wide = wide };
         if (self.glyphs.get(key)) |g| return g;
         return self.rasterizeAndCache(key) catch null;
+    }
+
+    fn loadSystemFallbacks(self: *FontAtlas) void {
+        if (self.fallbacks_loaded) return;
+        self.fallbacks_loaded = true;
+
+        var dir_buf: [260]u8 = undefined;
+        const dir: []const u8 = if (builtin.os.tag == .windows) blk: {
+            const n = GetWindowsDirectoryA(&dir_buf, dir_buf.len);
+            break :blk if (n > 0 and n < dir_buf.len) dir_buf[0..n] else "C:\\Windows";
+        } else "";
+
+        var path_buf: [512]u8 = undefined;
+        for (fallback_font_paths) |rel| {
+            if (self.fallback_count == self.fallback_faces.len) break;
+            if (dir.len + rel.len + 1 > path_buf.len) continue;
+            @memcpy(path_buf[0..dir.len], dir);
+            @memcpy(path_buf[dir.len..][0..rel.len], rel);
+            path_buf[dir.len + rel.len] = 0;
+
+            var face: ft.FT_Face = null;
+            if (ft.FT_New_Face(self.ft_lib, &path_buf, 0, &face) == 0) {
+                self.fallback_faces[self.fallback_count] = face;
+                self.fallback_count += 1;
+            }
+        }
     }
 
     fn rasterizeAndCache(self: *FontAtlas, key: GlyphKey) !Glyph {
         const primary = if (key.bold) self.face_bold else self.face_regular;
         var chosen_face = primary;
         var glyph_index = ft.FT_Get_Char_Index(primary, key.cp);
+        // System fonts are proportional and sized differently: shrink and center their glyphs into the cell
+        var fit_to_cell = false;
 
         if (glyph_index == 0) {
             // Fallback 1: Nerd Font Symbols (git branch, folder, terminal, sparkle, checkmarks)
@@ -190,6 +289,28 @@ pub const FontAtlas = struct {
                 // Fallback 2: regular JetBrains Mono
                 glyph_index = ft.FT_Get_Char_Index(self.face_regular, key.cp);
                 if (glyph_index != 0) chosen_face = self.face_regular;
+            }
+        }
+
+        if (glyph_index == 0) {
+            // Fallback 3: system fonts (Segoe UI Symbol, Apple Symbols, Noto, CJK, ...)
+            self.loadSystemFallbacks();
+            for (self.fallback_faces[0..self.fallback_count]) |face| {
+                const idx = ft.FT_Get_Char_Index(face, key.cp);
+                if (idx != 0) {
+                    glyph_index = idx;
+                    chosen_face = face;
+                    fit_to_cell = true;
+                    break;
+                }
+            }
+        }
+
+        if (glyph_index == 0) {
+            // Fallback 4: a lookalike shape from JetBrains Mono
+            if (lookalike(key.cp)) |sub| {
+                glyph_index = ft.FT_Get_Char_Index(primary, sub);
+                chosen_face = primary;
             }
         }
 
@@ -221,10 +342,47 @@ pub const FontAtlas = struct {
         }
 
         const slot = chosen_face.*.glyph;
+        var bearing_x: f32 = @floatFromInt(slot.*.bitmap_left);
+        var bearing_y: f32 = @floatFromInt(slot.*.bitmap_top);
+        var adv: f32 = @as(f32, @floatFromInt(slot.*.advance.x)) / 64.0;
+
+        if (fit_to_cell) {
+            const cell = self.measureMetrics(key.px_size);
+            // Same vertical padding the renderer puts around the baseline
+            const cell_top = cell.ascender + @round((cell.cell_h - (cell.ascender + cell.descender)) * 0.5);
+            const box_w = cell.cell_w * @as(f32, if (key.wide) 2.0 else 1.0);
+
+            // Keep the glyph's designed vertical center while shrinking it
+            const center_y = bearing_y - @as(f32, @floatFromInt(slot.*.bitmap.rows)) * 0.5;
+            var px: u16 = key.px_size;
+            var tries: u8 = 0;
+            while (tries < 4) : (tries += 1) {
+                const gw: f32 = @floatFromInt(slot.*.bitmap.width);
+                const gh: f32 = @floatFromInt(slot.*.bitmap.rows);
+                if (gw <= box_w and gh <= cell.cell_h) break;
+                const scale = @min(box_w / @max(gw, 1.0), cell.cell_h / @max(gh, 1.0));
+                var next: u16 = @intFromFloat(@floor(@as(f32, @floatFromInt(px)) * scale));
+                if (next >= px) next = px - 1;
+                if (next < 4) break;
+                px = next;
+                _ = ft.FT_Set_Pixel_Sizes(chosen_face, 0, px);
+                if (ft.FT_Load_Glyph(chosen_face, glyph_index, ft.FT_LOAD_RENDER | ft.FT_LOAD_TARGET_LIGHT) != 0) {
+                    return error.LoadGlyphFailed;
+                }
+            }
+
+            const gw: f32 = @floatFromInt(slot.*.bitmap.width);
+            const gh: f32 = @floatFromInt(slot.*.bitmap.rows);
+            bearing_x = @floor((box_w - gw) * 0.5);
+            bearing_y = if (px != key.px_size) @round(center_y + gh * 0.5) else @as(f32, @floatFromInt(slot.*.bitmap_top));
+            // Keep the glyph inside the cell row
+            bearing_y = @max(@min(bearing_y, cell_top), gh - (cell.cell_h - cell_top));
+            adv = box_w;
+        }
+
         const bmp = slot.*.bitmap;
         const bw: i32 = @intCast(bmp.width);
         const bh: i32 = @intCast(bmp.rows);
-        const adv: f32 = @as(f32, @floatFromInt(slot.*.advance.x)) / 64.0;
 
         if (bw == 0 or bh == 0) {
             const blank = Glyph{
@@ -234,8 +392,8 @@ pub const FontAtlas = struct {
                 .tv1 = 0,
                 .w = 0,
                 .h = 0,
-                .bearing_x = @floatFromInt(slot.*.bitmap_left),
-                .bearing_y = @floatFromInt(slot.*.bitmap_top),
+                .bearing_x = bearing_x,
+                .bearing_y = bearing_y,
                 .advance = adv,
                 .has_pixels = false,
             };
@@ -290,8 +448,8 @@ pub const FontAtlas = struct {
             .tv1 = @as(f32, @floatFromInt(y + bh)) * inv_size,
             .w = @floatFromInt(bw),
             .h = @floatFromInt(bh),
-            .bearing_x = @floatFromInt(slot.*.bitmap_left),
-            .bearing_y = @floatFromInt(slot.*.bitmap_top),
+            .bearing_x = bearing_x,
+            .bearing_y = bearing_y,
             .advance = adv,
             .has_pixels = true,
         };
