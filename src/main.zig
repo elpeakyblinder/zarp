@@ -1870,10 +1870,16 @@ fn handleEvent(
                             ws.drag_drop_target_tab_id,
                             ws.drag_drop_after,
                         );
+                    } else if (ws.drag_drop_target_group_id != 0) {
+                        // Dropped on another group's header: the tab's whole group moves there.
+                        if (ws.findTab(ws.dragging_tab_id)) |dt| {
+                            ws.moveGroup(dt.group_id, ws.drag_drop_target_group_id, ws.drag_drop_after);
+                        }
                     }
                     ws.dragging_tab_id = 0;
                     ws.drag_candidate_tab_id = 0;
                     ws.drag_drop_target_tab_id = 0;
+                    ws.drag_drop_target_group_id = 0;
                     return true;
                 }
                 ws.drag_candidate_tab_id = 0;

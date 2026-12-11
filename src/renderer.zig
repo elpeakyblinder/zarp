@@ -1079,13 +1079,15 @@ pub const Renderer = struct {
         var active_row_top_content: ?f32 = null;
         var active_row_bot_content: ?f32 = null;
 
-        // Tabs only reorder inside their own group; groups reorder as whole blocks.
+        // A tab dropped on a tab row goes next to that tab, and joins its group if it is another one.
+        // A tab dropped on another group's header moves the tab's whole group there.
         var dragged_tab_gid: u32 = 0;
         if (ws.dragging_tab_id != 0) {
             ws.drag_drop_target_tab_id = 0;
             if (ws.findTab(ws.dragging_tab_id)) |dt| dragged_tab_gid = dt.group_id;
         }
-        if (ws.dragging_group_id != 0) ws.drag_drop_target_group_id = 0;
+        if (ws.dragging_group_id != 0 or ws.dragging_tab_id != 0) ws.drag_drop_target_group_id = 0;
+        const drag_gid: u32 = if (ws.dragging_group_id != 0) ws.dragging_group_id else dragged_tab_gid;
 
         for (ws.groups.items) |group| {
             var match_count: usize = 0;
@@ -1127,7 +1129,7 @@ pub const Renderer = struct {
 
             if (group.collapsed) {
                 cur_y += 6 * s;
-                self.markGroupDropTarget(ws, group.id, group_top_y, cur_y, list_clip, mouse_x, mouse_y, &drop_indicator_y);
+                self.markGroupDropTarget(ws, drag_gid, group.id, group_top_y, cur_y, list_clip, mouse_x, mouse_y, &drop_indicator_y);
                 continue;
             }
 
@@ -1156,7 +1158,7 @@ pub const Renderer = struct {
                 const is_hovered = list_clip.contains(mouse_x, mouse_y) and row_rect.contains(mouse_x, mouse_y);
                 if (is_hovered) new_hovered_tab_id = tab.id;
 
-                if (ws.dragging_tab_id != 0 and is_hovered and !is_dragged and group.id == dragged_tab_gid) {
+                if (ws.dragging_tab_id != 0 and is_hovered and !is_dragged) {
                     const mid_y = row_rect.y + row_rect.h * 0.5;
                     ws.drag_drop_target_tab_id = tab.id;
                     ws.drag_drop_after = (mouse_y >= mid_y);
@@ -1343,7 +1345,7 @@ pub const Renderer = struct {
                 self.drawBorder1px(ar, active_row_border_col);
             }
             cur_y += group_box_h + 9 * s;
-            self.markGroupDropTarget(ws, group.id, group_top_y, cur_y, list_clip, mouse_x, mouse_y, &drop_indicator_y);
+            self.markGroupDropTarget(ws, drag_gid, group.id, group_top_y, cur_y, list_clip, mouse_x, mouse_y, &drop_indicator_y);
         }
 
         if (drop_indicator_y) |iy| {
@@ -1945,10 +1947,13 @@ pub const Renderer = struct {
         }
     }
 
-    /// While a group is dragged, makes the hovered group block (header + rows) the drop target.
+    /// While group `drag_gid` is dragged, by its header or by one of its tabs, makes another
+    /// hovered group block (header + rows) the drop target. A dragged tab that is over a tab
+    /// row already has that row as its target, so the group is not one.
     fn markGroupDropTarget(
         self: *Renderer,
         ws: *workspace_mod.Workspace,
+        drag_gid: u32,
         group_id: u32,
         top_y: f32,
         bottom_y: f32,
@@ -1958,7 +1963,8 @@ pub const Renderer = struct {
         drop_indicator_y: *?f32,
     ) void {
         _ = self;
-        if (ws.dragging_group_id == 0 or ws.dragging_group_id == group_id) return;
+        if (drag_gid == 0 or drag_gid == group_id) return;
+        if (ws.dragging_tab_id != 0 and ws.drag_drop_target_tab_id != 0) return;
         if (!list_clip.contains(mouse_x, mouse_y)) return;
         if (mouse_y < top_y or mouse_y >= bottom_y) return;
         ws.drag_drop_target_group_id = group_id;

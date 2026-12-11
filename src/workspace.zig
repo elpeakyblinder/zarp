@@ -54,6 +54,9 @@ pub const Tab = struct {
     tag_len: usize = 0,
 
     color_override: ?config.GroupColor = null,
+    /// True once the user dragged this tab into another group. The tab then stays there:
+    /// its directory no longer picks its group.
+    manual_group: bool = false,
 
     split_dir: SplitDir = .horizontal,
     panes: std.ArrayList(*session_mod.Session) = .empty,
@@ -714,8 +717,8 @@ pub const Workspace = struct {
         }
     }
 
-    /// Reorders `dragged_tab_id` relative to `target_tab_id` inside the same group.
-    /// Drag never moves a tab to another group: groups follow the tab's directory only.
+    /// Moves `dragged_tab_id` before or after `target_tab_id`. When the target is in another
+    /// group the tab joins that group and stays there (`manual_group`), whatever its directory.
     pub fn moveTab(
         self: *Workspace,
         dragged_tab_id: u64,
@@ -725,7 +728,8 @@ pub const Workspace = struct {
         if (dragged_tab_id == 0 or target_tab_id == 0 or dragged_tab_id == target_tab_id) return;
         const dragged = self.findTab(dragged_tab_id) orelse return;
         const target = self.findTab(target_tab_id) orelse return;
-        if (dragged.group_id != target.group_id) return;
+        const old_gid = dragged.group_id;
+        const new_gid = target.group_id;
 
         var src_idx_opt: ?usize = null;
         for (self.tabs.items, 0..) |t, i| {
@@ -747,6 +751,12 @@ pub const Workspace = struct {
         self.tabs.insert(self.gpa, @min(dst_idx, self.tabs.items.len), tab) catch {
             self.tabs.append(self.gpa, tab) catch {};
         };
+        if (old_gid != new_gid) {
+            tab.group_id = new_gid;
+            for (tab.panes.items) |p| p.group_id = new_gid;
+            tab.manual_group = true;
+            self.pruneEmptyGroup(old_gid);
+        }
         self.saveStateAtomic();
     }
 
@@ -1098,7 +1108,8 @@ pub const Workspace = struct {
             // Keep every tab aligned with its active project/folder group!
             // - Stays in its group when moving into subfolders of the same project (except leaving `~` home).
             // - Automatically moves out into its own (or existing matching) project group when `cd`ing to a different repo/folder.
-            {
+            // - A tab the user dragged into a group stays in that group.
+            if (!tab.manual_group) {
                 if (tab.activePane()) |ap| {
                     var target_buf: [512]u8 = undefined;
                     var target_len: usize = 0;
@@ -1200,6 +1211,7 @@ pub const Workspace = struct {
         name: []const u8 = "",
         tag: []const u8 = "",
         color: []const u8 = "", // v1 group color or v2 tab override
+        manual_group: bool = false,
         split_dir: []const u8 = "horizontal",
         panes: []SavedPaneV2 = &.{},
     };
@@ -1258,6 +1270,7 @@ pub const Workspace = struct {
             appendJsonString(&out, self.gpa, t.tagSlice()) catch return;
             out.appendSlice(self.gpa, ", \"color\": ") catch return;
             appendJsonString(&out, self.gpa, if (t.color_override) |c| c.name() else "") catch return;
+            if (t.manual_group) out.appendSlice(self.gpa, ", \"manual_group\": true") catch return;
             out.appendSlice(self.gpa, ", \"split_dir\": ") catch return;
             appendJsonString(&out, self.gpa, t.split_dir.name()) catch return;
             out.appendSlice(self.gpa, ", \"panes\": [") catch return;
@@ -1407,6 +1420,7 @@ pub const Workspace = struct {
                     false,
                 ) catch continue;
 
+                tab.manual_group = st.manual_group and mapped_gid != null;
                 tab.split_dir = SplitDir.fromString(st.split_dir);
                 if (st.panes.len > 0) {
                     tab.pane_weights[0] = st.panes[0].weight;
