@@ -2,6 +2,10 @@
 
 All notable changes to **Zarp** are documented in this file.
 
+## [0.4.11] - 2026-12-10
+
+No changes in the program. This release exists so that an installed 0.4.10 has a newer release to find, which is the first run of the update notice outside of a test.
+
 ## [0.4.10] - 2026-12-10
 
 ### Added
