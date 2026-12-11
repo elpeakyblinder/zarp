@@ -3,6 +3,7 @@ const ghostty_vt = @import("ghostty-vt");
 const config = @import("config.zig");
 const git_info = @import("git_info.zig");
 const session_mod = @import("session.zig");
+const image_preview = @import("image_preview.zig");
 const history_mod = @import("history.zig");
 const workspace_mod = @import("workspace.zig");
 const project_commands = @import("project_commands.zig");
@@ -128,6 +129,10 @@ const PaneRenderSlot = struct {
     session_id: u64 = 0,
 };
 
+/// How long one step of the animated tab states lasts. The main loop redraws at this pace while
+/// a tab works or waits for the user.
+pub const status_anim_ms = 90;
+
 pub const Renderer = struct {
     gpa: std.mem.Allocator,
     sdl_renderer: *sdl.SDL_Renderer,
@@ -175,6 +180,13 @@ pub const Renderer = struct {
     hover_hint: []const u8 = "",
     hover_hint_y: f32 = 0,
     hovered_link: ?HoveredLink = null,
+    /// Whether the window has the keyboard. Without it the cursor stays lit instead of blinking,
+    /// so the window has nothing to animate and can draw less often.
+    window_focused: bool = true,
+    /// The picture of the `[Image #N]` under the pointer, shown by the pointer. Owned here.
+    img_preview_tex: ?*sdl.SDL_Texture = null,
+    img_preview_w: f32 = 0,
+    img_preview_h: f32 = 0,
 
     cached_term_px: u16 = 0,
     term_metrics: font_mod.FontMetrics = .{ .cell_w = 8, .cell_h = 16, .ascender = 12, .descender = 4 },
@@ -221,6 +233,7 @@ pub const Renderer = struct {
         self.hits.deinit(self.gpa);
         if (self.claude_tex) |ct| sdl.SDL_DestroyTexture(ct);
         sdl.SDL_DestroyTexture(self.circle_tex);
+        self.clearImagePreview();
         sdl.SDL_DestroyTexture(self.rounded_border_tex);
         sdl.SDL_DestroyTexture(self.rounded_tex);
         self.atlas.deinit();
@@ -438,6 +451,9 @@ pub const Renderer = struct {
         if (self.hovered_link) |*hl| {
             self.renderLinkPreviewPill(ws, m, hl.urlSlice());
         }
+
+        // 10. The picture of the `[Image #N]` under the pointer (top-most layer)
+        self.renderImagePreview(m, mouse_x, mouse_y);
 
         _ = sdl.SDL_RenderPresent(self.sdl_renderer);
     }
@@ -742,7 +758,7 @@ pub const Renderer = struct {
                     // Warp-style inline ghost text completion right at the prompt cursor!
                     self.updateAndDrawInlineAutocomplete(ws, slot, sess, pl, m, vp.x, vp.y, cx, cy);
 
-                    const blink_on = !cursor.blinking or (@mod(@divTrunc(now_ms, 530), 2) == 0);
+                    const blink_on = !cursor.blinking or !self.window_focused or (@mod(@divTrunc(now_ms, 530), 2) == 0);
                     if (blink_on) {
                         switch (cursor.visual_style) {
                             .bar => self.fillRect(.{ .x = cx, .y = cy + 1, .w = @max(2.0, @round(2.0 * s)), .h = m.cell_h - 2 }, cur_col),
@@ -1214,17 +1230,7 @@ pub const Renderer = struct {
                     self.drawTextCentered(">_", icon_rect, xs_px, true, config.Theme.text_secondary);
                 }
 
-                if (status == .done or status == .running or status == .waiting_input) {
-                    const bsz = 6.0 * s;
-                    const badge = Rect{ .x = icon_rect.x + icon_sz - bsz + 2 * s, .y = icon_rect.y + icon_sz - bsz + 2 * s, .w = bsz, .h = bsz };
-                    const bcol = switch (status) {
-                        .done => config.Theme.status_done_fg,
-                        .running => config.Theme.status_run_fg,
-                        .waiting_input => config.Theme.status_wait_fg,
-                        else => config.Theme.text_muted,
-                    };
-                    self.fillRect(badge, bcol);
-                }
+                self.drawStatusBadge(icon_rect, status, row_bg, s, now_ms);
 
                 const close_rect = Rect{ .x = row_rect.x + row_rect.w - 19 * s, .y = row_rect.y + (row_h - 16 * s) * 0.5, .w = 16 * s, .h = 16 * s };
                 const col_btn_rect = Rect{ .x = close_rect.x - 16 * s, .y = close_rect.y, .w = 15 * s, .h = 16 * s };
@@ -1275,19 +1281,29 @@ pub const Renderer = struct {
                 }
 
                 const line2_w = @max(24.0, right_limit - text_x);
+                const line2_y = row_rect.y + 21 * s;
+                // The state in words, in the color of its badge, so the badge is not the only cue.
+                const status_word: ?[]const u8 = switch (status) {
+                    .running => "working",
+                    .done => "done",
+                    .waiting_input => "needs you",
+                    .exited, .idle => null,
+                };
+                var line2_x = text_x;
+                if (status_word) |word| {
+                    self.drawTextTruncated(word, line2_x, line2_y, line2_w, xs_px, true, statusColor(status));
+                    line2_x += self.atlas.measureTextWidth(word, xs_px, true) + 6 * s;
+                }
+                const rest_w = line2_w - (line2_x - text_x);
                 if (branch_len > 0) {
-                    var br_line: [110]u8 = undefined;
-                    const br_str = std.fmt.bufPrint(&br_line, "\xee\x82\xa0 {s}", .{branch_buf[0..branch_len]}) catch branch_buf[0..branch_len];
-                    self.drawTextTruncated(br_str, text_x, row_rect.y + 21 * s, line2_w, xs_px, false, config.Theme.text_muted);
-                } else {
-                    const status_hint = switch (status) {
-                        .running => "running",
-                        .done => "done",
-                        .waiting_input => "waiting",
-                        .exited => "exited",
-                        .idle => if (tab.panes.items.len > 1) "split" else "shell",
-                    };
-                    self.drawTextTruncated(status_hint, text_x, row_rect.y + 21 * s, line2_w, xs_px, false, config.Theme.text_muted);
+                    if (rest_w > 28 * s) {
+                        var br_line: [110]u8 = undefined;
+                        const br_str = std.fmt.bufPrint(&br_line, "\xee\x82\xa0 {s}", .{branch_buf[0..branch_len]}) catch branch_buf[0..branch_len];
+                        self.drawTextTruncated(br_str, line2_x, line2_y, rest_w, xs_px, false, config.Theme.text_muted);
+                    }
+                } else if (status_word == null) {
+                    const status_hint = if (status == .exited) "exited" else if (tab.panes.items.len > 1) "split" else "shell";
+                    self.drawTextTruncated(status_hint, text_x, line2_y, line2_w, xs_px, false, config.Theme.text_muted);
                 }
 
                 self.pushClippedHit(row_rect, list_clip, .tab_row, tab.id, group.id);
@@ -1445,7 +1461,7 @@ pub const Renderer = struct {
         // Crisp footer hint strip
         self.fillRect(.{ .x = box.x + 1, .y = ry + 1, .w = box.w - 2, .h = 1 }, config.Theme.hairline);
         self.drawTextTruncated(
-            "Right/Click accept  |  Alt+Up/Down pick  |  Ctrl+R history  |  Esc hide",
+            "Tab/Right accept  |  Alt+Up/Down pick  |  Ctrl+R history  |  Esc hide",
             box.x + 8 * s,
             ry + 4 * s,
             box.w - 16 * s,
@@ -2485,6 +2501,113 @@ pub const Renderer = struct {
         const scale = clamped / 16.0;
         const f = r.toSDL();
         _ = sdl.SDL_RenderTexture9Grid(self.sdl_renderer, self.rounded_tex, null, 16.0, 16.0, 16.0, 16.0, scale, &f);
+    }
+
+    /// Takes ownership of `tex`.
+    pub fn setImagePreview(self: *Renderer, tex: *sdl.SDL_Texture, w: f32, h: f32) void {
+        self.clearImagePreview();
+        self.img_preview_tex = tex;
+        self.img_preview_w = w;
+        self.img_preview_h = h;
+    }
+
+    pub fn clearImagePreview(self: *Renderer) void {
+        if (self.img_preview_tex) |tex| sdl.SDL_DestroyTexture(tex);
+        self.img_preview_tex = null;
+    }
+
+    /// The picture in a card above the pointer and to its right; under it or to its left where
+    /// the window has no room. Never over the pointer, never enlarged.
+    fn renderImagePreview(self: *Renderer, m: LayoutMetrics, mouse_x: f32, mouse_y: f32) void {
+        const tex = self.img_preview_tex orelse return;
+        const s = m.dpi_scale;
+        const pad = 6.0 * s;
+        const gap = 18.0 * s;
+        const size = image_preview.fitSize(self.img_preview_w, self.img_preview_h, 800.0 * s, m.fb_w * 0.7 - pad * 2, m.fb_h * 0.7 - pad * 2);
+        if (size.w < 1 or size.h < 1) return;
+        const outer_w = size.w + pad * 2;
+        const outer_h = size.h + pad * 2;
+        var x = mouse_x + gap;
+        var y = mouse_y - gap - outer_h;
+        if (y < 0) y = mouse_y + gap;
+        if (x + outer_w > m.fb_w) x = mouse_x - gap - outer_w;
+        x = std.math.clamp(x, 0, @max(0, m.fb_w - outer_w));
+        y = std.math.clamp(y, 0, @max(0, m.fb_h - outer_h));
+
+        const card = Rect{ .x = @round(x), .y = @round(y), .w = outer_w, .h = outer_h };
+        self.drawRoundedRect(.{ .x = card.x + 2 * s, .y = card.y + 4 * s, .w = card.w, .h = card.h }, 8 * s, .{ .r = 0, .g = 0, .b = 0, .a = 120 });
+        self.drawRoundedRect(.{ .x = card.x - 1, .y = card.y - 1, .w = card.w + 2, .h = card.h + 2 }, 8 * s, config.Theme.popover_border);
+        self.drawRoundedRect(card, 8 * s, config.Theme.popover_bg.withAlpha(255));
+        const dst = sdl.SDL_FRect{ .x = card.x + pad, .y = card.y + pad, .w = size.w, .h = size.h };
+        _ = sdl.SDL_RenderTexture(self.sdl_renderer, tex, null, &dst);
+    }
+
+    fn statusColor(status: session_mod.TaskStatus) config.RGBA {
+        return switch (status) {
+            .done => config.Theme.status_done_fg,
+            .running => config.Theme.status_run_fg,
+            .waiting_input => config.Theme.status_wait_fg,
+            .exited, .idle => config.Theme.text_muted,
+        };
+    }
+
+    /// A round dot of diameter `d` centered on (`cx`, `cy`).
+    fn drawDot(self: *Renderer, cx: f32, cy: f32, d: f32, col: config.RGBA) void {
+        self.drawCircle(.{ .x = cx - d * 0.5, .y = cy - d * 0.5, .w = d, .h = d }, col);
+    }
+
+    /// A line with round ends, drawn as dots close together.
+    fn drawStroke(self: *Renderer, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, col: config.RGBA) void {
+        const len = @sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0));
+        const steps: usize = @intFromFloat(@max(1.0, @ceil(len / @max(0.25, thickness * 0.3))));
+        for (0..steps + 1) |i| {
+            const t = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(steps));
+            self.drawDot(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, thickness, col);
+        }
+    }
+
+    /// The state of a tab, on the lower right corner of its icon. Each state has its own shape,
+    /// so it reads without the color: a turning ring while it works, a check mark when it is
+    /// done, an exclamation mark that pulses when it waits for the user.
+    fn drawStatusBadge(self: *Renderer, icon: Rect, status: session_mod.TaskStatus, row_bg: config.RGBA, s: f32, now_ms: i64) void {
+        if (status == .idle or status == .exited) return;
+        const d = 12.0 * s;
+        const cx = icon.x + icon.w - 1.5 * s;
+        const cy = icon.y + icon.h - 1.5 * s;
+        // A ring in the color of the row parts the badge from the icon under it.
+        self.drawDot(cx, cy, d + 3.0 * s, row_bg.withAlpha(255));
+
+        switch (status) {
+            .running => {
+                self.drawDot(cx, cy, d, config.Theme.status_run_bg);
+                const dots = 8;
+                const head: usize = @intCast(@mod(@divTrunc(now_ms, status_anim_ms), dots));
+                for (0..dots) |i| {
+                    const angle = @as(f32, @floatFromInt(i)) * (2.0 * std.math.pi / @as(f32, dots)) - std.math.pi * 0.5;
+                    // The dot at the head is the brightest; the ones behind it fade.
+                    const behind = (head + dots - i) % dots;
+                    const alpha: u8 = @intCast(255 - behind * 30);
+                    self.drawDot(cx + @cos(angle) * d * 0.31, cy + @sin(angle) * d * 0.31, 2.3 * s, config.Theme.status_run_fg.withAlpha(alpha));
+                }
+            },
+            .done => {
+                self.drawDot(cx, cy, d, config.Theme.status_done_fg);
+                const ink = config.Theme.status_done_bg;
+                self.drawStroke(cx - 2.9 * s, cy + 0.2 * s, cx - 0.9 * s, cy + 2.2 * s, 1.7 * s, ink);
+                self.drawStroke(cx - 0.9 * s, cy + 2.2 * s, cx + 2.9 * s, cy - 2.1 * s, 1.7 * s, ink);
+            },
+            .waiting_input => {
+                // A halo that grows and fades draws the eye: this state needs the user.
+                const phase = @as(f32, @floatFromInt(@mod(now_ms, 1400))) / 1400.0;
+                const halo_alpha: u8 = @intFromFloat(150.0 * (1.0 - phase));
+                self.drawDot(cx, cy, d + 6.0 * s * phase, config.Theme.status_wait_fg.withAlpha(halo_alpha));
+                self.drawDot(cx, cy, d, config.Theme.status_wait_fg);
+                const ink = config.Theme.status_wait_bg;
+                self.drawStroke(cx, cy - 3.0 * s, cx, cy + 0.4 * s, 1.9 * s, ink);
+                self.drawDot(cx, cy + 3.1 * s, 2.0 * s, ink);
+            },
+            .idle, .exited => {},
+        }
     }
 
     fn drawCircle(self: *Renderer, r: Rect, col: config.RGBA) void {

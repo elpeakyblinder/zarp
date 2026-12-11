@@ -7,6 +7,8 @@ pub const SpawnOptions = struct {
     cwd: []const u8,
     shell_override: []const u8 = "",
     integration_script: []const u8 = "",
+    /// Session secret for the shell integration (hex).
+    nonce: []const u8 = "",
 };
 
 const Winsize = extern struct {
@@ -122,6 +124,9 @@ pub const PosixPty = struct {
         const script_z = if (opts.integration_script.len > 0) try gpa.dupeSentinel(u8, opts.integration_script, 0) else null;
         defer if (script_z) |z| gpa.free(z);
 
+        const nonce_z = if (opts.nonce.len > 0) try gpa.dupeSentinel(u8, opts.nonce, 0) else null;
+        defer if (nonce_z) |z| gpa.free(z);
+
         const pid = c.fork();
         if (pid < 0) return error.ForkFailed;
 
@@ -176,6 +181,9 @@ pub const PosixPty = struct {
             _ = c.setenv("COLORTERM", "truecolor", 1);
             _ = c.setenv("TERM_PROGRAM", "zarp", 1);
             _ = c.setenv("LANG", "en_US.UTF-8", 0);
+            if (nonce_z) |nz| {
+                _ = c.setenv("ZARP_NONCE", nz.ptr, 1);
+            }
             if (script_z) |sz| {
                 _ = c.setenv("ZARP_ZSH_INTEGRATION", sz.ptr, 1);
                 // Zero-config automatic Zsh shell integration (like Ghostty/VS Code):

@@ -5,6 +5,8 @@ const config = @import("config.zig");
 const git_info = @import("git_info.zig");
 const pty_mod = @import("pty.zig");
 const url_detect = @import("url_detect.zig");
+const image_preview = @import("image_preview.zig");
+const sanitize = @import("sanitize.zig");
 
 pub const TaskStatus = enum {
     idle,
@@ -124,6 +126,17 @@ pub const Session = struct {
     // ESC[2J ESC[3J) erases its rows. Ghostty marks those pins garbage and moves them to the
     // top-left, which made copies grab text from the top of the screen.
     sel_repair: ?SelSnapshot = null,
+    // Last bytes of the previous PTY chunk: a clear sequence can be split across two reads.
+    clear_tail: [3]u8 = undefined,
+    clear_tail_len: usize = 0,
+
+    // Secret shared with the shell integration only. The integration sends it with each
+    // command, so a "command started" mark printed by any other program is not believed.
+    nonce: [32]u8 = undefined,
+    nonce_len: usize = 0,
+    trusted_cmd: [256]u8 = undefined,
+    trusted_cmd_len: usize = 0,
+    has_trusted_cmd: bool = false,
 
     // Pending OSC 52 / Kitty clipboard write decoded on the PTY reader thread, applied on the UI thread
     pending_clipboard: ?[:0]u8 = null,
@@ -172,8 +185,10 @@ pub const Session = struct {
             .default_cursor_style = .bar,
             .default_cursor_blink = true,
             .kitty_image_storage_limit = 64 * 1024 * 1024,
+            // Images arrive inline only. Loading by path would let program output make Zarp
+            // read local files.
             .kitty_image_loading_limits = .{
-                .file = true,
+                .file = false,
                 .temporary_file = .disabled,
                 .shared_memory = false,
             },
@@ -183,7 +198,13 @@ pub const Session = struct {
             t.deinit(gpa);
         }
 
+        var nonce_raw: [16]u8 = undefined;
+        io.randomSecure(&nonce_raw) catch io.random(&nonce_raw);
+        const nonce_hex = std.fmt.bytesToHex(nonce_raw, .lower);
+        ensureLocalHostName();
+
         const pty = try pty_mod.Pty.spawn(gpa, .{
+            .nonce = &nonce_hex,
             .cols = @max(@as(u16, 10), opts.cols),
             .rows = @max(@as(u16, 4), opts.rows),
             .cwd = opts.cwd,
@@ -205,6 +226,8 @@ pub const Session = struct {
             .wakeup_fn = opts.wakeup_fn,
             .cols = @max(@as(u16, 10), opts.cols),
             .rows = @max(@as(u16, 4), opts.rows),
+            .nonce = nonce_hex,
+            .nonce_len = nonce_hex.len,
         };
 
         self.setCwd(opts.cwd);
@@ -246,7 +269,7 @@ pub const Session = struct {
         self.stream_initialized = true;
 
         // Spawn dedicated blocking PTY reader thread (0% CPU when shell is idle!)
-        self.reader_thread = try std.Thread.spawn(.{}, readerThreadMain, .{self});
+        self.reader_thread = try std.Thread.spawn(.{ .stack_size = config.worker_stack_size }, readerThreadMain, .{self});
         return self;
     }
 
@@ -436,6 +459,15 @@ pub const Session = struct {
         self.cwd_len = git_info.normalizePath(raw, &self.cwd);
     }
 
+    /// Shows a command in the tab without saving it: its source is not proven.
+    pub fn setDisplayCommand(self: *Session, s: []const u8) void {
+        const trimmed = std.mem.trim(u8, s, " \t\r\n");
+        const n = @min(trimmed.len, self.last_command.len);
+        @memcpy(self.last_command[0..n], trimmed[0..n]);
+        self.last_command_len = n;
+        self.has_run_in_session = true;
+    }
+
     pub fn setLastCommand(self: *Session, s: []const u8) void {
         const trimmed = std.mem.trim(u8, s, " \t\r\n");
         const n = @min(trimmed.len, self.last_command.len);
@@ -482,6 +514,10 @@ pub const Session = struct {
 
     const SelSnapshot = struct {
         alt_screen: bool,
+        // Index of the last screen row when the snapshot was taken.
+        bottom_y: u32,
+        // The redraw used synchronized output (DEC 2026): its end marks the frame as complete.
+        saw_sync: bool = false,
         // Selection bounds as (column, rows above the bottom of the screen); null when there is no selection.
         sel: ?struct { sx: u16, sy: u32, ex: u16, ey: u32, rect: bool },
         // Drag anchor of the in-progress gesture, same coordinates.
@@ -513,9 +549,37 @@ pub const Session = struct {
     /// True when the chunk erases the whole display or scrollback (Claude Code repaints with
     /// ESC[2J ESC[3J ESC[H). Ghostty then moves the selection pins to the top of the screen.
     fn chunkClearsDisplay(chunk: []const u8) bool {
-        return std.mem.indexOf(u8, chunk, "\x1b[3J") != null or
-            std.mem.indexOf(u8, chunk, "\x1b[2J") != null or
-            std.mem.indexOf(u8, chunk, "\x1bc") != null;
+        for (clear_sequences) |seq| {
+            if (std.mem.indexOf(u8, chunk, seq) != null) return true;
+        }
+        return false;
+    }
+
+    const clear_sequences = [_][]const u8{ "\x1b[3J", "\x1b[2J", "\x1bc" };
+
+    /// True when a clear sequence starts in `tail` (the end of the previous chunk) and ends in `chunk`.
+    fn clearSplitAcross(tail: []const u8, chunk: []const u8) bool {
+        for (clear_sequences) |seq| {
+            var k: usize = 1;
+            while (k < seq.len) : (k += 1) {
+                if (std.mem.endsWith(u8, tail, seq[0..k]) and std.mem.startsWith(u8, chunk, seq[k..])) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Keeps the last bytes of the output stream for `clearSplitAcross`.
+    fn rememberClearTail(self: *Session, chunk: []const u8) void {
+        const cap = self.clear_tail.len;
+        if (chunk.len >= cap) {
+            @memcpy(self.clear_tail[0..cap], chunk[chunk.len - cap ..]);
+            self.clear_tail_len = cap;
+            return;
+        }
+        const keep = @min(self.clear_tail_len, cap - chunk.len);
+        std.mem.copyForwards(u8, self.clear_tail[0..keep], self.clear_tail[self.clear_tail_len - keep .. self.clear_tail_len]);
+        @memcpy(self.clear_tail[keep .. keep + chunk.len], chunk);
+        self.clear_tail_len = keep + chunk.len;
     }
 
     /// Captures the selection and drag anchor in bottom-relative coordinates. Caller holds the mutex.
@@ -527,6 +591,7 @@ pub const Session = struct {
 
         var snap: SelSnapshot = .{
             .alt_screen = self.terminal.screens.active_key == .alternate,
+            .bottom_y = bottom_y,
             .sel = null,
             .anchor = null,
         };
@@ -561,31 +626,44 @@ pub const Session = struct {
         self.sel_repair = null;
     }
 
-    /// Re-anchors a selection moved by a redraw onto the same cells of the reprinted frame. Caller holds the mutex.
-    fn applySelectionRepair(self: *Session) void {
-        const snap = self.sel_repair orelse return;
+    /// Output must stop for this long before a redraw that gave no other end signal counts as finished.
+    const sel_repair_quiet_ms: i64 = 60;
+
+    /// Re-anchors a selection moved by a redraw onto the same cells of the reprinted frame, once
+    /// the frame is complete. Re-anchoring on a half-printed frame leaves the pins on rows that
+    /// then scroll away, and the selection ends at the top of the screen. `quiet` is true when
+    /// output has stopped. Returns true while the repair is still waiting. Caller holds the mutex.
+    fn applySelectionRepair(self: *Session, quiet: bool) bool {
+        const snap = self.sel_repair orelse return false;
+        const in_sync = self.terminal.modes.get(.synchronized_output);
+        const screen = self.terminal.screens.active;
+        const bottom_now = screenBottomY(screen);
+        // The screen is as long as before the clear: every row above the old bottom is reprinted.
+        const regained = if (bottom_now) |b| b >= snap.bottom_y else false;
+        if (!quiet and (in_sync or !(regained or snap.saw_sync))) return true;
+
         self.sel_repair = null;
         if (snap.alt_screen != (self.terminal.screens.active_key == .alternate)) {
             self.dropSelectionState();
-            return;
+            return false;
         }
-        const screen = self.terminal.screens.active;
-        const bottom_y = screenBottomY(screen) orelse {
+        // A frame that grew keeps its rows at the same distance from the top; otherwise count from the bottom.
+        const bottom_y = if (regained) snap.bottom_y else bottom_now orelse {
             self.dropSelectionState();
-            return;
+            return false;
         };
 
         if (snap.anchor) |a| {
-            const ap = self.sel_gesture.validatedLeftClickPin(&self.terminal.screens) orelse {
-                self.dropSelectionState();
-                return;
-            };
-            const np = pinFromBottom(screen, bottom_y, a.x, a.y) orelse {
-                self.dropSelectionState();
-                return;
-            };
-            ap.* = np;
+            // No anchor left means the drag already ended: only the selection needs repair.
+            if (self.sel_gesture.validatedLeftClickPin(&self.terminal.screens)) |ap| {
+                const np = pinFromBottom(screen, bottom_y, a.x, a.y) orelse {
+                    self.dropSelectionState();
+                    return false;
+                };
+                ap.* = np;
+            }
         }
+        self.dirty.store(true, .release);
         if (snap.sel) |s| {
             const sp = pinFromBottom(screen, bottom_y, s.sx, s.sy);
             const ep = pinFromBottom(screen, bottom_y, s.ex, s.ey);
@@ -597,11 +675,28 @@ pub const Session = struct {
         } else {
             screen.clearSelection();
         }
+        return false;
+    }
+
+    /// Repair check from the UI thread: output that stopped counts as a finished redraw.
+    /// Returns true while the repair is still waiting. Caller holds the mutex.
+    fn settleSelectionRepair(self: *Session) bool {
+        if (self.sel_repair == null) return false;
+        const quiet = (nowMs(self.io) - self.last_output_ms) >= sel_repair_quiet_ms;
+        return self.applySelectionRepair(quiet);
+    }
+
+    /// Called every UI loop pass. Returns true while a selection repair waits for a redraw to end.
+    pub fn tickSelectionRepair(self: *Session) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.settleSelectionRepair();
     }
 
     /// Feeds PTY output while keeping the selection on the cells the user picked. Caller holds the mutex.
     fn feedOutput(self: *Session, chunk: []const u8) void {
-        const clears = chunkClearsDisplay(chunk);
+        const clears = chunkClearsDisplay(chunk) or clearSplitAcross(self.clear_tail[0..self.clear_tail_len], chunk);
+        self.rememberClearTail(chunk);
         const snap = if (clears and self.sel_repair == null) self.snapshotSelection() else null;
         self.stream.nextSlice(chunk);
 
@@ -614,15 +709,18 @@ pub const Session = struct {
                 self.dropSelectionState();
             }
         }
-        if (self.sel_repair != null and !self.terminal.modes.get(.synchronized_output)) {
-            self.applySelectionRepair();
+        if (self.sel_repair) |*r| {
+            if (self.terminal.modes.get(.synchronized_output) or std.mem.indexOf(u8, chunk, "\x1b[?2026") != null) {
+                r.saw_sync = true;
+            }
+            _ = self.applySelectionRepair(false);
         }
     }
 
     pub fn hasSelection(self: *Session) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        self.applySelectionRepair();
+        _ = self.settleSelectionRepair();
         return self.terminal.screens.active.selection != null;
     }
 
@@ -681,7 +779,8 @@ pub const Session = struct {
     ) ghostty_vt.SelectionGesture.Autoscroll {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        self.applySelectionRepair();
+        // Mid-redraw the drag anchor is not on its text yet: keep the gesture as it is.
+        if (self.settleSelectionRepair()) return self.sel_gesture.left_drag_autoscroll;
         const screen = self.terminal.screens.active;
         const max_x: u16 = if (screen.pages.cols > 0) screen.pages.cols - 1 else 0;
         const max_y: u16 = if (screen.pages.rows > 0) screen.pages.rows - 1 else 0;
@@ -725,7 +824,7 @@ pub const Session = struct {
     ) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        self.applySelectionRepair();
+        if (self.settleSelectionRepair()) return false;
         if (self.sel_gesture.left_drag_autoscroll == .none) return false;
         const screen = self.terminal.screens.active;
         const max_x: u16 = if (screen.pages.cols > 0) screen.pages.cols - 1 else 0;
@@ -762,7 +861,7 @@ pub const Session = struct {
     pub fn releaseSelection(self: *Session, col: i32, row: i32) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        self.applySelectionRepair();
+        _ = self.settleSelectionRepair();
         const screen = self.terminal.screens.active;
         const max_x: u16 = if (screen.pages.cols > 0) screen.pages.cols - 1 else 0;
         const max_y: u16 = if (screen.pages.rows > 0) screen.pages.rows - 1 else 0;
@@ -789,7 +888,8 @@ pub const Session = struct {
     pub fn copySelectionText(self: *Session, gpa: std.mem.Allocator) !?[:0]const u8 {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        self.applySelectionRepair();
+        // A copy cannot wait: place the selection now, on the frame as it stands.
+        _ = self.applySelectionRepair(true);
 
         const screen = self.terminal.screens.active;
         const sel = screen.selection orelse return null;
@@ -808,6 +908,37 @@ pub const Session = struct {
         end_row: i32,
         end_col: i32,
     };
+
+    pub const ImageTag = struct {
+        id: u32,
+        row: i32,
+        start_col: i32,
+        end_col: i32,
+    };
+
+    /// The `[Image #N]` that Claude Code printed under viewport cell `(col, row)`, if any.
+    pub fn imageTagAtViewportCell(self: *Session, col: i32, row: i32) ?ImageTag {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const screen = self.terminal.screens.active;
+        const cols: i32 = @intCast(screen.pages.cols);
+        const rows: i32 = @intCast(screen.pages.rows);
+        if (col < 0 or row < 0 or col >= cols or row >= rows) return null;
+
+        const rp = screen.pages.pin(.{ .viewport = .{ .x = 0, .y = @intCast(row) } }) orelse return null;
+        const cells = rp.cells(.all);
+        // One byte a cell, so a byte index is a column.
+        var line_buf: [1024]u8 = undefined;
+        const n = @min(cells.len, line_buf.len);
+        for (cells[0..n], 0..) |cell, cx| {
+            const cp = cell.codepoint();
+            line_buf[cx] = if (cp >= 0x20 and cp < 0x7f) @intCast(cp) else ' ';
+        }
+        if (col >= n) return null;
+        const tag = image_preview.findTag(line_buf[0..n], @intCast(col)) orelse return null;
+        return .{ .id = tag.id, .row = row, .start_col = @intCast(tag.start), .end_col = @intCast(tag.end) };
+    }
 
     /// Resolves either an OSC 8 hyperlink or a plain-text URL (even soft-wrapped across rows!)
     /// under viewport cell `(col, row)`. Strictly validates safe schemes (`http/https/mailto`).
@@ -939,6 +1070,19 @@ pub const Session = struct {
     ) void {
         const self = fromHandler(handler);
         const raw = if (notif.body.len > 0) notif.body else notif.title;
+        // Command sent by the shell integration with the session secret. A wrong secret is
+        // program output that imitates the integration: drop it without a notification.
+        if (std.mem.startsWith(u8, raw, sanitize.trusted_cmd_prefix)) {
+            if (sanitize.trustedCommand(raw, self.nonce[0..self.nonce_len])) |cmd| {
+                const trimmed = std.mem.trim(u8, cmd, " \t");
+                if (trimmed.len > 0 and trimmed.len <= self.trusted_cmd.len and !sanitize.hasControl(trimmed)) {
+                    @memcpy(self.trusted_cmd[0..trimmed.len], trimmed);
+                    self.trusted_cmd_len = trimmed.len;
+                    self.has_trusted_cmd = true;
+                }
+            }
+            return;
+        }
         // Silent venv telemetry emitted by zarp.ps1 / zarp.zsh on prompt
         const venv_prefix = "__zarp_venv__:";
         if (std.mem.startsWith(u8, raw, venv_prefix)) {
@@ -985,6 +1129,8 @@ pub const Session = struct {
     fn onPwdChanged(handler: *ghostty_vt.TerminalStream.Handler) void {
         const self = fromHandler(handler);
         if (self.terminal.getPwd()) |pwd| {
+            // A remote session (ssh) reports a path of another machine: it is not a local folder.
+            if (!git_info.osc7IsLocal(pwd, g_host_name[0..g_host_name_len])) return;
             self.setCwd(pwd);
             // Force immediate git refresh & debounced workspace auto-save
             self.last_git_check_ms = 0;
@@ -1021,14 +1167,19 @@ pub const Session = struct {
         write: ghostty_vt.clipboard.Write,
     ) void {
         const self = fromHandler(handler);
-        const max_bytes: usize = 4 * 1024 * 1024;
+        const max_bytes: usize = 1024 * 1024;
         for (write.contents) |item| {
             if (item.mime.len == 0 or ghostty_vt.clipboard.isTextMime(item.mime)) {
                 if (item.data.len == 0) {
                     write.reply(.{ .success = .{} });
                     return;
                 }
-                const n = @min(item.data.len, max_bytes);
+                // Over the limit: refuse. Half a text in the clipboard is worse than none.
+                if (item.data.len > max_bytes) {
+                    write.reply(.io_error);
+                    return;
+                }
+                const n = item.data.len;
                 const buf = self.gpa.allocSentinel(u8, n, 0) catch {
                     write.reply(.io_error);
                     return;
@@ -1102,19 +1253,28 @@ pub const Session = struct {
                 self.at_prompt = false;
                 self.status = .running;
                 self.cmd_start_ms = now;
-                const cmd_src = if (sp.command.len > 0)
+                const raw_src = if (sp.command.len > 0)
                     sp.command
                 else if (self.title_len > 0)
                     self.title[0..self.title_len]
                 else
                     "";
-
-                if (cmd_src.len > 0) {
+                // Any program can print this mark. Only a command that came with the session
+                // secret goes to history and "relaunch"; the rest is shown, never saved.
+                var clean_buf: [256]u8 = undefined;
+                var cmd_src: []const u8 = undefined;
+                if (self.has_trusted_cmd) {
+                    self.has_trusted_cmd = false;
+                    const tn = self.trusted_cmd_len;
+                    @memcpy(clean_buf[0..tn], self.trusted_cmd[0..tn]);
+                    cmd_src = clean_buf[0..tn];
                     self.setLastCommand(cmd_src);
-                    const hn = @min(cmd_src.len, self.pending_history_cmd.len);
-                    @memcpy(self.pending_history_cmd[0..hn], cmd_src[0..hn]);
-                    self.pending_history_len = hn;
+                    @memcpy(self.pending_history_cmd[0..tn], cmd_src);
+                    self.pending_history_len = tn;
                     self.has_pending_history = true;
+                } else {
+                    cmd_src = sanitize.strip(raw_src, &clean_buf, .none);
+                    if (cmd_src.len > 0) self.setDisplayCommand(cmd_src);
                 }
                 var rec: BlockRecord = .{};
                 if (cmd_src.len > 0) rec.setCommand(cmd_src);
@@ -1175,6 +1335,27 @@ pub const Session = struct {
         self.blocks.clearRetainingCapacity();
     }
 };
+
+// This machine's host name, read once. OSC 7 reports with another host are remote paths.
+var g_host_name: [256]u8 = undefined;
+var g_host_name_len: usize = 0;
+var g_host_name_ready: bool = false;
+
+const host_c = if (builtin.os.tag != .windows) struct {
+    extern "c" fn gethostname(name: [*]u8, len: usize) c_int;
+} else struct {};
+
+/// Call from the UI thread (session creation).
+fn ensureLocalHostName() void {
+    if (g_host_name_ready) return;
+    g_host_name_ready = true;
+    if (builtin.os.tag == .windows) return; // the PowerShell integration reports "localhost"
+    var buf: [256]u8 = @splat(0);
+    if (host_c.gethostname(&buf, buf.len - 1) != 0) return;
+    const name = std.mem.sliceTo(&buf, 0);
+    @memcpy(g_host_name[0..name.len], name);
+    g_host_name_len = name.len;
+}
 
 pub fn nowMs(io: std.Io) i64 {
     const ts = std.Io.Clock.awake.now(io);

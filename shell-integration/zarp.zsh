@@ -6,6 +6,11 @@
 [[ -n "$ZARP_SHELL_INTEGRATION_LOADED" ]] && return
 export ZARP_SHELL_INTEGRATION_LOADED=1
 
+# Session secret from Zarp. Kept in a shell variable and removed from the environment, so
+# the programs this shell starts cannot read it. It proves that a command came from here.
+__zarp_nonce="${ZARP_NONCE:-}"
+unset ZARP_NONCE
+
 setopt INC_APPEND_HISTORY HIST_IGNORE_DUPS HIST_IGNORE_SPACE
 zmodload -F zsh/stat b:zstat 2>/dev/null
 
@@ -64,6 +69,7 @@ __zarp_preexec() {
     __zarp_cmd_running=1
     local cmd="${1[1,240]}"
     printf '\e]2;%s\a' "$cmd"
+    [[ -n "$__zarp_nonce" ]] && printf '\e]9;__zarp_cmd__:%s:%s\a' "$__zarp_nonce" "${cmd//[[:cntrl:]]/ }"
     printf '\e]133;C\a'
 }
 

@@ -2,6 +2,32 @@
 
 All notable changes to **Zarp** are documented in this file.
 
+## [0.4.9] - 2026-12-10
+
+### Added
+- **Native image preview**: put the pointer on an `[Image #N]` that Claude Code printed and Zarp shows the picture by the pointer. The file is found and decoded on a worker thread; no plugin and no fullscreen interface needed.
+- **Clearer tab states**: a turning ring while a tab works, a check mark when it is done, a pulsing exclamation mark when it waits for you, plus the state in words on the second line.
+- **Accept the inline suggestion with `Tab`** (the right arrow still works at the end of the line).
+
+### Changed
+- **Scrolling follows the real wheel travel**: a trackpad and a mouse now move the same distance for the same travel. Before, every small trackpad event moved three lines.
+- **Lower memory**: reader threads use a 1 MiB stack instead of 16 MiB (on Windows that was 16 MB of commit charge a pane), and the glyph atlas starts at 4 MB and grows only when it fills.
+- **Less drawing when nobody looks**: a minimized window is not drawn, and a window without the keyboard draws every two seconds instead of every 0.4 s.
+- Release binaries are built with `ReleaseSafe`.
+
+### Fixed
+- The group header in the sidebar follows `cd` into a repository inside the group's folder.
+- Text selection no longer snaps to the top of the screen while Claude Code redraws.
+
+### Security
+- Program output can no longer forge the command that Zarp records in history or offers to relaunch: the shell integration signs it with a secret of the session.
+- Control characters are removed from text that Zarp writes to the shell (paste, suggestions, palettes); a dropped file name reaches the shell as one literal argument.
+- OSC 52 clipboard writes are limited to 1 MB and to the tab in front of the user, with the window in use.
+- Kitty graphics are read inline only: program output cannot make Zarp read a local file.
+- History skips commands that carry credentials; history and workspace files are readable by their owner only on macOS and Linux.
+- PowerShell starts without `-ExecutionPolicy Bypass`; OSC 7 paths of another host are ignored.
+- CI actions are pinned by commit and releases carry a build provenance attestation.
+
 ## [0.4.0] - 2026-12-02
 
 ### Added

@@ -30,7 +30,7 @@ zig build test
 zig build run
 
 # Optimized single-binary release (~9.5 MB)
-zig build -Doptimize=ReleaseFast
+zig build -Doptimize=ReleaseSafe
 ```
 
 On Windows PowerShell:
@@ -38,7 +38,7 @@ On Windows PowerShell:
 ```powershell
 Get-ChildItem src\*.zig | ForEach-Object { zig ast-check $_.FullName }
 zig build test
-zig build -Doptimize=ReleaseFast
+zig build -Doptimize=ReleaseSafe
 .\zig-out\bin\zarp.exe
 ```
 
@@ -65,7 +65,7 @@ zig build -Doptimize=ReleaseFast
 3. Verify:
    - `zig ast-check` passes on **every** file in `src/` (including `src/pty_posix.zig` and `src/pty_windows.zig`).
    - `zig build test` passes cleanly.
-   - `zig build -Doptimize=ReleaseFast` compiles without errors.
+   - `zig build -Doptimize=ReleaseSafe` compiles without errors.
 4. Never commit personal paths, local `workspace.json`, or cache folders (`.zig-cache/`, `zig-out/`, `zig-pkg/`).
 5. Open a PR using the repository template and include screenshots/clips for any UI changes.
 

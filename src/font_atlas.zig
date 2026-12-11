@@ -93,7 +93,11 @@ pub const FontMetrics = struct {
     descender: f32,
 };
 
-pub const ATLAS_SIZE: i32 = 2048;
+/// The side of the glyph atlas, in pixels. It starts small (4 MB of texture) and doubles when it
+/// fills, up to `max_atlas_size` (16 MB). A terminal font at one size fills a fraction of the
+/// small one.
+pub const initial_atlas_size: i32 = 1024;
+pub const max_atlas_size: i32 = 2048;
 
 pub const FontAtlas = struct {
     gpa: std.mem.Allocator,
@@ -109,6 +113,9 @@ pub const FontAtlas = struct {
     fallbacks_loaded: bool = false,
 
     texture: *sdl.SDL_Texture,
+    size: i32 = initial_atlas_size,
+    /// Counts the times the atlas was emptied. Glyphs fetched before a change are stale.
+    generation: u32 = 0,
     glyphs: std.AutoHashMapUnmanaged(GlyphKey, Glyph) = .empty,
 
     // Shelf-packer cursor
@@ -154,7 +161,7 @@ pub const FontAtlas = struct {
         ) != 0) return error.FontLoadFailed;
         errdefer _ = ft.FT_Done_Face(face_nerd);
 
-        const tex = try createAtlasTexture(renderer);
+        const tex = try createAtlasTexture(renderer, initial_atlas_size);
         errdefer sdl.SDL_DestroyTexture(tex);
 
         return .{
@@ -179,13 +186,13 @@ pub const FontAtlas = struct {
         _ = ft.FT_Done_FreeType(self.ft_lib);
     }
 
-    fn createAtlasTexture(renderer: *sdl.SDL_Renderer) !*sdl.SDL_Texture {
+    fn createAtlasTexture(renderer: *sdl.SDL_Renderer, size: i32) !*sdl.SDL_Texture {
         const tex = sdl.SDL_CreateTexture(
             renderer,
             sdl.SDL_PIXELFORMAT_RGBA32,
             sdl.SDL_TEXTUREACCESS_STATIC,
-            ATLAS_SIZE,
-            ATLAS_SIZE,
+            size,
+            size,
         ) orelse return error.CreateTextureFailed;
 
         _ = sdl.SDL_SetTextureBlendMode(tex, sdl.SDL_BLENDMODE_BLEND);
@@ -199,13 +206,24 @@ pub const FontAtlas = struct {
     }
 
     pub fn resetAtlas(self: *FontAtlas) void {
+        self.emptyInto(self.size);
+    }
+
+    /// The atlas is full: a larger one if there is room to grow, else the same size, emptied.
+    fn growOrReset(self: *FontAtlas) void {
+        self.emptyInto(@min(self.size * 2, max_atlas_size));
+    }
+
+    fn emptyInto(self: *FontAtlas, size: i32) void {
         self.glyphs.clearRetainingCapacity();
         self.pen_x = 4;
         self.pen_y = 4;
         self.shelf_h = 0;
-        if (createAtlasTexture(self.renderer)) |new_tex| {
+        self.generation +%= 1;
+        if (createAtlasTexture(self.renderer, size)) |new_tex| {
             sdl.SDL_DestroyTexture(self.texture);
             self.texture = new_tex;
+            self.size = size;
         } else |_| {}
     }
 
@@ -402,14 +420,13 @@ pub const FontAtlas = struct {
         }
 
         // Shelf pack with 1px padding to avoid texture bleeding
-        if (self.pen_x + bw + 2 >= ATLAS_SIZE) {
+        if (self.pen_x + bw + 2 >= self.size) {
             self.pen_x = 4;
             self.pen_y += self.shelf_h + 2;
             self.shelf_h = 0;
         }
-        if (self.pen_y + bh + 2 >= ATLAS_SIZE) {
-            // Atlas full (very rare — reset and re-pack fresh)
-            self.resetAtlas();
+        if (self.pen_y + bh + 2 >= self.size) {
+            self.growOrReset();
         }
 
         const x = self.pen_x;
@@ -440,7 +457,7 @@ pub const FontAtlas = struct {
         const dst_rect = sdl.SDL_Rect{ .x = x, .y = y, .w = bw, .h = bh };
         _ = sdl.SDL_UpdateTexture(self.texture, &dst_rect, self.upload_buf.items.ptr, bw * 4);
 
-        const inv_size: f32 = 1.0 / @as(f32, @floatFromInt(ATLAS_SIZE));
+        const inv_size: f32 = 1.0 / @as(f32, @floatFromInt(self.size));
         const g = Glyph{
             .tu0 = @as(f32, @floatFromInt(x)) * inv_size,
             .tv0 = @as(f32, @floatFromInt(y)) * inv_size,

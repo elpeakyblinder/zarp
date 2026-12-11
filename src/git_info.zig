@@ -352,6 +352,24 @@ fn parseHeadContent(raw: []const u8, info: *GitInfo) void {
     }
 }
 
+fn hostLabel(host: []const u8) []const u8 {
+    return if (std.mem.indexOfScalar(u8, host, '.')) |dot| host[0..dot] else host;
+}
+
+/// True when an OSC 7 report names this machine: a plain path, an empty host, `localhost`
+/// or `local_host` (compared without the domain part, so `mac` equals `mac.local`).
+pub fn osc7IsLocal(raw: []const u8, local_host: []const u8) bool {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (!std.mem.startsWith(u8, s, "file://")) return true;
+    const rest = s["file://".len..];
+    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return false;
+    const host = rest[0..slash];
+    if (host.len == 0 or std.ascii.eqlIgnoreCase(host, "localhost")) return true;
+    if (local_host.len == 0) return false;
+    return std.ascii.eqlIgnoreCase(host, local_host) or
+        std.ascii.eqlIgnoreCase(hostLabel(host), hostLabel(local_host));
+}
+
 /// Normalizes a filesystem path or `file://host/path` OSC-7 URI into an OS path.
 pub fn normalizePath(raw: []const u8, out: []u8) usize {
     var slice = std.mem.trim(u8, raw, " \t\r\n");

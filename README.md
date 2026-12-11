@@ -42,6 +42,7 @@ Zarp keeps the fast sidebar + split-pane UX while staying strictly native, flat,
 - **First-class Claude Code & terminal image support**:
   - Smart clipboard image paste (`Ctrl + V` / `Alt + V` / `Ctrl + Shift + V` on Windows; `Cmd + V` / `Ctrl + V` on macOS) + Drag & Drop image paths.
   - Full SGR (`1000/1002/1003/1006`) mouse hover/click reporting (works seamlessly with `image-preview@better-claude`; hold `Shift` for native text selection).
+  - Native image preview: put the pointer on an `[Image #N]` that Claude Code printed and Zarp shows the picture by the pointer, decoded on a worker thread. No plugin needed, and Claude Code's fullscreen interface is not needed either.
   - Native GPU **Kitty Graphics Protocol** + Unicode placeholders (`U+10EEEE`) and pixel-exact seamless **Unicode Block Elements (`U+2580..U+259F`)**.
 
 ---
@@ -74,7 +75,7 @@ Download the latest binaries from [GitHub Releases](https://github.com/elpeakybl
 Requires **Zig 0.17.0+** (no Visual Studio, CMake, or Node.js needed).
 
 ```bash
-zig build -Doptimize=ReleaseFast
+zig build -Doptimize=ReleaseSafe
 ./zig-out/bin/zarp   # or .\zig-out\bin\zarp.exe on Windows
 ```
 
@@ -93,7 +94,7 @@ zig build -Doptimize=ReleaseFast
 | Project commands & memory palette | `Ctrl + P` (`Ctrl + S` pin, `Del` unpin) | `Cmd + P` (`Cmd + S` pin) |
 | Fuzzy command history palette | `Ctrl + R` (`Ctrl + S` pin, `Tab` scope) | `Ctrl + R` / `Cmd + R` |
 | Relaunch pane's saved last command | `Ctrl + Shift + R` or status bar chip | `Cmd + Shift + R` or chip |
-| Accept inline autocomplete | `→` (at end), `Alt + Enter`, or click | `→`, `Alt + Enter`, or click |
+| Accept inline autocomplete | `Tab`, `→` (at end), `Alt + Enter`, or click | `Tab`, `→`, `Alt + Enter`, or click |
 | Pick inline suggestion | `Alt + ↑` / `Alt + ↓` (`Esc` hides) | `Alt + ↑` / `Alt + ↓` |
 | Prefix / per-project history | `↑` / `↓` at prompt (`Tab` menu) | `↑` / `↓` at prompt |
 | Search tabs | `Ctrl + Shift + F` / `Ctrl + K` | `Cmd + K` |

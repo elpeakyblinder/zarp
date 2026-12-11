@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const config = @import("config.zig");
 const git_info = @import("git_info.zig");
+const sanitize = @import("sanitize.zig");
 
 pub const HistoryEntry = struct {
     cmd: []u8,
@@ -83,7 +84,13 @@ pub const HistoryStore = struct {
                 const cnt_s = parts.next() orelse continue;
                 const cwd_s = parts.next() orelse continue;
                 const cmd_s = parts.rest();
-                if (cmd_s.len == 0) continue;
+                // A stored command with control bytes would run on accept: drop it.
+                if (cmd_s.len == 0 or sanitize.hasControl(cmd_s)) continue;
+                // Credentials saved by an older version leave the file on the next save.
+                if (sanitize.looksLikeSecret(cmd_s)) {
+                    self.dirty = true;
+                    continue;
+                }
                 const ts = std.fmt.parseInt(i64, ts_s, 10) catch 0;
                 const cnt = std.fmt.parseInt(u32, cnt_s, 10) catch 1;
                 self.insertRaw(cmd_s, cwd_s, cnt, ts) catch continue;
@@ -151,7 +158,10 @@ pub const HistoryStore = struct {
         if (cmd.len < 2 or cmd.len > 256) return;
         // Skip trivial exits / secrets
         if (std.ascii.eqlIgnoreCase(cmd, "exit") or std.ascii.eqlIgnoreCase(cmd, "clear") or std.ascii.eqlIgnoreCase(cmd, "cls")) return;
-        if (std.mem.indexOfScalar(u8, cmd, '\n') != null or std.mem.indexOfScalar(u8, cmd, '\t') != null) return;
+        // Control bytes break the TSV format, and a carriage return runs the command on accept.
+        if (sanitize.hasControl(cmd)) return;
+        // The file is plain text: a command that carries a credential is not stored.
+        if (sanitize.looksLikeSecret(cmd)) return;
 
         var norm_buf: [512]u8 = undefined;
         const norm_len = if (cwd_raw.len > 0) git_info.normalizePath(cwd_raw, &norm_buf) else 0;
@@ -192,8 +202,10 @@ pub const HistoryStore = struct {
         }
 
         std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = self.tmp_path, .data = out.items }) catch return;
+        config.restrictToOwner(self.tmp_path, 0o600);
         std.Io.Dir.rename(.cwd(), self.tmp_path, .cwd(), self.file_path, self.io) catch {
             std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = self.file_path, .data = out.items }) catch return;
+            config.restrictToOwner(self.file_path, 0o600);
         };
         self.dirty = false;
     }

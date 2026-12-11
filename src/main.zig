@@ -9,6 +9,8 @@ const workspace_mod = @import("workspace.zig");
 const key_encoder = @import("key_encoder.zig");
 const renderer_mod = @import("renderer.zig");
 const notify_mod = @import("notify.zig");
+const sanitize = @import("sanitize.zig");
+const image_preview = @import("image_preview.zig");
 
 const sdl = renderer_mod.sdl;
 
@@ -91,7 +93,169 @@ const MouseTrackState = struct {
     cursor_default: ?*sdl.SDL_Cursor = null,
     cursor_pointer: ?*sdl.SDL_Cursor = null,
     cursor_is_pointer: bool = false,
+    /// Wheel travel not yet turned into a whole step: in the terminal, and in lists and zoom.
+    wheel_term: f32 = 0,
+    wheel_list: f32 = 0,
 };
+
+/// The picture of the `[Image #N]` under the pointer. A worker thread finds and decodes the
+/// file, so the window never waits for the disk; the main thread turns the result into a texture.
+const ImagePreviewState = struct {
+    active: bool = false,
+    id: u32 = 0,
+    pane_idx: usize = 0,
+    /// Counts the hovers. A result of an older hover is dropped.
+    gen: u32 = 0,
+    last_col: i32 = -1,
+    last_row: i32 = -1,
+    last_pane: usize = 0,
+    dirty: bool = false,
+    temp: [512]u8 = undefined,
+    temp_len: usize = 0,
+    projects: [512]u8 = undefined,
+    projects_len: usize = 0,
+    mutex: std.Io.Mutex = .init,
+    ready: ?*sdl.SDL_Surface = null,
+    ready_gen: u32 = 0,
+};
+
+var g_img: ImagePreviewState = .{};
+
+/// The longest side a decoded preview keeps. A larger picture is shrunk on the worker.
+const image_preview_max_side = 1600;
+
+const ImageJob = struct {
+    io: std.Io,
+    gen: u32,
+    id: u32,
+    cwd: [512]u8,
+    cwd_len: usize,
+};
+
+fn loadImagePreview(job: *const ImageJob) ?*sdl.SDL_Surface {
+    var path_buf: [1024]u8 = undefined;
+    const path = image_preview.resolve(job.io, .{
+        .temp = g_img.temp[0..g_img.temp_len],
+        .projects = g_img.projects[0..g_img.projects_len],
+    }, job.cwd[0..job.cwd_len], job.id, path_buf[0 .. path_buf.len - 1]) orelse return null;
+    path_buf[path.len] = 0;
+
+    const stream = sdl.SDL_IOFromFile(@ptrCast(&path_buf), "rb") orelse return null;
+    const raw: *sdl.SDL_Surface = sdl.SDL_LoadPNG_IO(stream, true) orelse return null;
+    const longest = @max(raw.w, raw.h);
+    if (longest <= image_preview_max_side) return raw;
+
+    defer sdl.SDL_DestroySurface(raw);
+    const w = @max(1, @divTrunc(raw.w * image_preview_max_side, longest));
+    const h = @max(1, @divTrunc(raw.h * image_preview_max_side, longest));
+    return sdl.SDL_ScaleSurface(raw, w, h, sdl.SDL_SCALEMODE_LINEAR);
+}
+
+fn imagePreviewWorker(job: ImageJob) void {
+    const surf = loadImagePreview(&job);
+    g_img.mutex.lockUncancelable(job.io);
+    if (g_img.ready) |old| sdl.SDL_DestroySurface(old);
+    g_img.ready = surf;
+    g_img.ready_gen = job.gen;
+    g_img.mutex.unlock(job.io);
+
+    if (g_wakeup_event_type == 0) return;
+    var ev: sdl.SDL_Event = std.mem.zeroes(sdl.SDL_Event);
+    ev.type = g_wakeup_event_type;
+    _ = sdl.SDL_PushEvent(&ev);
+}
+
+/// Hides the preview and drops the one on its way.
+fn clearImagePreview(rend: *renderer_mod.Renderer) void {
+    g_img.last_col = -1;
+    g_img.last_row = -1;
+    if (!g_img.active) return;
+    g_img.active = false;
+    g_img.gen +%= 1;
+    g_img.dirty = true;
+    rend.clearImagePreview();
+}
+
+/// Follows the pointer: over an `[Image #N]` it starts the preview, off it the preview ends.
+/// Returns whether the pointer is on one.
+fn updateImageHover(
+    ws: *workspace_mod.Workspace,
+    rend: *renderer_mod.Renderer,
+    io: std.Io,
+    mx: f32,
+    my: f32,
+    busy: bool,
+) bool {
+    const blocked = busy or ws.history_palette_open or ws.cmd_palette_open or ws.branch_picker_open or
+        ws.color_picker_target != .none or g_img.temp_len == 0;
+    const tab = ws.activeTab();
+    const pidx_opt: ?usize = if (blocked or tab == null) null else rend.paneIndexAt(mx, my);
+    const pidx = pidx_opt orelse {
+        clearImagePreview(rend);
+        return false;
+    };
+    if (pidx >= tab.?.panes.items.len or pidx >= rend.layout.pane_count or !rend.layout.panes[pidx].grid_rect.contains(mx, my)) {
+        clearImagePreview(rend);
+        return false;
+    }
+
+    const cell = pixelToCell(rend.layout.panes[pidx], rend.layout, mx, my);
+    if (cell.col == g_img.last_col and cell.row == g_img.last_row and pidx == g_img.last_pane) return g_img.active;
+
+    const sess = tab.?.panes.items[pidx];
+    const tag = sess.imageTagAtViewportCell(cell.col, cell.row) orelse {
+        clearImagePreview(rend);
+        g_img.last_col = cell.col;
+        g_img.last_row = cell.row;
+        g_img.last_pane = pidx;
+        return false;
+    };
+    g_img.last_col = cell.col;
+    g_img.last_row = cell.row;
+    g_img.last_pane = pidx;
+    if (g_img.active and g_img.id == tag.id and g_img.pane_idx == pidx) return true;
+
+    rend.clearImagePreview();
+    g_img.active = true;
+    g_img.id = tag.id;
+    g_img.pane_idx = pidx;
+    g_img.gen +%= 1;
+    g_img.dirty = true;
+
+    var job: ImageJob = .{ .io = io, .gen = g_img.gen, .id = tag.id, .cwd = undefined, .cwd_len = 0 };
+    sess.mutex.lockUncancelable(io);
+    job.cwd_len = @min(sess.cwd_len, job.cwd.len);
+    @memcpy(job.cwd[0..job.cwd_len], sess.cwd[0..job.cwd_len]);
+    sess.mutex.unlock(io);
+
+    if (std.Thread.spawn(.{ .stack_size = config.worker_stack_size }, imagePreviewWorker, .{job})) |thread| {
+        thread.detach();
+    } else |_| {
+        g_img.active = false;
+    }
+    return true;
+}
+
+/// Takes the picture the worker decoded and hands it to the renderer. Returns whether the
+/// window must draw again.
+fn pollImagePreview(rend: *renderer_mod.Renderer, io: std.Io) bool {
+    g_img.mutex.lockUncancelable(io);
+    const surf = g_img.ready;
+    const gen = g_img.ready_gen;
+    g_img.ready = null;
+    g_img.mutex.unlock(io);
+
+    const redraw = g_img.dirty;
+    g_img.dirty = false;
+    const ready = surf orelse return redraw;
+    defer sdl.SDL_DestroySurface(ready);
+    if (!g_img.active or gen != g_img.gen) return redraw;
+
+    const tex = sdl.SDL_CreateTextureFromSurface(rend.sdl_renderer, ready) orelse return redraw;
+    _ = sdl.SDL_SetTextureScaleMode(tex, sdl.SDL_SCALEMODE_LINEAR);
+    rend.setImagePreview(tex, @floatFromInt(ready.w), @floatFromInt(ready.h));
+    return true;
+}
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
@@ -141,6 +305,11 @@ pub fn main(init: std.process.Init) !void {
     defer rend.deinit();
 
     var ws = try workspace_mod.Workspace.init(io, gpa, init.environ_map, &onPtyWakeup);
+
+    if (image_preview.tempRoot(init.environ_map, &g_img.temp)) |root| g_img.temp_len = root.len;
+    if (std.fmt.bufPrint(&g_img.projects, "{s}" ++ std.fs.path.sep_str ++ ".claude" ++ std.fs.path.sep_str ++ "projects", .{config.AppConfig.homeDir(init.environ_map)})) |dir| {
+        g_img.projects_len = dir.len;
+    } else |_| {}
     defer ws.deinit();
 
     var notifier = notify_mod.Notifier.init(window);
@@ -160,6 +329,11 @@ pub fn main(init: std.process.Init) !void {
     var mouse_x: f32 = -1;
     var mouse_y: f32 = -1;
     var dragging_selection = false;
+    var sel_repair_pending = false;
+    var status_anim = false;
+    var was_hidden = false;
+    var idle_ticks: u32 = 0;
+    var last_status_anim_ms: i64 = 0;
     var mouse_track: MouseTrackState = .{
         .cursor_default = sdl.SDL_CreateSystemCursor(sdl.SDL_SYSTEM_CURSOR_DEFAULT),
         .cursor_pointer = sdl.SDL_CreateSystemCursor(sdl.SDL_SYSTEM_CURSOR_POINTER),
@@ -177,10 +351,12 @@ pub fn main(init: std.process.Init) !void {
 
         const wait_ms: i32 = if (needs_redraw)
             0
-        else if (dragging_selection and mouse_track.sel_autoscroll != .none)
+        else if (sel_repair_pending or (dragging_selection and mouse_track.sel_autoscroll != .none))
             16
         else if (ws.hovered_tab_id != 0 or ws.dragging_tab_id != 0 or ws.dragging_group_id != 0)
             32
+        else if (status_anim)
+            renderer_mod.status_anim_ms
         else
             250;
         var ev: sdl.SDL_Event = undefined;
@@ -213,12 +389,20 @@ pub fn main(init: std.process.Init) !void {
         if (!running) break;
 
         // Flush any pending OSC 52 / Kitty clipboard writes emitted by TUIs (e.g. Claude Code)
+        // Also finish selection repairs that wait for a TUI redraw to end.
+        sel_repair_pending = false;
         for (ws.tabs.items) |tab| {
             for (tab.panes.items) |p| {
                 if (p.takePendingClipboard()) |clip_txt| {
                     defer gpa.free(clip_txt);
-                    _ = sdl.SDL_SetClipboardText(clip_txt.ptr);
+                    // Only the tab in front of the user, with the window in use, may set the
+                    // clipboard. Output of a background tab is dropped.
+                    const focused = (sdl.SDL_GetWindowFlags(window) & sdl.SDL_WINDOW_INPUT_FOCUS) != 0;
+                    if (focused and tab.id == ws.active_tab_id) {
+                        _ = sdl.SDL_SetClipboardText(clip_txt.ptr);
+                    }
                 }
+                if (p.tickSelectionRepair()) sel_repair_pending = true;
             }
         }
 
@@ -275,6 +459,16 @@ pub fn main(init: std.process.Init) !void {
                     );
                 }
             }
+            // The tick redraws for the cursor blink and for what it refreshed (branch, state).
+            // A window without the keyboard does not blink: every fifth tick is enough there.
+            // Output of a shell still redraws at once.
+            idle_ticks +%= 1;
+            if (rend.window_focused or idle_ticks % 5 == 0) needs_redraw = true;
+        }
+
+        const focused_now = (sdl.SDL_GetWindowFlags(window) & sdl.SDL_WINDOW_INPUT_FOCUS) != 0;
+        if (focused_now != rend.window_focused) {
+            rend.window_focused = focused_now;
             needs_redraw = true;
         }
 
@@ -297,9 +491,34 @@ pub fn main(init: std.process.Init) !void {
             needs_redraw = true;
         }
 
-        if (needs_redraw) {
-            rend.renderFrame(&ws, fb_w, fb_h, dpi_scale, mouse_x, mouse_y, now);
+        // The sidebar animates the tabs that work or wait for the user: redraw at its pace, only
+        // while one does and the sidebar shows.
+        if (pollImagePreview(&rend, io)) needs_redraw = true;
+
+        status_anim = ws.cfg.sidebar_visible and !was_hidden and anyTabAnimates(&ws);
+        if (status_anim and now2 - last_status_anim_ms >= renderer_mod.status_anim_ms) {
+            last_status_anim_ms = now2;
+            needs_redraw = true;
+        }
+
+        // A window nobody can see is not drawn: a minimized Zarp costs no GPU and almost no CPU.
+        // The shells keep running and their output is kept; the first frame after it shows
+        // again draws it.
+        const window_hidden = (sdl.SDL_GetWindowFlags(window) & (sdl.SDL_WINDOW_MINIMIZED | sdl.SDL_WINDOW_HIDDEN)) != 0;
+        if (window_hidden) {
             needs_redraw = false;
+            was_hidden = true;
+        } else if (was_hidden) {
+            was_hidden = false;
+            needs_redraw = true;
+        }
+
+        if (needs_redraw) {
+            const atlas_gen = rend.atlas.generation;
+            rend.renderFrame(&ws, fb_w, fb_h, dpi_scale, mouse_x, mouse_y, now);
+            // The glyph atlas was rebuilt while this frame was drawn: the glyphs drawn before
+            // that point to places that no longer hold them. Draw once more.
+            needs_redraw = rend.atlas.generation != atlas_gen;
         }
     }
 }
@@ -323,6 +542,17 @@ fn handleEvent(
     running: *bool,
 ) bool {
     if (ev.type == g_wakeup_event_type) return true;
+
+    // Typing, a click, the wheel or the pointer leaving the window end the picture preview.
+    switch (ev.type) {
+        sdl.SDL_EVENT_KEY_DOWN,
+        sdl.SDL_EVENT_MOUSE_BUTTON_DOWN,
+        sdl.SDL_EVENT_MOUSE_WHEEL,
+        sdl.SDL_EVENT_WINDOW_MOUSE_LEAVE,
+        sdl.SDL_EVENT_WINDOW_FOCUS_LOST,
+        => clearImagePreview(rend),
+        else => {},
+    }
 
     switch (ev.type) {
         sdl.SDL_EVENT_QUIT => {
@@ -816,6 +1046,12 @@ fn handleEvent(
                     acceptAutocompleteSuggestion(ws, ws.ac_selected_idx);
                     return true;
                 }
+                // Tab accepts the highlighted row wherever the cursor is (Esc hides the dropdown
+                // first when the shell's own Tab completion is wanted instead).
+                if (!ctrl and !alt and !shift and !gui and key == sdl.SDLK_TAB) {
+                    acceptAutocompleteSuggestion(ws, ws.ac_selected_idx);
+                    return true;
+                }
                 if (alt and !ctrl and !shift and (key == sdl.SDLK_RETURN or key == sdl.SDLK_KP_ENTER)) {
                     acceptAutocompleteSuggestion(ws, ws.ac_selected_idx);
                     return true;
@@ -1014,11 +1250,13 @@ fn handleEvent(
                         const bracketed = active.terminal.modes.get(.bracketed_paste);
                         active.mutex.unlock(io);
 
-                        const needs_quotes = std.mem.indexOfScalar(u8, path, ' ') != null;
+                        // The file name is not typed text: `;`, `$( )` or quotes in it must reach
+                        // the shell as one literal argument.
+                        var quoted_buf: [8192]u8 = undefined;
+                        const shell_kind: sanitize.ShellKind = if (builtin.os.tag == .windows) .windows else .posix;
+                        const quoted = sanitize.quotePath(path, &quoted_buf, shell_kind) orelse return true;
                         if (bracketed) active.writeInput("\x1b[200~");
-                        if (needs_quotes) active.writeInput("\"");
-                        active.writeInput(path);
-                        if (needs_quotes) active.writeInput("\"");
+                        active.writeInput(quoted);
                         if (bracketed) active.writeInput("\x1b[201~");
                         return true;
                     }
@@ -1030,6 +1268,9 @@ fn handleEvent(
         sdl.SDL_EVENT_MOUSE_MOTION => {
             mouse_x.* = ev.motion.x * dpi_scale.*;
             mouse_y.* = ev.motion.y * dpi_scale.*;
+            // On an `[Image #N]` Zarp shows the picture itself and the program is not told the
+            // pointer is there, so a mod of its own does not open a second, slower preview.
+            const over_image = updateImageHover(ws, rend, io, mouse_x.*, mouse_y.*, mouse_track.held_btn != null or dragging_selection.*);
 
             // 0. Live Sidebar Scrollbar Drag
             if (mouse_track.dragging_scrollbar) {
@@ -1122,7 +1363,7 @@ fn handleEvent(
                                 const sess = tab.panes.items[pidx];
                                 const m_modes = queryMouseModes(sess, io);
                                 const want_motion = m_modes.any_event or (m_modes.button_event and mouse_track.held_btn != null);
-                                if (want_motion) {
+                                if (want_motion and !over_image) {
                                     const cell = pixelToCell(rend.layout.panes[pidx], rend.layout, mouse_x.*, mouse_y.*);
                                     if (cell.col != mouse_track.last_col or cell.row != mouse_track.last_row or pidx != mouse_track.last_pane_idx) {
                                         mouse_track.last_col = cell.col;
@@ -1595,7 +1836,9 @@ fn handleEvent(
 
             // Ctrl + Mouse Wheel (Cmd/Ctrl + Wheel on macOS): smooth font zoom!
             if (zoom_mod and dy != 0) {
-                const step: f32 = if (dy > 0) 1.0 else -1.0;
+                const zoom_steps = image_preview.wheelSteps(&mouse_track.wheel_list, dy, 1.0);
+                if (zoom_steps == 0) return true;
+                const step: f32 = if (zoom_steps > 0) 1.0 else -1.0;
                 const next_sz = std.math.clamp(ws.cfg.term_font_size + step, 10.0, 28.0);
                 if (next_sz != ws.cfg.term_font_size) {
                     ws.cfg.term_font_size = next_sz;
@@ -1606,44 +1849,47 @@ fn handleEvent(
             }
 
             if (ws.branch_picker_open and rend.branch_picker_rect.contains(mouse_x.*, mouse_y.*)) {
+                const list_dy = image_preview.wheelSteps(&mouse_track.wheel_list, dy, 1.0);
                 const total = ws.branchTotalRows();
                 if (total > 8) {
                     const max_off = total - 8;
-                    if (dy > 0 and ws.branch_scroll_offset > 0) {
+                    if (list_dy > 0 and ws.branch_scroll_offset > 0) {
                         ws.branch_scroll_offset -= 1;
-                    } else if (dy < 0 and ws.branch_scroll_offset < max_off) {
+                    } else if (list_dy < 0 and ws.branch_scroll_offset < max_off) {
                         ws.branch_scroll_offset += 1;
                     }
                 } else if (total > 1) {
-                    if (dy > 0) {
+                    if (list_dy > 0) {
                         ws.branch_selected_idx = if (ws.branch_selected_idx == 0) total - 1 else ws.branch_selected_idx - 1;
-                    } else if (dy < 0) {
+                    } else if (list_dy < 0) {
                         ws.branch_selected_idx = (ws.branch_selected_idx + 1) % total;
                     }
                 }
                 return true;
             }
             if (ws.cmd_palette_open and rend.cmd_palette_rect.contains(mouse_x.*, mouse_y.*)) {
+                const list_dy = image_preview.wheelSteps(&mouse_track.wheel_list, dy, 1.0);
                 if (ws.cmd_count > 1) {
-                    if (dy > 0) {
+                    if (list_dy > 0) {
                         ws.cmd_selected_idx = if (ws.cmd_selected_idx == 0)
                             ws.cmd_count - 1
                         else
                             ws.cmd_selected_idx - 1;
-                    } else if (dy < 0) {
+                    } else if (list_dy < 0) {
                         ws.cmd_selected_idx = (ws.cmd_selected_idx + 1) % ws.cmd_count;
                     }
                 }
                 return true;
             }
             if (ws.history_palette_open and rend.hist_palette_rect.contains(mouse_x.*, mouse_y.*)) {
+                const list_dy = image_preview.wheelSteps(&mouse_track.wheel_list, dy, 1.0);
                 if (ws.history_count > 1) {
-                    if (dy > 0) {
+                    if (list_dy > 0) {
                         ws.history_selected_idx = if (ws.history_selected_idx == 0)
                             ws.history_count - 1
                         else
                             ws.history_selected_idx - 1;
-                    } else if (dy < 0) {
+                    } else if (list_dy < 0) {
                         ws.history_selected_idx = (ws.history_selected_idx + 1) % ws.history_count;
                     }
                 }
@@ -1666,15 +1912,21 @@ fn handleEvent(
                             (builtin.os.tag == .macos and (mod & sdl.SDL_KMOD_ALT) != 0);
                         const m_modes = queryMouseModes(sess, io);
                         if (!dragging_selection.* and m_modes.enabled and !bypass_mouse) {
+                            // One wheel event for the program a notch of travel, as a mouse sends.
+                            const notches = image_preview.wheelSteps(&mouse_track.wheel_term, dy, 1.0);
+                            if (notches == 0) return true;
                             const cell = pixelToCell(rend.layout.panes[pidx], rend.layout, mouse_x.*, mouse_y.*);
-                            const kind: key_encoder.MouseEventKind = if (dy > 0) .wheel_up else .wheel_down;
+                            const kind: key_encoder.MouseEventKind = if (notches > 0) .wheel_up else .wheel_down;
                             var seq_buf: [32]u8 = undefined;
                             const seq = key_encoder.encodeMouse(kind, 0, cell.col, cell.row, mod, m_modes.sgr, &seq_buf);
-                            if (seq.len > 0) sess.pty.write(seq) catch {};
+                            var sent: u32 = 0;
+                            while (seq.len > 0 and sent < @min(@abs(notches), 8)) : (sent += 1) sess.pty.write(seq) catch {};
                             return true;
                         }
-                        const lines: isize = if (dy > 0) -3 else 3;
-                        sess.scrollBy(lines);
+                        // Three lines a notch of travel.
+                        const lines = image_preview.wheelSteps(&mouse_track.wheel_term, dy, 3.0);
+                        if (lines == 0) return true;
+                        sess.scrollBy(-@as(isize, lines));
                         if (dragging_selection.*) {
                             const spidx = @min(mouse_track.sel_pane_idx, @min(tab.panes.items.len - 1, rend.layout.pane_count - 1));
                             const sel_sess = tab.panes.items[spidx];
@@ -1749,8 +2001,10 @@ fn pasteClipboard(ws: *workspace_mod.Workspace, io: std.Io) void {
     const bracketed = active.terminal.modes.get(.bracketed_paste);
     active.mutex.unlock(io);
 
+    // The clipboard is not typed text: ESC[201~ inside it would close bracketed paste and the
+    // rest would run as commands. Line breaks and tabs stay.
     if (bracketed) active.writeInput("\x1b[200~");
-    active.writeInput(slice);
+    writeCleanInput(active, slice, .whitespace);
     if (bracketed) active.writeInput("\x1b[201~");
 }
 
@@ -1896,6 +2150,26 @@ fn updateHoveredLink(
     return had_link;
 }
 
+/// Writes text that the user did not type (suggestion, saved command, clipboard, file name)
+/// to the shell without its control bytes: a carriage return in it would run a command.
+/// Whether a tab shows an animated state in the sidebar: working, or waiting for the user.
+fn anyTabAnimates(ws: *workspace_mod.Workspace) bool {
+    for (ws.tabs.items) |tab| {
+        for (tab.panes.items) |p| {
+            p.mutex.lockUncancelable(ws.io);
+            const status = p.status;
+            p.mutex.unlock(ws.io);
+            if (status == .running or status == .waiting_input) return true;
+        }
+    }
+    return false;
+}
+
+fn writeCleanInput(active: *session_mod.Session, text: []const u8, keep: sanitize.Keep) void {
+    var pos: usize = 0;
+    while (sanitize.nextRun(text, &pos, keep)) |run| active.writeInput(run);
+}
+
 fn acceptAutocompleteSuggestion(ws: *workspace_mod.Workspace, idx: usize) void {
     if (idx >= ws.ac_count) return;
     const active = ws.activeSession() orelse return;
@@ -1904,10 +2178,10 @@ fn acceptAutocompleteSuggestion(ws: *workspace_mod.Workspace, idx: usize) void {
 
     const prefix = ws.ac_prefix[0..ws.ac_prefix_len];
     if (ws.ac_cursor_at_end and cmd.len > prefix.len and std.ascii.eqlIgnoreCase(cmd[0..prefix.len], prefix)) {
-        active.writeInput(cmd[prefix.len..]);
+        writeCleanInput(active, cmd[prefix.len..], .none);
     } else {
         active.writeInput("\x15");
-        active.writeInput(cmd);
+        writeCleanInput(active, cmd, .none);
     }
     ws.ac_dismissed = true;
     ws.ac_count = 0;
@@ -1921,7 +2195,7 @@ fn acceptCommandPaletteItem(ws: *workspace_mod.Workspace, idx: usize, run_now: b
     if (cmd.len == 0) return;
 
     active.writeInput("\x15");
-    active.writeInput(cmd);
+    writeCleanInput(active, cmd, .none);
     if (run_now) active.writeInput("\r");
     ws.ac_dismissed = true;
     ws.ac_count = 0;
@@ -1943,7 +2217,7 @@ fn acceptBranchPickerRow(ws: *workspace_mod.Workspace, row_idx: usize) void {
     } else return;
 
     active.writeInput("\x15");
-    active.writeInput(cmd);
+    writeCleanInput(active, cmd, .none);
     active.writeInput("\r");
     active.last_git_check_ms = 0;
     ws.ac_dismissed = true;
@@ -1963,7 +2237,7 @@ fn relaunchSavedPaneCommand(ws: *workspace_mod.Workspace) void {
     }
     if (cmd_len == 0) return;
     active.writeInput("\x15");
-    active.writeInput(cmd_buf[0..cmd_len]);
+    writeCleanInput(active, cmd_buf[0..cmd_len], .none);
     active.writeInput("\r");
 }
 
@@ -1975,7 +2249,7 @@ fn acceptHistoryPaletteItem(ws: *workspace_mod.Workspace, idx: usize, run_now: b
     if (cmd.len == 0) return;
 
     active.writeInput("\x15");
-    active.writeInput(cmd);
+    writeCleanInput(active, cmd, .none);
     if (run_now) active.writeInput("\r");
     ws.ac_dismissed = true;
     ws.ac_count = 0;

@@ -7,6 +7,11 @@
 if ($env:ZARP_SHELL_INTEGRATION_LOADED -eq "1") { return }
 $env:ZARP_SHELL_INTEGRATION_LOADED = "1"
 
+# Session secret from Zarp. Kept in a variable and removed from the environment, so the
+# programs this shell starts cannot read it. It proves that a command came from here.
+$script:__zarp_nonce = $env:ZARP_NONCE
+Remove-Item Env:\ZARP_NONCE -ErrorAction SilentlyContinue
+
 $script:__zarp_esc = [char]27
 $script:__zarp_bel = [char]7
 $script:__zarp_has_ran = $false
@@ -74,6 +79,10 @@ if (Get-Module -Name PSReadLine -ErrorAction SilentlyContinue) {
             $cmdText = $line.Trim()
             if ($cmdText.Length -gt 240) { $cmdText = $cmdText.Substring(0, 240) }
             [Console]::Write("$([char]27)]2;$cmdText$([char]7)")
+            if ($script:__zarp_nonce) {
+                $safeCmd = $cmdText -replace '[\x00-\x1f\x7f]', ' '
+                [Console]::Write("$([char]27)]9;__zarp_cmd__:$($script:__zarp_nonce):$safeCmd$([char]7)")
+            }
             [Console]::Write("$([char]27)]133;C$([char]7)")
             $script:__zarp_has_ran = $true
         }

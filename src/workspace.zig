@@ -263,6 +263,7 @@ pub const Workspace = struct {
         defer gpa.free(cfg_dir);
 
         std.Io.Dir.cwd().createDirPath(io, cfg_dir) catch {};
+        config.restrictToOwner(cfg_dir, 0o700);
 
         const sep: []const u8 = if (builtin.os.tag == .windows) "\\" else "/";
         const script_name = if (builtin.os.tag == .windows) "zarp.ps1" else "zarp.zsh";
@@ -1102,7 +1103,8 @@ pub const Workspace = struct {
                     var target_buf: [512]u8 = undefined;
                     var target_len: usize = 0;
                     ap.mutex.lockUncancelable(self.io);
-                    const desired_raw = if (ap.git.is_repo and ap.git.repo_root_len > 0)
+                    const in_repo = ap.git.is_repo and ap.git.repo_root_len > 0;
+                    const desired_raw = if (in_repo)
                         ap.git.repoRootSlice()
                     else
                         ap.cwdSlice();
@@ -1115,16 +1117,17 @@ pub const Workspace = struct {
                         if (self.findGroup(tab.group_id)) |g| {
                             const cur_gpath = g.pathSlice();
                             const cur_is_home = git_info.pathsEqual(cur_gpath, self.home_dir);
-                            const stays_in_group = if (cur_is_home)
-                                git_info.pathsEqual(desired, cur_gpath)
-                            else
-                                git_info.isSameOrSubPath(desired, cur_gpath);
+                            var grp_tabs: usize = 0;
+                            for (self.tabs.items) |other| {
+                                if (other.group_id == tab.group_id) grp_tabs += 1;
+                            }
+                            // The header follows the tab: a repo's root, or the folder itself outside a repo.
+                            // Only a plain folder shared by several tabs keeps a tab that moves into a subfolder;
+                            // a parent folder (`~/Desktop`) must not swallow the repos inside it.
+                            const stays_in_group = git_info.pathsEqual(desired, cur_gpath) or
+                                (!in_repo and !cur_is_home and grp_tabs > 1 and git_info.isSameOrSubPath(desired, cur_gpath));
 
                             if (!stays_in_group) {
-                                var grp_tabs: usize = 0;
-                                for (self.tabs.items) |other| {
-                                    if (other.group_id == tab.group_id) grp_tabs += 1;
-                                }
 
                                 // Check if another group already owns `desired`
                                 var matching_gid: ?u32 = null;
@@ -1299,6 +1302,7 @@ pub const Workspace = struct {
             .sub_path = self.state_tmp_path,
             .data = out.items,
         }) catch return;
+        config.restrictToOwner(self.state_tmp_path, 0o600);
 
         // Step 2: Best-effort backup existing good workspace.json -> .bak
         if (std.Io.Dir.cwd().readFileAlloc(self.io, self.state_file_path, self.gpa, .limited(512 * 1024))) |prev| {
@@ -1308,6 +1312,7 @@ pub const Workspace = struct {
                     .sub_path = self.state_bak_path,
                     .data = prev,
                 }) catch {};
+                config.restrictToOwner(self.state_bak_path, 0o600);
             }
         } else |_| {}
 
@@ -1318,6 +1323,7 @@ pub const Workspace = struct {
                 .sub_path = self.state_file_path,
                 .data = out.items,
             }) catch return;
+            config.restrictToOwner(self.state_file_path, 0o600);
         };
 
         self.state_dirty = false;

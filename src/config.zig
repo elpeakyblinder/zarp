@@ -204,6 +204,27 @@ pub const Theme = struct {
     };
 };
 
+const posix_c = if (builtin.os.tag != .windows) struct {
+    extern "c" fn chmod(path: [*:0]const u8, mode: c_uint) c_int;
+} else struct {};
+
+/// Leaves a file (0o600) or folder (0o700) readable by its owner only. History and saved
+/// state hold commands and paths, sometimes credentials. On Windows the folder is inside the
+/// user profile, which other accounts cannot read.
+pub fn restrictToOwner(path: []const u8, mode: c_uint) void {
+    if (builtin.os.tag == .windows) return;
+    var buf: [1024]u8 = undefined;
+    if (path.len == 0 or path.len >= buf.len) return;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    _ = posix_c.chmod(@ptrCast(&buf), mode);
+}
+
+/// Stack of the threads Zarp starts. Zig's default is 16 MiB, and on Windows the whole of it is
+/// committed when the thread starts: 16 MB of commit charge a pane for a stack that uses a few
+/// kilobytes. 1 MiB is the size Windows gives a thread by default.
+pub const worker_stack_size = 1024 * 1024;
+
 pub const AppConfig = struct {
     sidebar_width: f32 = 248.0,
     sidebar_visible: bool = true,

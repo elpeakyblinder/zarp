@@ -7,6 +7,8 @@ pub const SpawnOptions = struct {
     cwd: []const u8,
     shell_override: []const u8 = "",
     integration_script: []const u8 = "",
+    /// Session secret for the shell integration (hex).
+    nonce: []const u8 = "",
 };
 
 const HPCON = *anyopaque;
@@ -263,13 +265,18 @@ pub const WindowsPty = struct {
         };
 
         // Construct command line (PowerShell with OSC 133/7 shell integration by default)
+        // The integration is read as text and run as a script block, so it does not depend on
+        // the execution policy. The policy the user chose stays; only `Restricted` (the Windows
+        // default, which blocks the `npm`/`pnpm` shims) rises to `RemoteSigned` for this shell.
+        const script_q = try std.mem.replaceOwned(u8, gpa, opts.integration_script, "'", "''");
+        defer gpa.free(script_q);
         const cmdline_utf8 = if (opts.shell_override.len > 0)
             try gpa.dupe(u8, opts.shell_override)
         else if (opts.integration_script.len > 0)
             try std.fmt.allocPrint(
                 gpa,
-                "powershell.exe -NoLogo -NoExit -ExecutionPolicy Bypass -Command \"if (Test-Path '{s}') {{ . '{s}' }}\"",
-                .{ opts.integration_script, opts.integration_script },
+                "powershell.exe -NoLogo -NoExit -Command \"if ((Get-ExecutionPolicy) -eq 'Restricted') {{ Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned -Force }}; $env:ZARP_NONCE='{s}'; if (Test-Path -LiteralPath '{s}') {{ . ([scriptblock]::Create([System.IO.File]::ReadAllText('{s}'))) }}\"",
+                .{ opts.nonce, script_q, script_q },
             )
         else
             try gpa.dupe(u8, "powershell.exe -NoLogo");
