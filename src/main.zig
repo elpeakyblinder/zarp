@@ -11,6 +11,8 @@ const renderer_mod = @import("renderer.zig");
 const notify_mod = @import("notify.zig");
 const sanitize = @import("sanitize.zig");
 const image_preview = @import("image_preview.zig");
+const updater = @import("updater.zig");
+const zarp_build = @import("zarp_build");
 
 const sdl = renderer_mod.sdl;
 
@@ -120,6 +122,75 @@ const ImagePreviewState = struct {
 };
 
 var g_img: ImagePreviewState = .{};
+
+var g_update: updater.State = .{};
+var g_update_dir: [600]u8 = undefined;
+var g_update_dir_len: usize = 0;
+
+const UpdateJob = enum { check, download, reveal };
+
+fn updateWorker(io: std.Io, job: UpdateJob) void {
+    switch (job) {
+        .check => if (updater.parseVersion(zarp_build.version)) |current| {
+            // A package of this version or an older one was installed already: remove it.
+            if (g_update_dir_len > 0) updater.cleanDownloads(io, g_update_dir[0..g_update_dir_len], current);
+            updater.check(io, &g_update, current);
+        },
+        .download => updater.download(io, &g_update, g_update_dir[0..g_update_dir_len]),
+        .reveal => updater.reveal(io, &g_update),
+    }
+    g_update.busy.store(false, .release);
+
+    if (g_wakeup_event_type == 0) return;
+    var ev: sdl.SDL_Event = std.mem.zeroes(sdl.SDL_Event);
+    ev.type = g_wakeup_event_type;
+    _ = sdl.SDL_PushEvent(&ev);
+}
+
+/// Starts a job of the updater on a worker thread, unless one runs already.
+fn startUpdateJob(io: std.Io, job: UpdateJob) bool {
+    if (g_update.busy.swap(true, .acq_rel)) return false;
+    if (std.Thread.spawn(.{ .stack_size = config.worker_stack_size }, updateWorker, .{ io, job })) |thread| {
+        thread.detach();
+        return true;
+    } else |_| {
+        g_update.busy.store(false, .release);
+        return false;
+    }
+}
+
+/// What the user clicked the chip for: download the release, or show the downloaded package.
+fn onUpdateChipClick(io: std.Io) void {
+    switch (g_update.phase.load(.acquire)) {
+        .available, .failed => {
+            if (g_update_dir_len == 0) return;
+            g_update.phase.store(.downloading, .release);
+            if (!startUpdateJob(io, .download)) g_update.phase.store(.failed, .release);
+        },
+        .ready => _ = startUpdateJob(io, .reveal),
+        .idle, .downloading => {},
+    }
+}
+
+/// Writes the chip of the updater for the renderer. Returns whether it changed.
+fn syncUpdateChip(rend: *renderer_mod.Renderer) bool {
+    const phase = g_update.phase.load(.acquire);
+    var buf: [48]u8 = undefined;
+    const tag = g_update.tagSlice();
+    const label: []const u8 = switch (phase) {
+        .idle => "",
+        .available => std.fmt.bufPrint(&buf, "Update {s}", .{tag}) catch "",
+        .downloading => std.fmt.bufPrint(&buf, "Downloading {s}...", .{tag}) catch "",
+        .ready => std.fmt.bufPrint(&buf, "Install {s}", .{tag}) catch "",
+        .failed => "Update failed - retry",
+    };
+    const clickable = phase != .idle and phase != .downloading;
+    if (clickable == rend.update_clickable and std.mem.eql(u8, label, rend.update_label_buf[0..rend.update_label_len])) return false;
+    @memcpy(rend.update_label_buf[0..label.len], label);
+    rend.update_label_len = label.len;
+    rend.update_clickable = clickable;
+    return true;
+}
 
 /// The longest side a decoded preview keeps. A larger picture is shrunk on the worker.
 const image_preview_max_side = 1600;
@@ -305,6 +376,15 @@ pub fn main(init: std.process.Init) !void {
     defer rend.deinit();
 
     var ws = try workspace_mod.Workspace.init(io, gpa, init.environ_map, &onPtyWakeup);
+
+    // Updates: a release build asks GitHub once at start and once a day, on a worker thread.
+    // `ZARP_NO_UPDATE_CHECK` turns it off. The package goes to the Downloads folder.
+    const update_checks = updater.parseVersion(zarp_build.version) != null and init.environ_map.get("ZARP_NO_UPDATE_CHECK") == null;
+    if (std.fmt.bufPrint(&g_update_dir, "{s}" ++ std.fs.path.sep_str ++ "Downloads", .{config.AppConfig.homeDir(init.environ_map)})) |dir| {
+        g_update_dir_len = dir.len;
+    } else |_| {}
+    var last_update_check_ms: i64 = session_mod.nowMs(io);
+    if (update_checks) _ = startUpdateJob(io, .check);
 
     if (image_preview.tempRoot(init.environ_map, &g_img.temp)) |root| g_img.temp_len = root.len;
     if (std.fmt.bufPrint(&g_img.projects, "{s}" ++ std.fs.path.sep_str ++ ".claude" ++ std.fs.path.sep_str ++ "projects", .{config.AppConfig.homeDir(init.environ_map)})) |dir| {
@@ -494,6 +574,12 @@ pub fn main(init: std.process.Init) !void {
         // The sidebar animates the tabs that work or wait for the user: redraw at its pace, only
         // while one does and the sidebar shows.
         if (pollImagePreview(&rend, io)) needs_redraw = true;
+
+        if (update_checks and now2 - last_update_check_ms >= 24 * 60 * 60 * 1000 and g_update.phase.load(.acquire) == .idle) {
+            last_update_check_ms = now2;
+            _ = startUpdateJob(io, .check);
+        }
+        if (syncUpdateChip(&rend)) needs_redraw = true;
 
         status_anim = ws.cfg.sidebar_visible and !was_hidden and anyTabAnimates(&ws);
         if (status_anim and now2 - last_status_anim_ms >= renderer_mod.status_anim_ms) {
@@ -1481,6 +1567,10 @@ fn handleEvent(
                         if (btn == sdl.SDL_BUTTON_LEFT) {
                             relaunchSavedPaneCommand(ws);
                         }
+                        return true;
+                    },
+                    .status_update_btn => {
+                        if (btn == sdl.SDL_BUTTON_LEFT) onUpdateChipClick(io);
                         return true;
                     },
                     .hist_scope_toggle => {

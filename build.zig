@@ -72,6 +72,13 @@ pub fn build(b: *std.Build) void {
         });
     }
 
+    // The version this binary reports and compares with the latest release. The release
+    // workflow passes the tag; a local build is "dev" and never looks for updates.
+    const version = b.option([]const u8, "version", "Version of this build, e.g. 0.4.9") orelse "dev";
+    const build_info = b.addOptions();
+    build_info.addOption([]const u8, "version", version);
+    exe_mod.addOptions("zarp_build", build_info);
+
     // 5. Embedded shell integration scripts & flat minimalist app icon
     exe_mod.addAnonymousImport("zarp_ps1", .{
         .root_source_file = b.path("shell-integration/zarp.ps1"),

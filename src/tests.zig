@@ -6,6 +6,7 @@ const history_mod = @import("history.zig");
 const url_detect = @import("url_detect.zig");
 const sanitize = @import("sanitize.zig");
 const image_preview = @import("image_preview.zig");
+const updater = @import("updater.zig");
 const project_commands = @import("project_commands.zig");
 
 test "git_info normalizes OSC 7 file:// URIs" {
@@ -603,4 +604,61 @@ test "a trackpad and a mouse scroll the same distance for the same travel" {
     // A change of direction does not have to undo the rest first.
     accum = 0.9;
     try std.testing.expectEqual(@as(i32, -1), image_preview.wheelSteps(&accum, -1.0, 1.0));
+}
+
+test "only a newer release is offered" {
+    const current = updater.parseVersion("0.4.9").?;
+    try std.testing.expect(updater.isNewer(updater.parseVersion("v0.4.10").?, current));
+    try std.testing.expect(updater.isNewer(updater.parseVersion("v0.5.0").?, current));
+    try std.testing.expect(updater.isNewer(updater.parseVersion("v1.0.0").?, current));
+    try std.testing.expect(!updater.isNewer(updater.parseVersion("v0.4.9").?, current));
+    try std.testing.expect(!updater.isNewer(updater.parseVersion("v0.4.8").?, current));
+    try std.testing.expect(!updater.isNewer(updater.parseVersion("v0.3.99").?, current));
+
+    // A local build has no version, so it never looks for updates.
+    try std.testing.expect(updater.parseVersion("dev") == null);
+    try std.testing.expect(updater.parseVersion("0.4") == null);
+    try std.testing.expect(updater.parseVersion("0.4.9.1") == null);
+    try std.testing.expect(updater.parseVersion("0.4.9-beta") == null);
+}
+
+test "the tag of a release is used only when it reads as a version" {
+    try std.testing.expectEqualStrings("v0.5.0", updater.tagFromJson("{\"url\":\"x\",\"tag_name\": \"v0.5.0\",\"name\":\"Zarp\"}").?);
+    // A tag that could change the URL or the file name it goes into is refused.
+    try std.testing.expect(updater.tagFromJson("{\"tag_name\":\"v0.5.0/../../evil\"}") == null);
+    try std.testing.expect(updater.tagFromJson("{\"tag_name\":\"v1.0.0 --output C:/x\"}") == null);
+    try std.testing.expect(updater.tagFromJson("{\"tag_name\":\"latest\"}") == null);
+    try std.testing.expect(updater.tagFromJson("{\"message\":\"API rate limit exceeded\"}") == null);
+}
+
+test "the checksum of a package is read from the sums of its release" {
+    const sums =
+        "87adc3956b7be9c41be8f23e5096687e987889f152209db5c6abee208a6d3a1d  zarp-windows-x86_64.zip\n" ++
+        "AAAAC3956B7BE9C41BE8F23E5096687E987889F152209DB5C6ABEE208A6D3A1D *dist/Zarp-macos-arm64.dmg\r\n" ++
+        "short  other.zip\n";
+    var out: [64]u8 = undefined;
+    try std.testing.expect(updater.expectedSha(sums, "zarp-windows-x86_64.zip", &out));
+    try std.testing.expectEqualStrings("87adc3956b7be9c41be8f23e5096687e987889f152209db5c6abee208a6d3a1d", &out);
+    try std.testing.expect(updater.expectedSha(sums, "Zarp-macos-arm64.dmg", &out));
+    try std.testing.expectEqualStrings("aaaac3956b7be9c41be8f23e5096687e987889f152209db5c6abee208a6d3a1d", &out);
+    // A package the sums do not list cannot be checked, so it is not accepted.
+    try std.testing.expect(!updater.expectedSha(sums, "zarp-linux.tar.gz", &out));
+    try std.testing.expect(!updater.expectedSha(sums, "other.zip", &out));
+}
+
+test "only the updater's own packages of an installed version are removed" {
+    const asset = "zarp-windows-x86_64.zip";
+    const current = updater.parseVersion("0.4.10").?;
+    try std.testing.expect(updater.isStalePackage("zarp-windows-x86_64-v0.4.10.zip", asset, current));
+    try std.testing.expect(updater.isStalePackage("zarp-windows-x86_64-v0.4.9.zip", asset, current));
+    // A newer package is the one the user is about to install.
+    try std.testing.expect(!updater.isStalePackage("zarp-windows-x86_64-v0.5.0.zip", asset, current));
+    // Anything that is not exactly the updater's name stays: a manual download, a copy, other files.
+    try std.testing.expect(!updater.isStalePackage("zarp-windows-x86_64.zip", asset, current));
+    try std.testing.expect(!updater.isStalePackage("zarp-windows-x86_64-v0.4.9 (1).zip", asset, current));
+    try std.testing.expect(!updater.isStalePackage("zarp-windows-x86_64-0.4.9.zip", asset, current));
+    try std.testing.expect(!updater.isStalePackage("zarp-windows-x86_64-v0.4.9.zip.bak", asset, current));
+    try std.testing.expect(!updater.isStalePackage("my-zarp-windows-x86_64-v0.4.9.zip", asset, current));
+    try std.testing.expect(!updater.isStalePackage("Zarp-macos-arm64-v0.4.9.dmg", asset, current));
+    try std.testing.expect(!updater.isStalePackage("report-v0.4.9.zip", asset, current));
 }

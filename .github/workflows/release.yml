@@ -41,7 +41,10 @@ jobs:
 
       # ReleaseSafe keeps bounds and overflow checks: a terminal parses bytes it does not control.
       - name: Build ReleaseSafe
-        run: zig build -Doptimize=ReleaseSafe
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: zig build -Doptimize=ReleaseSafe -Dversion="${RELEASE_TAG#v}"
 
       - name: Package Windows ZIP
         if: runner.os == 'Windows'

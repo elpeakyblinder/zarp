@@ -2,6 +2,12 @@
 
 All notable changes to **Zarp** are documented in this file.
 
+## [0.4.10] - 2026-12-10
+
+### Added
+- **Update notice**: a release build asks GitHub for the latest release at start and once a day. The status bar shows `Update vX.Y.Z`; a click downloads the package to the Downloads folder, checks it against the release's `SHA256SUMS.txt` and shows it to you. Zarp installs nothing by itself, and the next start after you install deletes the downloaded package. `ZARP_NO_UPDATE_CHECK=1` turns the check off.
+- The binary knows its version: the release workflow passes the tag at build time.
+
 ## [0.4.9] - 2026-12-10
 
 ### Added

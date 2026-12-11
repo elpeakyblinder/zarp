@@ -65,6 +65,7 @@ pub const HitKind = enum {
     branch_create_item,
     status_venv_btn,
     status_relaunch_btn,
+    status_update_btn,
 };
 
 pub const HitRegion = struct {
@@ -183,6 +184,10 @@ pub const Renderer = struct {
     /// Whether the window has the keyboard. Without it the cursor stays lit instead of blinking,
     /// so the window has nothing to animate and can draw less often.
     window_focused: bool = true,
+    /// The chip of the updater in the status bar, written by the main loop. Empty: no chip.
+    update_label_buf: [48]u8 = undefined,
+    update_label_len: usize = 0,
+    update_clickable: bool = false,
     /// The picture of the `[Image #N]` under the pointer, shown by the pointer. Owned here.
     img_preview_tex: ?*sdl.SDL_Texture = null,
     img_preview_w: f32 = 0,
@@ -2257,6 +2262,18 @@ pub const Renderer = struct {
             self.drawTextTruncated(rs, rr.x + 6 * s, ty, rw - 10 * s, xs_px, true, if (r_hov) config.Theme.app_bg else config.Theme.text_primary);
             self.pushHit(rr, .status_relaunch_btn, 0, 0);
             cx += rw + 10 * s;
+        }
+
+        // A newer release: offer it, then show its download and where it landed.
+        if (self.update_label_len > 0) {
+            const us = self.update_label_buf[0..self.update_label_len];
+            const uw = self.atlas.measureTextWidth(us, xs_px, true) + 12 * s;
+            const ur = Rect{ .x = cx, .y = bar.y + 4 * s, .w = uw, .h = bar.h - 8 * s };
+            const u_hov = self.update_clickable and ur.contains(mouse_x, mouse_y);
+            self.drawRoundedRect(ur, 2 * s, if (u_hov) config.Theme.status_done_fg else config.Theme.status_done_bg);
+            self.drawTextCentered(us, ur, xs_px, true, if (u_hov) config.Theme.app_bg else config.Theme.status_done_fg);
+            if (self.update_clickable) self.pushHit(ur, .status_update_btn, 0, 0);
+            cx += uw + 10 * s;
         }
 
         // Exit status (subtle flat text, no pill clutter)
