@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -25,10 +28,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Setup Zig 0.17.1
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
 
@@ -52,5 +55,6 @@ jobs:
       - name: Run unit tests
         run: zig build test
 
-      - name: Build ReleaseFast binary
-        run: zig build -Doptimize=ReleaseFast
+      # ReleaseSafe keeps bounds and overflow checks: a terminal parses bytes it does not control.
+      - name: Build ReleaseSafe binary
+        run: zig build -Doptimize=ReleaseSafe
