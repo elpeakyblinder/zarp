@@ -24,6 +24,7 @@ jobs:
         include:
           - name: windows-x86_64
             os: windows-latest
+            zig_target: -Dtarget=x86_64-windows-gnu -Dcpu=baseline
           - name: macos-arm64
             os: macos-15
 
@@ -40,11 +41,14 @@ jobs:
         run: zig build test
 
       # ReleaseSafe keeps bounds and overflow checks: a terminal parses bytes it does not control.
+      # Windows builds for the baseline CPU: without -Dcpu the binary uses every instruction of the
+      # runner's CPU (AVX-512 on some runners) and stops with "Illegal instruction" on a CPU that
+      # lacks them. -Dcpu needs -Dtarget with it, or the gnu ABI that build.zig picks is lost.
       - name: Build ReleaseSafe
         shell: bash
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-        run: zig build -Doptimize=ReleaseSafe -Dversion="${RELEASE_TAG#v}"
+        run: zig build -Doptimize=ReleaseSafe ${{ matrix.zig_target }} -Dversion="${RELEASE_TAG#v}"
 
       - name: Package Windows ZIP
         if: runner.os == 'Windows'
