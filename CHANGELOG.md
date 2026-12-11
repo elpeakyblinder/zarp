@@ -2,6 +2,12 @@
 
 All notable changes to **Zarp** are documented in this file.
 
+## [0.4.12] - 2026-12-10
+
+### Fixed
+- **Windows release stopped at start with `Illegal instruction`** on a CPU without AVX-512 (0.4.10 and 0.4.11). The release was built for the CPU of the build machine; it is now built for the baseline CPU.
+- **Dragging a tab onto another group did nothing.** Drop it on a tab of that group and it joins the group, whatever its directory, and stays there after `cd` and after a restart. Drop it on the header of another group and its whole group moves there.
+
 ## [0.4.11] - 2026-12-10
 
 No changes in the program. This release exists so that an installed 0.4.10 has a newer release to find, which is the first run of the update notice outside of a test.
