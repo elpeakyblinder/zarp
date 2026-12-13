@@ -2,6 +2,14 @@
 
 All notable changes to **Zarp** are documented in this file.
 
+## [0.4.13] - 2026-12-13
+
+### Added
+- **Three dark themes**: Obsidian (the default), Terracotta (warm, with the Claude accent) and Midnight (blue-black). `Ctrl + Shift + Y` (`Cmd + Y` on macOS) or the theme chip at the right of the status bar switches to the next one. The sidebar, the status bar and every open terminal change at once, and the choice is saved in `workspace.json`.
+
+### Changed
+- **Only Claude Code marks a tab working, done or unread.** A command that starts or ends no longer sets a state, a dot or an OS notification: before, a dev server showed as working for hours. Bells, desktop notifications and progress reports of other programs are ignored.
+
 ## [0.4.12] - 2026-12-10
 
 ### Fixed
