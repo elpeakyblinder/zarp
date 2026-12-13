@@ -1061,7 +1061,8 @@ pub const Session = struct {
 
     fn onBell(handler: *ghostty_vt.TerminalStream.Handler) void {
         const self = fromHandler(handler);
-        self.unread = true;
+        // Only Claude Code marks the tab unread.
+        if (self.is_claude) self.unread = true;
     }
 
     fn onDesktopNotification(
@@ -1093,6 +1094,9 @@ pub const Session = struct {
             return;
         }
 
+        // Only Claude Code shows a state, a dot or an OS notification. Another program that
+        // asks for one is ignored.
+        if (!self.is_claude) return;
         if (raw.len > 0) {
             self.setNotification(raw);
         }
@@ -1143,6 +1147,8 @@ pub const Session = struct {
         report: ghostty_vt.osc.Command.ProgressReport,
     ) void {
         const self = fromHandler(handler);
+        // Only Claude Code shows a state in the tab: a build that reports progress does not.
+        if (!self.is_claude) return;
         switch (report.state) {
             .set, .indeterminate => self.status = .running,
             .remove => {
@@ -1207,6 +1213,8 @@ pub const Session = struct {
         if (report.readOption(.app)) |app| {
             if (containsIgnoreCase(app, "claude")) self.is_claude = true;
         }
+        // Only Claude Code shows a state in the tab. Reports of other programs are dropped.
+        if (!self.is_claude) return;
         if (report.readOption(.msg)) |msg| {
             self.setNotification(msg);
         } else if (report.readOption(.title)) |title| {
@@ -1251,7 +1259,10 @@ pub const Session = struct {
             },
             .output_start => {
                 self.at_prompt = false;
-                self.status = .running;
+                // A command that starts is not "working": a dev server or Claude Code waiting
+                // at its prompt runs for hours. Only Claude Code says it works (OSC 7501 or
+                // OSC 9;4). A new command clears the state of the last one.
+                self.status = .idle;
                 self.cmd_start_ms = now;
                 const raw_src = if (sp.command.len > 0)
                     sp.command
@@ -1307,22 +1318,9 @@ pub const Session = struct {
                     last.duration_ms = dur;
                     last.finished = true;
                 }
-                if (dur >= 1500 or (sp.exit_code != null and sp.exit_code.? != 0)) {
-                    self.status = .done;
-                    self.unread = true;
-                    if (dur >= 15_000) {
-                        var msg_buf: [96]u8 = undefined;
-                        const secs = dur / 1000;
-                        const code = sp.exit_code orelse 0;
-                        const msg = if (code == 0)
-                            std.fmt.bufPrint(&msg_buf, "Command finished ({d}s)", .{secs}) catch "Command finished"
-                        else
-                            std.fmt.bufPrint(&msg_buf, "Command exited {d} ({d}s)", .{ code, secs }) catch "Command exited";
-                        self.queueOsNotify(msg);
-                    }
-                } else {
-                    self.status = .idle;
-                }
+                // Only Claude Code shows a state, a dot or an OS notification, and a command
+                // that ends was not Claude at work.
+                self.status = .idle;
             },
             .invalid => {},
         }

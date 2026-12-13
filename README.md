@@ -29,7 +29,7 @@ Zarp keeps the fast sidebar + split-pane UX while staying strictly native, flat,
   - Zero-spawn auto-detection for Python `.venv` / FastAPI / Alembic / Django / Pytest, `package.json` (`pnpm`) scripts, `deno.json` tasks, `build.zig`, Docker Compose, and repo `.zarp-commands`.
   - One-click **Python `.venv` status chip** in the bottom bar + **1-click relaunch (`Ctrl + Shift + R`)** of each pane's last primary command after restarts.
 - **Native background notifications & official Claude mark**:
-  - Official terracotta Claude starburst icon in the sidebar & tooltip for Claude Code sessions, plus native OS desktop notifications (Windows Notification Center / macOS Notification Center + taskbar/Dock flash) when background Claude sessions or long builds finish.
+  - Official terracotta Claude starburst icon in the sidebar & tooltip for Claude Code sessions, plus native OS desktop notifications (Windows Notification Center / macOS Notification Center + taskbar/Dock flash) when background Claude sessions finish.
 - **Warp-style autocomplete + per-project history**:
   - Automatically persists commands per project in `history.tsv` and seeds on first launch from PowerShell (`ConsoleHost_history.txt`) or Zsh (`~/.zsh_history`).
   - **Context-aware `↑` / `↓`**: every new pane preloads recent commands from its folder and filters by prefix.
