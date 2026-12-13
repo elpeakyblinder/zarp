@@ -28,6 +28,7 @@ Zarp keeps the fast sidebar + split-pane UX while staying strictly native, flat,
   - Pin long project commands (e.g. `api :: uvicorn app.main:app --reload --port 8000`) per repository so they survive restarts, sync cleanly across Windows & macOS by project name, and rank **first** in live inline autocomplete (matching either command prefix or alias).
   - Zero-spawn auto-detection for Python `.venv` / FastAPI / Alembic / Django / Pytest, `package.json` (`pnpm`) scripts, `deno.json` tasks, `build.zig`, Docker Compose, and repo `.zarp-commands`.
   - One-click **Python `.venv` status chip** in the bottom bar + **1-click relaunch (`Ctrl + Shift + R`)** of each pane's last primary command after restarts.
+- **Three dark themes**: Obsidian (the default), Terracotta (warm, with the Claude accent) and Midnight (blue-black). `Ctrl + Shift + Y` or the theme chip at the right of the status bar switches to the next one: the sidebar, the status bar and every open terminal change at once, and the choice is saved in `workspace.json`.
 - **Native background notifications & official Claude mark**:
   - Official terracotta Claude starburst icon in the sidebar & tooltip for Claude Code sessions, plus native OS desktop notifications (Windows Notification Center / macOS Notification Center + taskbar/Dock flash) when background Claude sessions finish.
 - **Warp-style autocomplete + per-project history**:
@@ -100,6 +101,7 @@ zig build -Doptimize=ReleaseSafe
 | Prefix / per-project history | `↑` / `↓` at prompt (`Tab` menu) | `↑` / `↓` at prompt |
 | Search tabs | `Ctrl + Shift + F` / `Ctrl + K` | `Cmd + K` |
 | Toggle sidebar | `Ctrl + Shift + B` | `Cmd + B` |
+| Next theme | `Ctrl + Shift + Y` or status bar chip | `Cmd + Y` or chip |
 | Rename tab | `F2` or double-click | `F2` or double-click |
 | Edit tab tag / label | `F3` or `#` on hover | `F3` or `#` |
 | Pick color (group or tab) | Click color square or right-click tab | Same |

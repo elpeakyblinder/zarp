@@ -599,6 +599,15 @@ pub const Workspace = struct {
         return sess;
     }
 
+    /// Switches every surface and every open terminal to the next theme, and saves the choice.
+    pub fn cycleTheme(self: *Workspace) void {
+        config.setTheme(config.theme_id.next());
+        for (self.tabs.items) |tab| {
+            for (tab.panes.items) |p| p.applyTheme();
+        }
+        self.saveStateAtomic();
+    }
+
     pub fn focusPaneIndex(self: *Workspace, idx: usize) void {
         const tab = self.activeTab() orelse return;
         if (idx < tab.panes.items.len) {
@@ -1220,6 +1229,7 @@ pub const Workspace = struct {
         version: u32 = 1,
         sidebar_visible: bool = true,
         term_font_size: f32 = 14.0,
+        theme: []const u8 = "",
         active_tab_index: usize = 0,
         groups: []SavedGroupV2 = &.{},
         tabs: []SavedTabV2 = &.{},
@@ -1242,8 +1252,8 @@ pub const Workspace = struct {
 
         const header = std.fmt.allocPrint(
             self.gpa,
-            "{{\n  \"version\": 2,\n  \"sidebar_visible\": {s},\n  \"term_font_size\": {d:.1},\n  \"active_tab_index\": {d},\n  \"groups\": [\n",
-            .{ if (self.cfg.sidebar_visible) "true" else "false", self.cfg.term_font_size, active_idx },
+            "{{\n  \"version\": 2,\n  \"sidebar_visible\": {s},\n  \"term_font_size\": {d:.1},\n  \"theme\": \"{s}\",\n  \"active_tab_index\": {d},\n  \"groups\": [\n",
+            .{ if (self.cfg.sidebar_visible) "true" else "false", self.cfg.term_font_size, @tagName(config.theme_id), active_idx },
         ) catch return;
         defer self.gpa.free(header);
         out.appendSlice(self.gpa, header) catch return;
@@ -1365,6 +1375,8 @@ pub const Workspace = struct {
             const sv = parsed.value;
             self.cfg.sidebar_visible = sv.sidebar_visible;
             self.cfg.term_font_size = std.math.clamp(sv.term_font_size, 10.0, 28.0);
+            // Before any session exists: each new terminal takes the theme's colors.
+            config.setTheme(.fromString(sv.theme));
 
             // Restore explicit v2 groups first preserving exact order, colors & collapsed state
             var group_id_map = std.AutoHashMapUnmanaged(u32, u32).empty;

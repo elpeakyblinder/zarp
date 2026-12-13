@@ -1223,6 +1223,11 @@ fn handleEvent(
                 ws.saveStateAtomic();
                 return true;
             }
+            // Ctrl+Shift+Y / Cmd+Y: Next theme
+            if (app_mod and key == sdl.SDLK_Y) {
+                ws.cycleTheme();
+                return true;
+            }
             // F2: Rename active tab
             if (key == sdl.SDLK_F2) {
                 if (ws.activeTab()) |tab| startEdit(ws, tab, .rename_tab, io);
@@ -1571,6 +1576,10 @@ fn handleEvent(
                     },
                     .status_update_btn => {
                         if (btn == sdl.SDL_BUTTON_LEFT) onUpdateChipClick(io);
+                        return true;
+                    },
+                    .status_theme_btn => {
+                        if (btn == sdl.SDL_BUTTON_LEFT) ws.cycleTheme();
                         return true;
                     },
                     .hist_scope_toggle => {

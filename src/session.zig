@@ -160,21 +160,9 @@ pub const Session = struct {
         const self = try gpa.create(Session);
         errdefer gpa.destroy(self);
 
-        // Build Ghostty terminal with Warp-inspired palette & strict scrollback memory budget
+        // Build Ghostty terminal with the theme's palette & strict scrollback memory budget
         var vt_colors: ghostty_vt.Terminal.Colors = .default;
-        vt_colors.background = .init(.{
-            .r = config.Theme.term_bg.r,
-            .g = config.Theme.term_bg.g,
-            .b = config.Theme.term_bg.b,
-        });
-        vt_colors.foreground = .init(.{
-            .r = config.Theme.text_primary.r,
-            .g = config.Theme.text_primary.g,
-            .b = config.Theme.text_primary.b,
-        });
-        for (config.Theme.ansi_palette, 0..) |col, i| {
-            vt_colors.palette.set(@intCast(i), .{ .r = col.r, .g = col.g, .b = col.b });
-        }
+        setThemeColors(&vt_colors);
 
         const term = try ghostty_vt.Terminal.init(io, gpa, .{
             .cols = @max(@as(u16, 10), opts.cols),
@@ -341,6 +329,27 @@ pub const Session = struct {
         if (self.wakeup_fn) |wake| {
             wake(self.id, false);
         }
+    }
+
+    /// Writes the default colors of the theme in use. A color that a program set (OSC 10/11)
+    /// stays until the program resets it.
+    fn setThemeColors(colors: *ghostty_vt.Terminal.Colors) void {
+        const t = &config.theme;
+        colors.background.default = .{ .r = t.term_bg.r, .g = t.term_bg.g, .b = t.term_bg.b };
+        colors.foreground.default = .{ .r = t.text_primary.r, .g = t.text_primary.g, .b = t.text_primary.b };
+        for (t.ansi_palette, 0..) |col, i| {
+            colors.palette.set(@intCast(i), .{ .r = col.r, .g = col.g, .b = col.b });
+        }
+    }
+
+    /// Repaints the terminal in the theme in use. Call on the UI thread after `config.setTheme`.
+    pub fn applyTheme(self: *Session) void {
+        self.mutex.lockUncancelable(self.io);
+        setThemeColors(&self.terminal.colors);
+        // The renderer copies the palette only when the terminal says it changed.
+        self.terminal.flags.dirty.palette = true;
+        self.mutex.unlock(self.io);
+        self.dirty.store(true, .release);
     }
 
     fn checkClaudeHeuristics(self: *Session, chunk: []const u8) void {

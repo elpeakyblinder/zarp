@@ -662,3 +662,52 @@ test "only the updater's own packages of an installed version are removed" {
     try std.testing.expect(!updater.isStalePackage("Zarp-macos-arm64-v0.4.9.dmg", asset, current));
     try std.testing.expect(!updater.isStalePackage("report-v0.4.9.zip", asset, current));
 }
+
+fn relativeLuminance(c: config.RGBA) f64 {
+    const ch = [3]u8{ c.r, c.g, c.b };
+    const w = [3]f64{ 0.2126, 0.7152, 0.0722 };
+    var l: f64 = 0;
+    for (ch, w) |v, k| {
+        const x = @as(f64, @floatFromInt(v)) / 255.0;
+        l += k * (if (x <= 0.03928) x / 12.92 else std.math.pow(f64, (x + 0.055) / 1.055, 2.4));
+    }
+    return l;
+}
+
+fn contrastRatio(a: config.RGBA, b: config.RGBA) f64 {
+    const la = relativeLuminance(a);
+    const lb = relativeLuminance(b);
+    return (@max(la, lb) + 0.05) / (@min(la, lb) + 0.05);
+}
+
+test "themes cycle in order and an unknown or missing name gives Obsidian" {
+    try std.testing.expectEqual(config.ThemeId.terracotta, config.ThemeId.obsidian.next());
+    try std.testing.expectEqual(config.ThemeId.midnight, config.ThemeId.terracotta.next());
+    try std.testing.expectEqual(config.ThemeId.obsidian, config.ThemeId.midnight.next());
+    try std.testing.expectEqual(config.ThemeId.terracotta, config.ThemeId.fromString("terracotta"));
+    try std.testing.expectEqual(config.ThemeId.obsidian, config.ThemeId.fromString("light"));
+    try std.testing.expectEqual(config.ThemeId.obsidian, config.ThemeId.fromString(""));
+}
+
+test "a theme switch changes the surfaces and the color of groups without their own" {
+    defer config.setTheme(.obsidian);
+    config.setTheme(.terracotta);
+    const want = config.ThemeId.terracotta.colors();
+    try std.testing.expectEqual(want.app_bg, config.theme.app_bg);
+    try std.testing.expectEqual(want.neutral.row_bg, config.GroupColor.neutral.palette().row_bg);
+    // A group with its own color keeps it in every theme.
+    const crimson = config.GroupColor.crimson.palette().row_bg;
+    config.setTheme(.midnight);
+    try std.testing.expectEqual(crimson, config.GroupColor.crimson.palette().row_bg);
+}
+
+test "text in every theme is readable on the window and on a tab row" {
+    for (std.enums.values(config.ThemeId)) |id| {
+        const t = id.colors();
+        for ([_]config.RGBA{ t.app_bg, t.sidebar_bg, t.neutral.row_bg }) |bg| {
+            try std.testing.expect(contrastRatio(t.text_primary, bg) >= 7.0);
+            try std.testing.expect(contrastRatio(t.text_secondary, bg) >= 4.5);
+            try std.testing.expect(contrastRatio(t.text_muted, bg) >= 3.0);
+        }
+    }
+}

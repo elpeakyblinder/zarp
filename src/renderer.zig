@@ -66,6 +66,7 @@ pub const HitKind = enum {
     status_venv_btn,
     status_relaunch_btn,
     status_update_btn,
+    status_theme_btn,
 };
 
 pub const HitRegion = struct {
@@ -391,7 +392,7 @@ pub const Renderer = struct {
         self.hits.clearRetainingCapacity();
         self.hover_hint = "";
 
-        self.setDrawColor(config.Theme.app_bg);
+        self.setDrawColor(config.theme.app_bg);
         _ = sdl.SDL_RenderClear(self.sdl_renderer);
 
         // 1. Multi-pane Terminal Viewport (pure, clean raw terminal output!)
@@ -407,9 +408,9 @@ pub const Renderer = struct {
             const s = m.dpi_scale;
             const btn = Rect{ .x = 6 * s, .y = 6 * s, .w = 22 * s, .h = 22 * s };
             const hovered = btn.contains(mouse_x, mouse_y);
-            self.fillRect(btn, if (hovered) config.Theme.hairline_strong else config.Theme.sidebar_bg);
-            self.drawBorder1px(btn, config.Theme.hairline);
-            self.drawTextCentered(">", btn, @intFromFloat(@round(12 * s)), true, config.Theme.text_secondary);
+            self.fillRect(btn, if (hovered) config.theme.hairline_strong else config.theme.sidebar_bg);
+            self.drawBorder1px(btn, config.theme.hairline);
+            self.drawTextCentered(">", btn, @intFromFloat(@round(12 * s)), true, config.theme.text_secondary);
             self.pushHit(btn, .expand_sidebar_btn, 0, 0);
         }
 
@@ -471,7 +472,7 @@ pub const Renderer = struct {
         mouse_y: f32,
         now_ms: i64,
     ) void {
-        self.fillRect(m.term_rect, config.Theme.term_bg);
+        self.fillRect(m.term_rect, config.theme.term_bg);
 
         const tab = ws.activeTab() orelse return;
         const s = m.dpi_scale;
@@ -487,10 +488,10 @@ pub const Renderer = struct {
             if (count > 1) {
                 const hdr_h = @round(22.0 * s);
                 const hdr = Rect{ .x = pl.rect.x, .y = pl.rect.y, .w = pl.rect.w, .h = hdr_h };
-                self.fillRect(hdr, config.Theme.statusbar_bg);
-                self.fillRect(.{ .x = hdr.x, .y = hdr.y + hdr.h - 1, .w = hdr.w, .h = 1 }, config.Theme.hairline);
+                self.fillRect(hdr, config.theme.statusbar_bg);
+                self.fillRect(.{ .x = hdr.x, .y = hdr.y + hdr.h - 1, .w = hdr.w, .h = 1 }, config.theme.hairline);
                 if (is_focused) {
-                    self.fillRect(.{ .x = hdr.x, .y = hdr.y, .w = hdr.w, .h = @max(2.0, @round(2.0 * s)) }, config.Theme.pane_focus_bar);
+                    self.fillRect(.{ .x = hdr.x, .y = hdr.y, .w = hdr.w, .h = @max(2.0, @round(2.0 * s)) }, config.theme.pane_focus_bar);
                 }
 
                 const xs_px: u16 = @intFromFloat(@round((ws.cfg.ui_font_size - 2.5) * s));
@@ -510,7 +511,7 @@ pub const Renderer = struct {
                     close_r,
                     xs_px,
                     true,
-                    if (hov) config.Theme.text_primary else if (is_focused) config.Theme.text_secondary else config.Theme.text_muted,
+                    if (hov) config.theme.text_primary else if (is_focused) config.theme.text_secondary else config.theme.text_muted,
                 );
                 self.pushHit(close_r, .pane_close, tab.id, @intCast(pi));
 
@@ -534,7 +535,7 @@ pub const Renderer = struct {
                     @max(24.0, close_r.x - (hdr.x + 12 * s)),
                     xs_px,
                     is_focused,
-                    if (is_focused) config.Theme.text_secondary else config.Theme.text_muted,
+                    if (is_focused) config.theme.text_secondary else config.theme.text_muted,
                 );
             }
         }
@@ -544,7 +545,7 @@ pub const Renderer = struct {
             for (0..count - 1) |di| {
                 const hit_r = m.dividers[di];
                 const hov = hit_r.contains(mouse_x, mouse_y);
-                const line_col = if (hov) config.Theme.pane_focus_bar else config.Theme.pane_divider;
+                const line_col = if (hov) config.theme.pane_focus_bar else config.theme.pane_divider;
                 if (tab.split_dir == .horizontal) {
                     const cx = @floor(hit_r.x + hit_r.w * 0.5);
                     self.fillRect(.{ .x = cx, .y = 0, .w = @max(1.0, @round(1.0 * s)), .h = m.term_rect.h }, line_col);
@@ -673,7 +674,7 @@ pub const Renderer = struct {
                         .y = row_y,
                         .w = @as(f32, @floatFromInt(sx1 - sx0)) * m.cell_w + 0.5,
                         .h = m.cell_h + 0.5,
-                    }, config.Theme.selection_bg);
+                    }, config.theme.selection_bg);
                 }
             }
 
@@ -741,7 +742,7 @@ pub const Renderer = struct {
                     const ux = pl.grid_rect.x + @as(f32, @floatFromInt(c0)) * m.cell_w;
                     const uy = pl.grid_rect.y + @as(f32, @floatFromInt(ry)) * m.cell_h + baseline_off;
                     const uw = @as(f32, @floatFromInt(c1 - c0 + 1)) * m.cell_w;
-                    self.fillRect(.{ .x = ux, .y = uy, .w = uw, .h = ul_h }, config.Theme.pane_focus_bar);
+                    self.fillRect(.{ .x = ux, .y = uy, .w = uw, .h = ul_h }, config.theme.pane_focus_bar);
                 }
             }
         }
@@ -756,7 +757,7 @@ pub const Renderer = struct {
             if (cursor.viewport) |vp| {
                 const cx = pl.grid_rect.x + @as(f32, @floatFromInt(vp.x)) * m.cell_w;
                 const cy = pl.grid_rect.y + @as(f32, @floatFromInt(vp.y)) * m.cell_h;
-                const cur_col = if (slot.state.colors.cursor) |c| rgbToRgba(c) else config.Theme.cursor_bg;
+                const cur_col = if (slot.state.colors.cursor) |c| rgbToRgba(c) else config.theme.cursor_bg;
                 if (!is_focused) {
                     self.drawBorder1px(.{ .x = cx, .y = cy, .w = m.cell_w, .h = m.cell_h }, cur_col.withAlpha(90));
                 } else {
@@ -1001,8 +1002,8 @@ pub const Renderer = struct {
         const sb = m.sidebar_rect;
         const pad = 8.0 * s;
 
-        self.fillRect(sb, config.Theme.sidebar_bg);
-        self.fillRect(.{ .x = sb.x + sb.w - 1, .y = sb.y, .w = 1, .h = sb.h }, config.Theme.hairline);
+        self.fillRect(sb, config.theme.sidebar_bg);
+        self.fillRect(.{ .x = sb.x + sb.w - 1, .y = sb.y, .w = 1, .h = sb.h }, config.theme.hairline);
 
         const ui_px: u16 = @intFromFloat(@round(ws.cfg.ui_font_size * s));
         const sm_px: u16 = @intFromFloat(@round((ws.cfg.ui_font_size - 1.5) * s));
@@ -1010,7 +1011,7 @@ pub const Renderer = struct {
 
         // ---- Flat Linear Top Bar (no bulky bordered pills!) ----
         const top_h = 34.0 * s;
-        self.fillRect(.{ .x = 0, .y = top_h - 1, .w = sb.w - 1, .h = 1 }, config.Theme.hairline);
+        self.fillRect(.{ .x = 0, .y = top_h - 1, .w = sb.w - 1, .h = 1 }, config.theme.hairline);
 
         const btn_sz = 24.0 * s;
         const btn_y = (top_h - btn_sz) * 0.5;
@@ -1019,43 +1020,43 @@ pub const Renderer = struct {
         const search_rect = Rect{ .x = pad, .y = 3 * s, .w = @max(60.0, new_btn_rect.x - 6 * s - pad), .h = top_h - 6 * s };
 
         if (ws.search_focused) {
-            self.fillRect(.{ .x = search_rect.x, .y = top_h - 2 * s, .w = search_rect.w, .h = 2 * s }, config.Theme.pane_focus_bar);
+            self.fillRect(.{ .x = search_rect.x, .y = top_h - 2 * s, .w = search_rect.w, .h = 2 * s }, config.theme.pane_focus_bar);
         }
         self.pushHit(search_rect, .search_box, 0, 0);
 
         const q = ws.searchSlice();
         const search_text_y = search_rect.y + (search_rect.h - @as(f32, @floatFromInt(sm_px))) * 0.5 - 1;
         if (q.len == 0) {
-            self.drawTextTruncated("Search tabs...", search_rect.x + 4 * s, search_text_y, search_rect.w - 8 * s, sm_px, false, config.Theme.text_muted);
+            self.drawTextTruncated("Search tabs...", search_rect.x + 4 * s, search_text_y, search_rect.w - 8 * s, sm_px, false, config.theme.text_muted);
         } else {
-            self.drawTextTruncated(q, search_rect.x + 4 * s, search_text_y, search_rect.w - 22 * s, sm_px, false, config.Theme.text_primary);
+            self.drawTextTruncated(q, search_rect.x + 4 * s, search_text_y, search_rect.w - 22 * s, sm_px, false, config.theme.text_primary);
             const clear_r = Rect{ .x = search_rect.x + search_rect.w - 18 * s, .y = search_rect.y + 4 * s, .w = 16 * s, .h = search_rect.h - 8 * s };
-            self.drawTextCentered("x", clear_r, xs_px, true, config.Theme.text_secondary);
+            self.drawTextCentered("x", clear_r, xs_px, true, config.theme.text_secondary);
             self.pushHit(clear_r, .search_clear, 0, 0);
         }
 
         if (ws.search_focused and @mod(@divTrunc(now_ms, 500), 2) == 0) {
             const tw = self.atlas.measureTextWidth(q, sm_px, false);
             const cx = @min(search_rect.x + 4 * s + tw + 1, search_rect.x + search_rect.w - 18 * s);
-            self.fillRect(.{ .x = cx, .y = search_rect.y + 5 * s, .w = @max(1.5, 1.5 * s), .h = search_rect.h - 10 * s }, config.Theme.text_primary);
+            self.fillRect(.{ .x = cx, .y = search_rect.y + 5 * s, .w = @max(1.5, 1.5 * s), .h = search_rect.h - 10 * s }, config.theme.text_primary);
         }
 
         const new_hov = new_btn_rect.contains(mouse_x, mouse_y);
         if (new_hov) {
-            self.drawRoundedRect(new_btn_rect, 3 * s, config.Theme.hairline_strong);
+            self.drawRoundedRect(new_btn_rect, 3 * s, config.theme.hairline_strong);
             self.hover_hint = "New group (Ctrl+Shift+T)";
             self.hover_hint_y = new_btn_rect.y;
         }
-        self.drawTextCentered("+", new_btn_rect, ui_px + 2, true, if (new_hov) config.Theme.text_primary else config.Theme.text_secondary);
+        self.drawTextCentered("+", new_btn_rect, ui_px + 2, true, if (new_hov) config.theme.text_primary else config.theme.text_secondary);
         self.pushHit(new_btn_rect, .new_tab_btn, 0, 0);
 
         const col_hov = collapse_rect.contains(mouse_x, mouse_y);
         if (col_hov) {
-            self.drawRoundedRect(collapse_rect, 3 * s, config.Theme.hairline_strong);
+            self.drawRoundedRect(collapse_rect, 3 * s, config.theme.hairline_strong);
             self.hover_hint = "Hide sidebar (Ctrl+Shift+B)";
             self.hover_hint_y = collapse_rect.y;
         }
-        self.drawTextCentered("<", collapse_rect, sm_px, true, if (col_hov) config.Theme.text_primary else config.Theme.text_muted);
+        self.drawTextCentered("<", collapse_rect, sm_px, true, if (col_hov) config.theme.text_primary else config.theme.text_muted);
         self.pushHit(collapse_rect, .collapse_sidebar_btn, 0, 0);
 
         // ---- Scrollable Linear Project Groups & High-Density Tab Rows ----
@@ -1113,15 +1114,15 @@ pub const Renderer = struct {
             const grp_plus = Rect{ .x = hdr_rect.x + hdr_rect.w - 16 * s, .y = hdr_rect.y + 2 * s, .w = 16 * s, .h = 16 * s };
             const grp_plus_hov = list_clip.contains(mouse_x, mouse_y) and grp_plus.contains(mouse_x, mouse_y);
             if (grp_plus_hov) {
-                self.drawRoundedRect(grp_plus, 2 * s, config.Theme.hairline_strong);
+                self.drawRoundedRect(grp_plus, 2 * s, config.theme.hairline_strong);
                 self.hover_hint = "New tab in this group";
                 self.hover_hint_y = grp_plus.y;
             }
-            self.drawTextCentered("+", grp_plus, sm_px, true, if (grp_plus_hov) config.Theme.text_primary else config.Theme.text_muted);
+            self.drawTextCentered("+", grp_plus, sm_px, true, if (grp_plus_hov) config.theme.text_primary else config.theme.text_muted);
 
             const label_x = sw_r.x + sw_r.w + 6 * s;
             const label_w = @max(20.0, grp_plus.x - label_x - 4 * s);
-            self.drawPathTruncated(short_path, label_x, hdr_rect.y + 3 * s, label_w, xs_px, config.Theme.text_path);
+            self.drawPathTruncated(short_path, label_x, hdr_rect.y + 3 * s, label_w, xs_px, config.theme.text_path);
             self.pushClippedHit(.{ .x = label_x, .y = hdr_rect.y, .w = label_w, .h = hdr_h }, list_clip, .group_header, group.id, 0);
             self.pushClippedHit(grp_plus, list_clip, .group_new_tab, group.id, 0);
 
@@ -1141,7 +1142,7 @@ pub const Renderer = struct {
             var row_y = cur_y;
             var visible_idx: usize = 0;
             var active_row_border_rect: ?Rect = null;
-            var active_row_border_col: config.RGBA = config.Theme.hairline_strong;
+            var active_row_border_col: config.RGBA = config.theme.hairline_strong;
             for (ws.tabs.items) |tab| {
                 if (tab.group_id != group.id or !ws.matchesSearch(tab)) continue;
 
@@ -1230,11 +1231,11 @@ pub const Renderer = struct {
                         };
                         _ = sdl.SDL_RenderTexture(self.sdl_renderer, ct, null, &dst);
                     } else {
-                        self.drawTextCentered("*", icon_rect, ui_px, true, config.Theme.claude_accent);
+                        self.drawTextCentered("*", icon_rect, ui_px, true, config.theme.claude_accent);
                     }
                 } else {
-                    self.drawRoundedRect(icon_rect, 3 * s, config.Theme.app_bg.withAlpha(170));
-                    self.drawTextCentered(">_", icon_rect, xs_px, true, config.Theme.text_secondary);
+                    self.drawRoundedRect(icon_rect, 3 * s, config.theme.app_bg.withAlpha(170));
+                    self.drawTextCentered(">_", icon_rect, xs_px, true, config.theme.text_secondary);
                 }
 
                 self.drawStatusBadge(icon_rect, status, row_bg, s, now_ms);
@@ -1260,14 +1261,14 @@ pub const Renderer = struct {
                 const tag_txt = tab.tagSlice();
                 if (ws.edit_tab_id == tab.id and ws.edit_mode == .edit_tag) {
                     const er = Rect{ .x = text_x - 2 * s, .y = row_rect.y + 3 * s, .w = line1_w + 4 * s, .h = 17 * s };
-                    self.fillRect(er, config.Theme.app_bg);
-                    self.drawBorder1px(er, config.Theme.pane_focus_bar);
+                    self.fillRect(er, config.theme.app_bg);
+                    self.drawBorder1px(er, config.theme.pane_focus_bar);
                     self.drawEditField(ws, "#", text_x + 1 * s, row_rect.y + 5 * s, line1_w, xs_px, true, tpal.accent, s);
                 } else if (ws.edit_tab_id == tab.id and ws.edit_mode == .rename_tab) {
                     const er = Rect{ .x = text_x - 2 * s, .y = row_rect.y + 3 * s, .w = line1_w + 4 * s, .h = 17 * s };
-                    self.fillRect(er, config.Theme.app_bg);
-                    self.drawBorder1px(er, config.Theme.pane_focus_bar);
-                    self.drawEditField(ws, "", text_x + 1 * s, row_rect.y + 5 * s, line1_w, sm_px, false, config.Theme.text_primary, s);
+                    self.fillRect(er, config.theme.app_bg);
+                    self.drawBorder1px(er, config.theme.pane_focus_bar);
+                    self.drawEditField(ws, "", text_x + 1 * s, row_rect.y + 5 * s, line1_w, sm_px, false, config.theme.text_primary, s);
                 } else {
                     if (tag_txt.len > 0 and !is_hovered) {
                         const tw = @min(62 * s, self.atlas.measureTextWidth(tag_txt, xs_px, true) + 8 * s);
@@ -1283,7 +1284,7 @@ pub const Renderer = struct {
                         line1_w,
                         sm_px,
                         is_active,
-                        if (is_active) config.Theme.text_primary else config.Theme.text_secondary,
+                        if (is_active) config.theme.text_primary else config.theme.text_secondary,
                     );
                 }
 
@@ -1306,34 +1307,34 @@ pub const Renderer = struct {
                     if (rest_w > 28 * s) {
                         var br_line: [110]u8 = undefined;
                         const br_str = std.fmt.bufPrint(&br_line, "\xee\x82\xa0 {s}", .{branch_buf[0..branch_len]}) catch branch_buf[0..branch_len];
-                        self.drawTextTruncated(br_str, line2_x, line2_y, rest_w, xs_px, false, config.Theme.text_muted);
+                        self.drawTextTruncated(br_str, line2_x, line2_y, rest_w, xs_px, false, config.theme.text_muted);
                     }
                 } else if (status_word == null) {
                     const status_hint = if (status == .exited) "exited" else if (tab.panes.items.len > 1) "split" else "shell";
-                    self.drawTextTruncated(status_hint, text_x, line2_y, line2_w, xs_px, false, config.Theme.text_muted);
+                    self.drawTextTruncated(status_hint, text_x, line2_y, line2_w, xs_px, false, config.theme.text_muted);
                 }
 
                 self.pushClippedHit(row_rect, list_clip, .tab_row, tab.id, group.id);
 
                 if (is_hovered and ws.dragging_tab_id == 0) {
                     const tag_hov = tag_btn_rect.contains(mouse_x, mouse_y);
-                    if (tag_hov) self.fillRect(tag_btn_rect, config.Theme.hairline_strong);
-                    self.drawTextCentered("#", tag_btn_rect, xs_px, true, if (tag_hov) config.Theme.text_primary else config.Theme.text_muted);
+                    if (tag_hov) self.fillRect(tag_btn_rect, config.theme.hairline_strong);
+                    self.drawTextCentered("#", tag_btn_rect, xs_px, true, if (tag_hov) config.theme.text_primary else config.theme.text_muted);
                     self.pushClippedHit(tag_btn_rect, list_clip, .tab_tag_btn, tab.id, 0);
 
                     const col_hov_btn = col_btn_rect.contains(mouse_x, mouse_y);
-                    if (col_hov_btn) self.fillRect(col_btn_rect, config.Theme.hairline_strong);
+                    if (col_hov_btn) self.fillRect(col_btn_rect, config.theme.hairline_strong);
                     const mini_sw = Rect{ .x = col_btn_rect.x + 4 * s, .y = col_btn_rect.y + 4 * s, .w = 7 * s, .h = 7 * s };
                     self.fillRect(mini_sw, tpal.accent);
                     self.pushClippedHit(col_btn_rect, list_clip, .tab_color_btn, tab.id, 0);
 
                     const x_hov = close_rect.contains(mouse_x, mouse_y);
-                    if (x_hov) self.fillRect(close_rect, config.Theme.hairline_strong);
-                    self.drawTextCentered("x", close_rect, xs_px, true, if (x_hov) config.Theme.text_primary else config.Theme.text_muted);
+                    if (x_hov) self.fillRect(close_rect, config.theme.hairline_strong);
+                    self.drawTextCentered("x", close_rect, xs_px, true, if (x_hov) config.theme.text_primary else config.theme.text_muted);
                     self.pushClippedHit(close_rect, list_clip, .tab_close, tab.id, 0);
                 } else if (unread) {
                     const dot = Rect{ .x = row_rect.x + row_rect.w - 10 * s, .y = row_rect.y + (row_h - 6 * s) * 0.5, .w = 6 * s, .h = 6 * s };
-                    self.drawCircle(dot, config.Theme.unread_dot);
+                    self.drawCircle(dot, config.theme.unread_dot);
                 }
 
                 row_y += row_h;
@@ -1349,7 +1350,7 @@ pub const Renderer = struct {
         }
 
         if (drop_indicator_y) |iy| {
-            self.fillRect(.{ .x = pad, .y = iy - 1.0 * s, .w = inner_w, .h = @max(2.0, @round(2.0 * s)) }, config.Theme.drag_insert_line);
+            self.fillRect(.{ .x = pad, .y = iy - 1.0 * s, .w = inner_w, .h = @max(2.0, @round(2.0 * s)) }, config.theme.drag_insert_line);
         }
 
         self.sidebar_content_h = @max(0.0, (cur_y + ws.sidebar_scroll_y) - list_top);
@@ -1383,7 +1384,7 @@ pub const Renderer = struct {
             const thumb_y = track.y + (track.h - thumb_h) * scroll_ratio;
             const thumb = Rect{ .x = sb.w - 4.5 * s, .y = thumb_y, .w = 3 * s, .h = thumb_h };
             const sb_hov = track.contains(mouse_x, mouse_y);
-            self.fillRect(thumb, if (sb_hov) config.Theme.text_secondary else config.Theme.hairline_strong);
+            self.fillRect(thumb, if (sb_hov) config.theme.text_secondary else config.theme.hairline_strong);
             self.pushHit(track, .sidebar_scrollbar, 0, 0);
         }
 
@@ -1420,8 +1421,8 @@ pub const Renderer = struct {
 
         const box = Rect{ .x = bx, .y = by, .w = box_w, .h = box_h };
         self.fillRect(.{ .x = box.x + 2 * s, .y = box.y + 3 * s, .w = box.w, .h = box.h }, .{ .r = 0, .g = 0, .b = 0, .a = 150 });
-        self.fillRect(box, config.Theme.popover_bg);
-        self.drawBorder1px(box, config.Theme.popover_border);
+        self.fillRect(box, config.theme.popover_bg);
+        self.drawBorder1px(box, config.theme.popover_border);
 
         var ry = box.y + 3 * s;
         for (0..ws.ac_count) |i| {
@@ -1431,24 +1432,24 @@ pub const Renderer = struct {
             const is_hov = rr.contains(mouse_x, mouse_y);
 
             if (is_sel) {
-                self.fillRect(rr, config.GroupColor.cobalt.palette().row_active);
-                self.drawBorder1px(rr, config.GroupColor.cobalt.palette().border_active);
+                self.fillRect(rr, config.theme.pick_bg);
+                self.drawBorder1px(rr, config.theme.pick_border);
             } else if (is_hov) {
-                self.fillRect(rr, config.Theme.hairline);
+                self.fillRect(rr, config.theme.hairline);
             }
 
             var text_max_w = rr.w - 16 * s;
             if (ws.ac_is_pinned[i]) {
                 const bw = 34.0 * s;
                 const br = Rect{ .x = rr.x + rr.w - bw - 6 * s, .y = rr.y + 4 * s, .w = bw, .h = row_h - 8 * s };
-                self.drawRoundedRect(br, 2 * s, config.Theme.status_wait_bg);
-                self.drawTextCentered("pin", br, xs_px, true, config.Theme.status_wait_fg);
+                self.drawRoundedRect(br, 2 * s, config.theme.status_wait_bg);
+                self.drawTextCentered("pin", br, xs_px, true, config.theme.status_wait_fg);
                 text_max_w = @max(40.0, br.x - (rr.x + 8 * s) - 6 * s);
             } else if (sug.from_same_project) {
                 const bw = 38.0 * s;
                 const br = Rect{ .x = rr.x + rr.w - bw - 6 * s, .y = rr.y + 4 * s, .w = bw, .h = row_h - 8 * s };
-                self.drawRoundedRect(br, 2 * s, config.Theme.status_done_bg);
-                self.drawTextCentered("proj", br, xs_px, true, config.Theme.status_done_fg);
+                self.drawRoundedRect(br, 2 * s, config.theme.status_done_bg);
+                self.drawTextCentered("proj", br, xs_px, true, config.theme.status_done_fg);
                 text_max_w = @max(40.0, br.x - (rr.x + 8 * s) - 6 * s);
             }
 
@@ -1459,14 +1460,14 @@ pub const Renderer = struct {
                 text_max_w,
                 sm_px,
                 is_sel,
-                if (is_sel) config.Theme.text_primary else config.Theme.text_secondary,
+                if (is_sel) config.theme.text_primary else config.theme.text_secondary,
             );
             self.pushHit(rr, .ac_item, i, 0);
             ry += row_h;
         }
 
         // Crisp footer hint strip
-        self.fillRect(.{ .x = box.x + 1, .y = ry + 1, .w = box.w - 2, .h = 1 }, config.Theme.hairline);
+        self.fillRect(.{ .x = box.x + 1, .y = ry + 1, .w = box.w - 2, .h = 1 }, config.theme.hairline);
         self.drawTextTruncated(
             "Tab/Right accept  |  Alt+Up/Down pick  |  Ctrl+R history  |  Esc hide",
             box.x + 8 * s,
@@ -1474,7 +1475,7 @@ pub const Renderer = struct {
             box.w - 16 * s,
             xs_px,
             false,
-            config.Theme.text_muted,
+            config.theme.text_muted,
         );
     }
 
@@ -1503,8 +1504,8 @@ pub const Renderer = struct {
         self.hist_palette_rect = box;
 
         self.fillRect(.{ .x = box.x + 3 * s, .y = box.y + 5 * s, .w = box.w, .h = box.h }, .{ .r = 0, .g = 0, .b = 0, .a = 165 });
-        self.fillRect(box, config.Theme.popover_bg);
-        self.drawBorder1px(box, config.Theme.pane_focus_bar);
+        self.fillRect(box, config.theme.popover_bg);
+        self.drawBorder1px(box, config.theme.pane_focus_bar);
 
         // Input header + scope toggle chip ([This project] / [All history])
         const scope_lbl = if (ws.history_project_only) "This project" else "All history";
@@ -1514,14 +1515,14 @@ pub const Renderer = struct {
         self.drawRoundedRect(
             scope_r,
             2 * s,
-            if (ws.history_project_only) config.Theme.status_done_bg else if (scope_hov) config.Theme.hairline_strong else config.Theme.hairline,
+            if (ws.history_project_only) config.theme.status_done_bg else if (scope_hov) config.theme.hairline_strong else config.theme.hairline,
         );
         self.drawTextCentered(
             scope_lbl,
             scope_r,
             xs_px,
             true,
-            if (ws.history_project_only) config.Theme.status_done_fg else config.Theme.text_secondary,
+            if (ws.history_project_only) config.theme.status_done_fg else config.theme.text_secondary,
         );
         self.pushHit(scope_r, .hist_scope_toggle, 0, 0);
 
@@ -1530,23 +1531,23 @@ pub const Renderer = struct {
         const qy = box.y + 10 * s;
         const qw = @max(40.0, scope_r.x - qx - 8 * s);
         if (q.len == 0) {
-            self.drawTextTruncated("Search command history...", qx, qy, qw, sm_px, false, config.Theme.text_muted);
+            self.drawTextTruncated("Search command history...", qx, qy, qw, sm_px, false, config.theme.text_muted);
         } else {
-            self.drawTextTruncated(q, qx, qy, qw, sm_px, false, config.Theme.text_primary);
+            self.drawTextTruncated(q, qx, qy, qw, sm_px, false, config.theme.text_primary);
         }
         if (@mod(@divTrunc(now_ms, 500), 2) == 0) {
             const tw = self.atlas.measureTextWidth(q, sm_px, false);
-            self.fillRect(.{ .x = @min(qx + tw + 1, qx + qw), .y = box.y + 8 * s, .w = @max(1.5, 1.5 * s), .h = 18 * s }, config.Theme.text_primary);
+            self.fillRect(.{ .x = @min(qx + tw + 1, qx + qw), .y = box.y + 8 * s, .w = @max(1.5, 1.5 * s), .h = 18 * s }, config.theme.text_primary);
         }
 
-        self.fillRect(.{ .x = box.x + 1, .y = box.y + head_h, .w = box.w - 2, .h = 1 }, config.Theme.hairline);
+        self.fillRect(.{ .x = box.x + 1, .y = box.y + head_h, .w = box.w - 2, .h = 1 }, config.theme.hairline);
 
         var active_cwd_buf: [512]u8 = undefined;
         const active_cwd = ws.activeCwdCopy(&active_cwd_buf);
 
         var ry = box.y + head_h + 4 * s;
         if (ws.history_count == 0) {
-            self.drawTextTruncated("No matching commands yet — run commands and they'll save automatically.", box.x + 10 * s, ry + 6 * s, box.w - 20 * s, xs_px, false, config.Theme.text_muted);
+            self.drawTextTruncated("No matching commands yet — run commands and they'll save automatically.", box.x + 10 * s, ry + 6 * s, box.w - 20 * s, xs_px, false, config.theme.text_muted);
             ry += row_h;
         } else {
             for (0..ws.history_count) |i| {
@@ -1555,10 +1556,10 @@ pub const Renderer = struct {
                 const is_sel = (i == ws.history_selected_idx);
                 const is_hov = rr.contains(mouse_x, mouse_y);
                 if (is_sel) {
-                    self.fillRect(rr, config.GroupColor.cobalt.palette().row_active);
-                    self.drawBorder1px(rr, config.GroupColor.cobalt.palette().border_active);
+                    self.fillRect(rr, config.theme.pick_bg);
+                    self.drawBorder1px(rr, config.theme.pick_border);
                 } else if (is_hov) {
-                    self.fillRect(rr, config.Theme.hairline);
+                    self.fillRect(rr, config.theme.hairline);
                 }
 
                 // Right-most clickable Pin toggle (`pin` / `+`) to bookmark into this project!
@@ -1567,11 +1568,11 @@ pub const Renderer = struct {
                 const pin_r = Rect{ .x = rr.x + rr.w - pin_w - 6 * s, .y = rr.y + 4 * s, .w = pin_w, .h = row_h - 8 * s };
                 const pin_hov = pin_r.contains(mouse_x, mouse_y);
                 if (is_pinned) {
-                    self.drawRoundedRect(pin_r, 2 * s, config.Theme.status_wait_bg);
-                    self.drawTextCentered("pin", pin_r, xs_px, true, config.Theme.status_wait_fg);
+                    self.drawRoundedRect(pin_r, 2 * s, config.theme.status_wait_bg);
+                    self.drawTextCentered("pin", pin_r, xs_px, true, config.theme.status_wait_fg);
                 } else if (pin_hov or is_hov or is_sel) {
-                    if (pin_hov) self.drawRoundedRect(pin_r, 2 * s, config.Theme.hairline_strong);
-                    self.drawTextCentered("+pin", pin_r, xs_px, false, if (pin_hov) config.Theme.text_primary else config.Theme.text_muted);
+                    if (pin_hov) self.drawRoundedRect(pin_r, 2 * s, config.theme.hairline_strong);
+                    self.drawTextCentered("+pin", pin_r, xs_px, false, if (pin_hov) config.theme.text_primary else config.theme.text_muted);
                 }
 
                 var right_x = pin_r.x - 6 * s;
@@ -1579,14 +1580,14 @@ pub const Renderer = struct {
                     var cb: [16]u8 = undefined;
                     const cs = std.fmt.bufPrint(&cb, "x{d}", .{item.count}) catch "";
                     const cw = self.atlas.measureTextWidth(cs, xs_px, false);
-                    self.drawTextTruncated(cs, right_x - cw, rr.y + 6 * s, cw + 4, xs_px, false, config.Theme.text_muted);
+                    self.drawTextTruncated(cs, right_x - cw, rr.y + 6 * s, cw + 4, xs_px, false, config.theme.text_muted);
                     right_x -= cw + 8 * s;
                 }
                 if (item.from_same_project) {
                     const bw = 38.0 * s;
                     const br = Rect{ .x = right_x - bw, .y = rr.y + 5 * s, .w = bw, .h = row_h - 10 * s };
-                    self.drawRoundedRect(br, 2 * s, config.Theme.status_done_bg);
-                    self.drawTextCentered("proj", br, xs_px, true, config.Theme.status_done_fg);
+                    self.drawRoundedRect(br, 2 * s, config.theme.status_done_bg);
+                    self.drawTextCentered("proj", br, xs_px, true, config.theme.status_done_fg);
                     right_x = br.x - 6 * s;
                 }
 
@@ -1597,7 +1598,7 @@ pub const Renderer = struct {
                     @max(40.0, right_x - (rr.x + 8 * s)),
                     sm_px,
                     is_sel,
-                    if (is_sel) config.Theme.text_primary else config.Theme.text_secondary,
+                    if (is_sel) config.theme.text_primary else config.theme.text_secondary,
                 );
                 self.pushHit(rr, .hist_item, i, 0);
                 self.pushHit(pin_r, .hist_pin_toggle, i, 0);
@@ -1605,7 +1606,7 @@ pub const Renderer = struct {
             }
         }
 
-        self.fillRect(.{ .x = box.x + 1, .y = ry + 2 * s, .w = box.w - 2, .h = 1 }, config.Theme.hairline);
+        self.fillRect(.{ .x = box.x + 1, .y = ry + 2 * s, .w = box.w - 2, .h = 1 }, config.theme.hairline);
         self.drawTextTruncated(
             "Enter run  |  Shift+Enter insert  |  Ctrl+S pin  |  Tab scope  |  Esc close",
             box.x + 10 * s,
@@ -1613,7 +1614,7 @@ pub const Renderer = struct {
             box.w - 20 * s,
             xs_px,
             false,
-            config.Theme.text_muted,
+            config.theme.text_muted,
         );
     }
 
@@ -1642,8 +1643,8 @@ pub const Renderer = struct {
         self.cmd_palette_rect = box;
 
         self.fillRect(.{ .x = box.x + 3 * s, .y = box.y + 5 * s, .w = box.w, .h = box.h }, .{ .r = 0, .g = 0, .b = 0, .a = 170 });
-        self.fillRect(box, config.Theme.popover_bg);
-        self.drawBorder1px(box, config.Theme.pane_focus_bar);
+        self.fillRect(box, config.theme.popover_bg);
+        self.drawBorder1px(box, config.theme.pane_focus_bar);
 
         var cwd_buf: [512]u8 = undefined;
         const cwd = ws.activeCwdCopy(&cwd_buf);
@@ -1658,15 +1659,15 @@ pub const Renderer = struct {
             const bw = self.atlas.measureTextWidth(btn_lbl, xs_px, true) + 14 * s;
             const br = Rect{ .x = right_limit - bw, .y = box.y + 8 * s, .w = bw, .h = 20 * s };
             const hov = br.contains(mouse_x, mouse_y);
-            self.drawRoundedRect(br, 2 * s, if (hov) config.Theme.status_wait_fg else config.Theme.status_wait_bg);
-            self.drawTextCentered(btn_lbl, br, xs_px, true, if (hov) config.Theme.app_bg else config.Theme.status_wait_fg);
+            self.drawRoundedRect(br, 2 * s, if (hov) config.theme.status_wait_fg else config.theme.status_wait_bg);
+            self.drawTextCentered(btn_lbl, br, xs_px, true, if (hov) config.theme.app_bg else config.theme.status_wait_fg);
             self.pushHit(br, .cmd_pin_typed, 0, 0);
             right_limit = br.x - 8 * s;
         } else {
             const pw = @min(140 * s, self.atlas.measureTextWidth(proj_key, xs_px, true) + 14 * s);
             const pr = Rect{ .x = right_limit - pw, .y = box.y + 8 * s, .w = pw, .h = 20 * s };
-            self.drawRoundedRect(pr, 2 * s, config.Theme.hairline);
-            self.drawTextCentered(proj_key, pr, xs_px, true, config.Theme.text_secondary);
+            self.drawRoundedRect(pr, 2 * s, config.theme.hairline);
+            self.drawTextCentered(proj_key, pr, xs_px, true, config.theme.text_secondary);
             right_limit = pr.x - 8 * s;
         }
 
@@ -1674,20 +1675,20 @@ pub const Renderer = struct {
         const qy = box.y + 11 * s;
         const qw = @max(60.0, right_limit - qx);
         if (q.len == 0) {
-            self.drawTextTruncated("Project commands (filter or type `alias :: cmd` + Ctrl+S to pin)...", qx, qy, qw, sm_px, false, config.Theme.text_muted);
+            self.drawTextTruncated("Project commands (filter or type `alias :: cmd` + Ctrl+S to pin)...", qx, qy, qw, sm_px, false, config.theme.text_muted);
         } else {
-            self.drawTextTruncated(q, qx, qy, qw, sm_px, false, config.Theme.text_primary);
+            self.drawTextTruncated(q, qx, qy, qw, sm_px, false, config.theme.text_primary);
         }
         if (@mod(@divTrunc(now_ms, 500), 2) == 0) {
             const tw = self.atlas.measureTextWidth(q, sm_px, false);
-            self.fillRect(.{ .x = @min(qx + tw + 1, qx + qw), .y = box.y + 9 * s, .w = @max(1.5, 1.5 * s), .h = 18 * s }, config.Theme.text_primary);
+            self.fillRect(.{ .x = @min(qx + tw + 1, qx + qw), .y = box.y + 9 * s, .w = @max(1.5, 1.5 * s), .h = 18 * s }, config.theme.text_primary);
         }
 
-        self.fillRect(.{ .x = box.x + 1, .y = box.y + head_h, .w = box.w - 2, .h = 1 }, config.Theme.hairline);
+        self.fillRect(.{ .x = box.x + 1, .y = box.y + head_h, .w = box.w - 2, .h = 1 }, config.theme.hairline);
 
         var ry = box.y + head_h + 4 * s;
         if (ws.cmd_count == 0) {
-            self.drawTextTruncated("No saved or detected commands yet — type one above and press Ctrl+S to pin it here.", box.x + 10 * s, ry + 7 * s, box.w - 20 * s, xs_px, false, config.Theme.text_muted);
+            self.drawTextTruncated("No saved or detected commands yet — type one above and press Ctrl+S to pin it here.", box.x + 10 * s, ry + 7 * s, box.w - 20 * s, xs_px, false, config.theme.text_muted);
             ry += row_h;
         } else {
             for (0..ws.cmd_count) |i| {
@@ -1696,10 +1697,10 @@ pub const Renderer = struct {
                 const is_sel = (i == ws.cmd_selected_idx);
                 const is_hov = rr.contains(mouse_x, mouse_y);
                 if (is_sel) {
-                    self.fillRect(rr, config.GroupColor.cobalt.palette().row_active);
-                    self.drawBorder1px(rr, config.GroupColor.cobalt.palette().border_active);
+                    self.fillRect(rr, config.theme.pick_bg);
+                    self.drawBorder1px(rr, config.theme.pick_border);
                 } else if (is_hov) {
-                    self.fillRect(rr, config.Theme.hairline);
+                    self.fillRect(rr, config.theme.hairline);
                 }
 
                 // Source badge (pin / venv / py / pnpm / deno / zig / docker)
@@ -1707,14 +1708,14 @@ pub const Renderer = struct {
                 const bw = @max(34.0 * s, self.atlas.measureTextWidth(badge_txt, xs_px, true) + 10 * s);
                 const br = Rect{ .x = rr.x + rr.w - bw - 6 * s, .y = rr.y + 5 * s, .w = bw, .h = row_h - 10 * s };
                 const b_bg = switch (item.source) {
-                    .pinned_project, .pinned_global => config.Theme.status_wait_bg,
-                    .detected_venv => config.Theme.status_done_bg,
-                    else => config.Theme.hairline,
+                    .pinned_project, .pinned_global => config.theme.status_wait_bg,
+                    .detected_venv => config.theme.status_done_bg,
+                    else => config.theme.hairline,
                 };
                 const b_fg = switch (item.source) {
-                    .pinned_project, .pinned_global => config.Theme.status_wait_fg,
-                    .detected_venv => config.Theme.status_done_fg,
-                    else => config.Theme.text_secondary,
+                    .pinned_project, .pinned_global => config.theme.status_wait_fg,
+                    .detected_venv => config.theme.status_done_fg,
+                    else => config.theme.text_secondary,
                 };
                 self.drawRoundedRect(br, 2 * s, b_bg);
                 self.drawTextCentered(badge_txt, br, xs_px, true, b_fg);
@@ -1723,7 +1724,7 @@ pub const Renderer = struct {
                 const max_right = br.x - 8 * s;
                 if (item.label.len > 0) {
                     const lw = @min(130 * s, self.atlas.measureTextWidth(item.label, sm_px, true) + 4 * s);
-                    self.drawTextTruncated(item.label, tx, rr.y + 7 * s, lw, sm_px, true, config.Theme.text_primary);
+                    self.drawTextTruncated(item.label, tx, rr.y + 7 * s, lw, sm_px, true, config.theme.text_primary);
                     tx += lw + 8 * s;
                 }
                 if (max_right > tx + 24 * s) {
@@ -1734,7 +1735,7 @@ pub const Renderer = struct {
                         max_right - tx,
                         sm_px,
                         is_sel and item.label.len == 0,
-                        if (is_sel) config.Theme.text_primary else config.Theme.text_secondary,
+                        if (is_sel) config.theme.text_primary else config.theme.text_secondary,
                     );
                 }
 
@@ -1744,7 +1745,7 @@ pub const Renderer = struct {
             }
         }
 
-        self.fillRect(.{ .x = box.x + 1, .y = ry + 2 * s, .w = box.w - 2, .h = 1 }, config.Theme.hairline);
+        self.fillRect(.{ .x = box.x + 1, .y = ry + 2 * s, .w = box.w - 2, .h = 1 }, config.theme.hairline);
         self.drawTextTruncated(
             "Enter run  |  Shift+Enter insert  |  Ctrl+S pin  |  Del unpin  |  Esc close",
             box.x + 10 * s,
@@ -1752,7 +1753,7 @@ pub const Renderer = struct {
             box.w - 20 * s,
             xs_px,
             false,
-            config.Theme.text_muted,
+            config.theme.text_muted,
         );
     }
 
@@ -1788,39 +1789,39 @@ pub const Renderer = struct {
         self.branch_picker_rect = box;
 
         self.fillRect(.{ .x = box.x + 2 * s, .y = box.y + 4 * s, .w = box.w, .h = box.h }, .{ .r = 0, .g = 0, .b = 0, .a = 165 });
-        self.fillRect(box, config.Theme.popover_bg);
-        self.drawBorder1px(box, config.Theme.popover_border);
+        self.fillRect(box, config.theme.popover_bg);
+        self.drawBorder1px(box, config.theme.popover_border);
 
         // Header filter input + branch count badge
         var cnt_buf: [16]u8 = undefined;
         const cnt_str = std.fmt.bufPrint(&cnt_buf, "{d}", .{ws.branch_all_count}) catch "";
         const cnt_w = @max(22.0 * s, self.atlas.measureTextWidth(cnt_str, xs_px, true) + 10 * s);
         const cnt_r = Rect{ .x = box.x + box.w - cnt_w - 8 * s, .y = box.y + 7 * s, .w = cnt_w, .h = 18 * s };
-        self.drawRoundedRect(cnt_r, 2 * s, config.Theme.hairline);
-        self.drawTextCentered(cnt_str, cnt_r, xs_px, true, config.Theme.text_secondary);
+        self.drawRoundedRect(cnt_r, 2 * s, config.theme.hairline);
+        self.drawTextCentered(cnt_str, cnt_r, xs_px, true, config.theme.text_secondary);
 
         const q = ws.branch_query[0..ws.branch_query_len];
         const qx = box.x + 10 * s;
         const qy = box.y + 9 * s;
         const qw = @max(60.0, cnt_r.x - qx - 8 * s);
         if (q.len == 0) {
-            self.drawTextTruncated("Switch or create branch...", qx, qy, qw, sm_px, false, config.Theme.text_muted);
+            self.drawTextTruncated("Switch or create branch...", qx, qy, qw, sm_px, false, config.theme.text_muted);
         } else {
-            self.drawTextTruncated(q, qx, qy, qw, sm_px, false, config.Theme.text_primary);
+            self.drawTextTruncated(q, qx, qy, qw, sm_px, false, config.theme.text_primary);
         }
         if (@mod(@divTrunc(now_ms, 500), 2) == 0) {
             const tw = self.atlas.measureTextWidth(q, sm_px, false);
-            self.fillRect(.{ .x = @min(qx + tw + 1, qx + qw), .y = box.y + 8 * s, .w = @max(1.5, 1.5 * s), .h = 16 * s }, config.Theme.branch_gold);
+            self.fillRect(.{ .x = @min(qx + tw + 1, qx + qw), .y = box.y + 8 * s, .w = @max(1.5, 1.5 * s), .h = 16 * s }, config.theme.branch_gold);
         }
 
-        self.fillRect(.{ .x = box.x + 1, .y = box.y + head_h, .w = box.w - 2, .h = 1 }, config.Theme.hairline);
+        self.fillRect(.{ .x = box.x + 1, .y = box.y + head_h, .w = box.w - 2, .h = 1 }, config.theme.hairline);
 
         const list_top = box.y + head_h + 4 * s;
         const row_right_pad: f32 = if (has_scroll) 10 * s else 4 * s;
         var ry = list_top;
 
         if (total == 0) {
-            self.drawTextTruncated("No matching branches", box.x + 10 * s, ry + 6 * s, box.w - 20 * s, xs_px, false, config.Theme.text_muted);
+            self.drawTextTruncated("No matching branches", box.x + 10 * s, ry + 6 * s, box.w - 20 * s, xs_px, false, config.theme.text_muted);
             ry += row_h;
         } else {
             const max_off = if (total > max_visible) total - max_visible else 0;
@@ -1832,10 +1833,10 @@ pub const Renderer = struct {
                 const is_sel = (idx == ws.branch_selected_idx);
                 const is_hov = rr.contains(mouse_x, mouse_y);
                 if (is_sel) {
-                    self.fillRect(rr, config.GroupColor.cobalt.palette().row_active);
-                    self.drawBorder1px(rr, config.GroupColor.cobalt.palette().border_active);
+                    self.fillRect(rr, config.theme.pick_bg);
+                    self.drawBorder1px(rr, config.theme.pick_border);
                 } else if (is_hov) {
-                    self.fillRect(rr, config.Theme.hairline);
+                    self.fillRect(rr, config.theme.hairline);
                 }
 
                 if (idx < ws.branch_filtered_count) {
@@ -1845,7 +1846,7 @@ pub const Renderer = struct {
                     // Active dot / git branch glyph
                     const dot_r = Rect{ .x = rr.x + 8 * s, .y = rr.y + (row_h - 6 * s) * 0.5, .w = 6 * s, .h = 6 * s };
                     if (entry.is_current) {
-                        self.drawCircle(dot_r, config.Theme.branch_gold);
+                        self.drawCircle(dot_r, config.theme.branch_gold);
                     }
 
                     var right_limit = rr.x + rr.w - 8 * s;
@@ -1853,18 +1854,18 @@ pub const Renderer = struct {
                         const cur_lbl = "current";
                         const cw = self.atlas.measureTextWidth(cur_lbl, xs_px, true) + 8 * s;
                         const cr = Rect{ .x = right_limit - cw, .y = rr.y + 5 * s, .w = cw, .h = row_h - 10 * s };
-                        self.drawRoundedRect(cr, 2 * s, config.Theme.hairline_strong);
-                        self.drawTextCentered(cur_lbl, cr, xs_px, true, config.Theme.branch_gold);
+                        self.drawRoundedRect(cr, 2 * s, config.theme.hairline_strong);
+                        self.drawTextCentered(cur_lbl, cr, xs_px, true, config.theme.branch_gold);
                         right_limit = cr.x - 6 * s;
                     }
 
                     const tx = rr.x + 20 * s;
                     const text_col = if (entry.is_current)
-                        config.Theme.branch_gold
+                        config.theme.branch_gold
                     else if (is_sel or is_hov)
-                        config.Theme.text_primary
+                        config.theme.text_primary
                     else
-                        config.Theme.text_secondary;
+                        config.theme.text_secondary;
                     self.drawTextTruncated(name, tx, rr.y + 6 * s, @max(24.0, right_limit - tx), sm_px, entry.is_current or is_sel, text_col);
                     self.pushHit(rr, .branch_item, idx, 0);
                 } else {
@@ -1875,8 +1876,8 @@ pub const Renderer = struct {
                     const new_lbl = "new";
                     const nw = self.atlas.measureTextWidth(new_lbl, xs_px, true) + 10 * s;
                     const nr = Rect{ .x = rr.x + rr.w - nw - 6 * s, .y = rr.y + 5 * s, .w = nw, .h = row_h - 10 * s };
-                    self.drawRoundedRect(nr, 2 * s, config.Theme.status_done_bg);
-                    self.drawTextCentered(new_lbl, nr, xs_px, true, config.Theme.status_done_fg);
+                    self.drawRoundedRect(nr, 2 * s, config.theme.status_done_bg);
+                    self.drawTextCentered(new_lbl, nr, xs_px, true, config.theme.status_done_fg);
 
                     self.drawTextTruncated(
                         create_str,
@@ -1885,7 +1886,7 @@ pub const Renderer = struct {
                         @max(24.0, nr.x - rr.x - 14 * s),
                         sm_px,
                         true,
-                        config.Theme.status_done_fg,
+                        config.theme.status_done_fg,
                     );
                     self.pushHit(rr, .branch_create_item, 0, 0);
                 }
@@ -1897,11 +1898,11 @@ pub const Renderer = struct {
                 const thumb_h = @max(18 * s, track_h * (@as(f32, @floatFromInt(max_visible)) / @as(f32, @floatFromInt(total))));
                 const frac = @as(f32, @floatFromInt(start_i)) / @as(f32, @floatFromInt(max_off));
                 const thumb_y = list_top + 2 * s + frac * (track_h - thumb_h);
-                self.fillRect(.{ .x = box.x + box.w - 5 * s, .y = thumb_y, .w = 3 * s, .h = thumb_h }, config.Theme.hairline_strong);
+                self.fillRect(.{ .x = box.x + box.w - 5 * s, .y = thumb_y, .w = 3 * s, .h = thumb_h }, config.theme.hairline_strong);
             }
         }
 
-        self.fillRect(.{ .x = box.x + 1, .y = ry + 2 * s, .w = box.w - 2, .h = 1 }, config.Theme.hairline);
+        self.fillRect(.{ .x = box.x + 1, .y = ry + 2 * s, .w = box.w - 2, .h = 1 }, config.theme.hairline);
         self.drawTextTruncated(
             "Enter switch  |  Type to filter/create  |  Esc close",
             box.x + 10 * s,
@@ -1909,7 +1910,7 @@ pub const Renderer = struct {
             box.w - 20 * s,
             xs_px,
             false,
-            config.Theme.text_muted,
+            config.theme.text_muted,
         );
     }
 
@@ -1933,15 +1934,15 @@ pub const Renderer = struct {
         const box = Rect{ .x = px, .y = py, .w = pop_w, .h = pop_h };
 
         self.fillRect(.{ .x = box.x + 2 * s, .y = box.y + 3 * s, .w = box.w, .h = box.h }, .{ .r = 0, .g = 0, .b = 0, .a = 140 });
-        self.fillRect(box, config.Theme.popover_bg);
-        self.drawBorder1px(box, config.Theme.popover_border);
+        self.fillRect(box, config.theme.popover_bg);
+        self.drawBorder1px(box, config.theme.popover_border);
 
         var sx = box.x + pad;
         for (config.GroupColor.all) |col| {
             const sr = Rect{ .x = sx, .y = box.y + pad, .w = sw_sz, .h = sw_sz };
             const hov = sr.contains(mouse_x, mouse_y);
             self.drawRoundedRect(sr, 2 * s, col.palette().accent);
-            if (hov) self.drawBorder1px(sr, config.Theme.text_primary);
+            if (hov) self.drawBorder1px(sr, config.theme.text_primary);
             self.pushHit(sr, .color_swatch_pick, ws.color_picker_id, @intFromEnum(col));
             sx += sw_sz + gap;
         }
@@ -2003,7 +2004,7 @@ pub const Renderer = struct {
         };
         self.fillRect(ghost, pal.row_active.withAlpha(220));
         self.drawBorder1px(ghost, pal.border_active);
-        self.drawTextTruncated(name, ghost.x + 10 * s, ghost.y + 9 * s, ghost.w - 20 * s, sm_px, true, config.Theme.text_primary);
+        self.drawTextTruncated(name, ghost.x + 10 * s, ghost.y + 9 * s, ghost.w - 20 * s, sm_px, true, config.theme.text_primary);
     }
 
     fn renderLinkPreviewPill(self: *Renderer, ws: *workspace_mod.Workspace, m: LayoutMetrics, url: []const u8) void {
@@ -2021,10 +2022,10 @@ pub const Renderer = struct {
             .w = tw + 16 * s,
             .h = 20 * s,
         };
-        self.fillRect(box, config.Theme.popover_bg);
-        self.drawBorder1px(box, config.Theme.popover_border);
+        self.fillRect(box, config.theme.popover_bg);
+        self.drawBorder1px(box, config.theme.popover_border);
         const ty = box.y + (box.h - @as(f32, @floatFromInt(xs_px))) * 0.5 - 1;
-        self.drawTextTruncated(label, box.x + 8 * s, ty, box.w - 16 * s, xs_px, false, config.Theme.pane_focus_bar);
+        self.drawTextTruncated(label, box.x + 8 * s, ty, box.w - 16 * s, xs_px, false, config.theme.pane_focus_bar);
     }
 
     fn renderButtonHint(self: *Renderer, ws: *workspace_mod.Workspace, m: LayoutMetrics) void {
@@ -2038,9 +2039,9 @@ pub const Renderer = struct {
         const by = std.math.clamp(self.hover_hint_y, 6 * s, m.fb_h - bh - 6 * s);
         const box = Rect{ .x = bx, .y = by, .w = bw, .h = bh };
         self.fillRect(.{ .x = box.x + 2 * s, .y = box.y + 2 * s, .w = box.w, .h = box.h }, .{ .r = 0, .g = 0, .b = 0, .a = 130 });
-        self.fillRect(box, config.Theme.popover_bg);
-        self.drawBorder1px(box, config.Theme.popover_border);
-        self.drawTextCentered(self.hover_hint, box, xs_px, false, config.Theme.text_secondary);
+        self.fillRect(box, config.theme.popover_bg);
+        self.drawBorder1px(box, config.theme.popover_border);
+        self.drawTextCentered(self.hover_hint, box, xs_px, false, config.theme.text_secondary);
     }
 
     fn renderHoverTooltip(self: *Renderer, ws: *workspace_mod.Workspace, m: LayoutMetrics, mouse_y: f32) void {
@@ -2085,8 +2086,8 @@ pub const Renderer = struct {
         const card = Rect{ .x = tip_x, .y = tip_y, .w = tip_w, .h = tip_h };
 
         self.fillRect(.{ .x = card.x + 2 * s, .y = card.y + 3 * s, .w = card.w, .h = card.h }, .{ .r = 0, .g = 0, .b = 0, .a = 135 });
-        self.fillRect(card, config.Theme.popover_bg);
-        self.drawBorder1px(card, config.Theme.popover_border);
+        self.fillRect(card, config.theme.popover_bg);
+        self.drawBorder1px(card, config.theme.popover_border);
 
         const pad = 10.0 * s;
         var cy = card.y + 8.0 * s;
@@ -2099,16 +2100,16 @@ pub const Renderer = struct {
             .idle => "Ready",
         };
         const pill_bg = switch (status) {
-            .done => config.Theme.status_done_bg,
-            .running => config.Theme.status_run_bg,
-            .waiting_input => config.Theme.status_wait_bg,
-            else => config.Theme.hairline,
+            .done => config.theme.status_done_bg,
+            .running => config.theme.status_run_bg,
+            .waiting_input => config.theme.status_wait_bg,
+            else => config.theme.hairline,
         };
         const pill_fg = switch (status) {
-            .done => config.Theme.status_done_fg,
-            .running => config.Theme.status_run_fg,
-            .waiting_input => config.Theme.status_wait_fg,
-            else => config.Theme.text_secondary,
+            .done => config.theme.status_done_fg,
+            .running => config.theme.status_run_fg,
+            .waiting_input => config.theme.status_wait_fg,
+            else => config.theme.text_secondary,
         };
         const pw = self.atlas.measureTextWidth(pill_label, xs_px, true) + 12 * s;
         const pr = Rect{ .x = card.x + pad, .y = cy, .w = pw, .h = 16 * s };
@@ -2118,23 +2119,23 @@ pub const Renderer = struct {
         if (tab.panes.items.len > 1) {
             var pb: [16]u8 = undefined;
             const ps = std.fmt.bufPrint(&pb, "{d} panes", .{tab.panes.items.len}) catch "";
-            self.drawTextTruncated(ps, pr.x + pr.w + 8 * s, cy + 2 * s, 80 * s, xs_px, false, config.Theme.text_muted);
+            self.drawTextTruncated(ps, pr.x + pr.w + 8 * s, cy + 2 * s, 80 * s, xs_px, false, config.theme.text_muted);
         }
         cy += 21 * s;
 
         var short_buf: [512]u8 = undefined;
         const sp = git_info.shortenHome(cwd_buf[0..cwd_len], ws.home_dir, &short_buf);
-        self.drawPathTruncated(sp, card.x + pad, cy, tip_w - pad * 2, xs_px, config.Theme.text_path);
+        self.drawPathTruncated(sp, card.x + pad, cy, tip_w - pad * 2, xs_px, config.theme.text_path);
         cy += 15 * s;
 
         if (branch_len > 0) {
             var br_line: [110]u8 = undefined;
             const br_str = std.fmt.bufPrint(&br_line, "\xee\x82\xa0 {s}", .{branch_buf[0..branch_len]}) catch branch_buf[0..branch_len];
-            self.drawTextTruncated(br_str, card.x + pad, cy, tip_w - pad * 2, xs_px, false, config.Theme.branch_gold);
+            self.drawTextTruncated(br_str, card.x + pad, cy, tip_w - pad * 2, xs_px, false, config.theme.branch_gold);
             cy += 15 * s;
         }
 
-        self.drawTextTruncated(title_buf[0..title_len], card.x + pad, cy, tip_w - pad * 2, sm_px, true, config.Theme.text_primary);
+        self.drawTextTruncated(title_buf[0..title_len], card.x + pad, cy, tip_w - pad * 2, sm_px, true, config.theme.text_primary);
         cy += 17 * s;
 
         if (is_claude) {
@@ -2142,9 +2143,9 @@ pub const Renderer = struct {
                 const icon_d = 12.0 * s;
                 const dst = sdl.SDL_FRect{ .x = card.x + pad, .y = cy + 1 * s, .w = icon_d, .h = icon_d };
                 _ = sdl.SDL_RenderTexture(self.sdl_renderer, ct, null, &dst);
-                self.drawTextTruncated("Claude Code", card.x + pad + icon_d + 5 * s, cy, tip_w - pad * 2 - icon_d - 5 * s, xs_px, true, config.Theme.claude_accent);
+                self.drawTextTruncated("Claude Code", card.x + pad + icon_d + 5 * s, cy, tip_w - pad * 2 - icon_d - 5 * s, xs_px, true, config.theme.claude_accent);
             } else {
-                self.drawTextTruncated("* Claude Code", card.x + pad, cy, tip_w - pad * 2, xs_px, true, config.Theme.claude_accent);
+                self.drawTextTruncated("* Claude Code", card.x + pad, cy, tip_w - pad * 2, xs_px, true, config.theme.claude_accent);
             }
         }
     }
@@ -2154,8 +2155,8 @@ pub const Renderer = struct {
         const bar = m.statusbar_rect;
         const xs_px: u16 = @intFromFloat(@round((ws.cfg.ui_font_size - 2.0) * s));
 
-        self.fillRect(bar, config.Theme.statusbar_bg);
-        self.fillRect(.{ .x = bar.x, .y = bar.y, .w = bar.w, .h = 1 }, config.Theme.hairline);
+        self.fillRect(bar, config.theme.statusbar_bg);
+        self.fillRect(.{ .x = bar.x, .y = bar.y, .w = bar.w, .h = 1 }, config.theme.hairline);
 
         const active = ws.activeSession() orelse return;
         const tab = ws.activeTab() orelse return;
@@ -2196,13 +2197,13 @@ pub const Renderer = struct {
         var short_buf: [512]u8 = undefined;
         const sp = git_info.shortenHome(cwd_buf[0..cwd_len], ws.home_dir, &short_buf);
         const max_cwd_w = @min(bar.w * 0.30, self.atlas.measureTextWidth(sp, xs_px, false) + 4 * s);
-        self.drawPathTruncated(sp, cx, ty, @max(40 * s, max_cwd_w), xs_px, config.Theme.text_secondary);
+        self.drawPathTruncated(sp, cx, ty, @max(40 * s, max_cwd_w), xs_px, config.theme.text_secondary);
         cx += @max(40 * s, max_cwd_w) + 10 * s;
 
         // Clickable Git branch chip (Warp-style branch switcher!)
         self.branch_btn_rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
         if (branch_len > 0) {
-            self.fillRect(.{ .x = cx - 5 * s, .y = bar.y + 5 * s, .w = 1, .h = bar.h - 10 * s }, config.Theme.hairline);
+            self.fillRect(.{ .x = cx - 5 * s, .y = bar.y + 5 * s, .w = 1, .h = bar.h - 10 * s }, config.theme.hairline);
             var br_line: [120]u8 = undefined;
             const caret = if (ws.branch_picker_open) "\xe2\x96\xb4" else "\xe2\x96\xbe";
             const br_str = std.fmt.bufPrint(&br_line, "\xee\x82\xa0 {s} {s}", .{ branch_buf[0..branch_len], caret }) catch branch_buf[0..branch_len];
@@ -2210,11 +2211,11 @@ pub const Renderer = struct {
             const br_rect = Rect{ .x = cx, .y = bar.y + 3 * s, .w = bw, .h = bar.h - 6 * s };
             const br_hov = br_rect.contains(mouse_x, mouse_y);
             if (ws.branch_picker_open) {
-                self.fillRect(br_rect, config.Theme.hairline_strong);
-                self.drawBorder1px(br_rect, config.Theme.branch_gold);
+                self.fillRect(br_rect, config.theme.hairline_strong);
+                self.drawBorder1px(br_rect, config.theme.branch_gold);
             } else if (br_hov) {
-                self.fillRect(br_rect, config.Theme.hairline);
-                self.drawBorder1px(br_rect, config.Theme.hairline_strong);
+                self.fillRect(br_rect, config.theme.hairline);
+                self.drawBorder1px(br_rect, config.theme.hairline_strong);
             }
             self.drawTextTruncated(
                 br_str,
@@ -2223,7 +2224,7 @@ pub const Renderer = struct {
                 br_rect.w - 10 * s,
                 xs_px,
                 ws.branch_picker_open or br_hov,
-                config.Theme.branch_gold,
+                config.theme.branch_gold,
             );
             self.branch_btn_rect = br_rect;
             self.pushHit(br_rect, .status_branch_btn, 0, 0);
@@ -2234,38 +2235,38 @@ pub const Renderer = struct {
         const venv_info = &ws.commands.cached_venv;
         const venv_dir_matches = ws.commands.cached_dir_len > 0 and git_info.pathsEqual(ws.commands.cached_dir[0..ws.commands.cached_dir_len], cwd_buf[0..cwd_len]);
         if (active_venv_len > 0) {
-            self.fillRect(.{ .x = cx - 5 * s, .y = bar.y + 5 * s, .w = 1, .h = bar.h - 10 * s }, config.Theme.hairline);
+            self.fillRect(.{ .x = cx - 5 * s, .y = bar.y + 5 * s, .w = 1, .h = bar.h - 10 * s }, config.theme.hairline);
             var vb: [64]u8 = undefined;
             const vs = std.fmt.bufPrint(&vb, "venv:{s}", .{active_venv_buf[0..active_venv_len]}) catch "venv";
             const vw = self.atlas.measureTextWidth(vs, xs_px, true) + 10 * s;
             const vr = Rect{ .x = cx, .y = bar.y + 4 * s, .w = vw, .h = bar.h - 8 * s };
-            self.drawRoundedRect(vr, 2 * s, config.Theme.status_done_bg);
-            self.drawTextCentered(vs, vr, xs_px, true, config.Theme.status_done_fg);
+            self.drawRoundedRect(vr, 2 * s, config.theme.status_done_bg);
+            self.drawTextCentered(vs, vr, xs_px, true, config.theme.status_done_fg);
             cx += vw + 10 * s;
         } else if (venv_dir_matches and venv_info.found) {
-            self.fillRect(.{ .x = cx - 5 * s, .y = bar.y + 5 * s, .w = 1, .h = bar.h - 10 * s }, config.Theme.hairline);
+            self.fillRect(.{ .x = cx - 5 * s, .y = bar.y + 5 * s, .w = 1, .h = bar.h - 10 * s }, config.theme.hairline);
             var vb: [64]u8 = undefined;
             const vs = std.fmt.bufPrint(&vb, "+ {s}", .{venv_info.nameSlice()}) catch "+ .venv";
             const vw = self.atlas.measureTextWidth(vs, xs_px, true) + 10 * s;
             const vr = Rect{ .x = cx, .y = bar.y + 4 * s, .w = vw, .h = bar.h - 8 * s };
             const v_hov = vr.contains(mouse_x, mouse_y);
-            self.drawRoundedRect(vr, 2 * s, if (v_hov) config.Theme.hairline_strong else config.Theme.hairline);
-            self.drawTextCentered(vs, vr, xs_px, true, if (v_hov) config.Theme.text_primary else config.Theme.text_secondary);
+            self.drawRoundedRect(vr, 2 * s, if (v_hov) config.theme.hairline_strong else config.theme.hairline);
+            self.drawTextCentered(vs, vr, xs_px, true, if (v_hov) config.theme.text_primary else config.theme.text_secondary);
             self.pushHit(vr, .status_venv_btn, 0, 0);
             cx += vw + 10 * s;
         }
 
         // 1-click Relaunch saved command chip (shown after restarting Zarp until user runs a command)
         if (!has_run_in_session and relaunch_len > 0) {
-            self.fillRect(.{ .x = cx - 5 * s, .y = bar.y + 5 * s, .w = 1, .h = bar.h - 10 * s }, config.Theme.hairline);
+            self.fillRect(.{ .x = cx - 5 * s, .y = bar.y + 5 * s, .w = 1, .h = bar.h - 10 * s }, config.theme.hairline);
             var rb: [80]u8 = undefined;
             const preview = relaunch_buf[0..@min(relaunch_len, 28)];
             const rs = std.fmt.bufPrint(&rb, "> {s}", .{preview}) catch "> run";
             const rw = @min(190 * s, self.atlas.measureTextWidth(rs, xs_px, true) + 12 * s);
             const rr = Rect{ .x = cx, .y = bar.y + 4 * s, .w = rw, .h = bar.h - 8 * s };
             const r_hov = rr.contains(mouse_x, mouse_y);
-            self.drawRoundedRect(rr, 2 * s, if (r_hov) config.Theme.pane_focus_bar else config.GroupColor.cobalt.palette().row_active);
-            self.drawTextTruncated(rs, rr.x + 6 * s, ty, rw - 10 * s, xs_px, true, if (r_hov) config.Theme.app_bg else config.Theme.text_primary);
+            self.drawRoundedRect(rr, 2 * s, if (r_hov) config.theme.pane_focus_bar else config.theme.pick_bg);
+            self.drawTextTruncated(rs, rr.x + 6 * s, ty, rw - 10 * s, xs_px, true, if (r_hov) config.theme.app_bg else config.theme.text_primary);
             self.pushHit(rr, .status_relaunch_btn, 0, 0);
             cx += rw + 10 * s;
         }
@@ -2276,22 +2277,22 @@ pub const Renderer = struct {
             const uw = self.atlas.measureTextWidth(us, xs_px, true) + 12 * s;
             const ur = Rect{ .x = cx, .y = bar.y + 4 * s, .w = uw, .h = bar.h - 8 * s };
             const u_hov = self.update_clickable and ur.contains(mouse_x, mouse_y);
-            self.drawRoundedRect(ur, 2 * s, if (u_hov) config.Theme.status_done_fg else config.Theme.status_done_bg);
-            self.drawTextCentered(us, ur, xs_px, true, if (u_hov) config.Theme.app_bg else config.Theme.status_done_fg);
+            self.drawRoundedRect(ur, 2 * s, if (u_hov) config.theme.status_done_fg else config.theme.status_done_bg);
+            self.drawTextCentered(us, ur, xs_px, true, if (u_hov) config.theme.app_bg else config.theme.status_done_fg);
             if (self.update_clickable) self.pushHit(ur, .status_update_btn, 0, 0);
             cx += uw + 10 * s;
         }
 
         // Exit status (subtle flat text, no pill clutter)
         if (exit_code) |code| {
-            self.fillRect(.{ .x = cx - 5 * s, .y = bar.y + 5 * s, .w = 1, .h = bar.h - 10 * s }, config.Theme.hairline);
+            self.fillRect(.{ .x = cx - 5 * s, .y = bar.y + 5 * s, .w = 1, .h = bar.h - 10 * s }, config.theme.hairline);
             var st_buf: [48]u8 = undefined;
             const st_str = if (duration_ms >= 1000)
                 std.fmt.bufPrint(&st_buf, "{s} {d} ({d:.1}s)", .{ if (code == 0) "ok" else "err", code, @as(f64, @floatFromInt(duration_ms)) / 1000.0 }) catch "ok"
             else
                 std.fmt.bufPrint(&st_buf, "{s} {d}", .{ if (code == 0) "ok" else "err", code }) catch "ok";
             const sw = self.atlas.measureTextWidth(st_str, xs_px, true) + 4 * s;
-            self.drawTextTruncated(st_str, cx, ty, sw, xs_px, true, if (code == 0) config.Theme.status_done_fg else config.Theme.status_err_fg);
+            self.drawTextTruncated(st_str, cx, ty, sw, xs_px, true, if (code == 0) config.theme.status_done_fg else config.theme.status_err_fg);
             cx += sw + 10 * s;
         }
 
@@ -2303,10 +2304,29 @@ pub const Renderer = struct {
         else
             std.fmt.bufPrint(&info_buf, "{d} {s}  |  Ctrl+P cmds  |  Ctrl+R hist  |  Ctrl+Space split", .{ ws.tabs.items.len, tab_word }) catch "";
 
+        // Theme chip at the right edge: a swatch of the accent and the theme's name. A click
+        // switches to the next theme, like Ctrl+Shift+Y.
+        var right_x = bar.x + bar.w - 10 * s;
+        {
+            const label = config.theme_id.label();
+            const sw_d = 7 * s;
+            const tw = self.atlas.measureTextWidth(label, xs_px, true) + sw_d + 16 * s;
+            const tr = Rect{ .x = right_x - tw, .y = bar.y + 4 * s, .w = tw, .h = bar.h - 8 * s };
+            if (tr.x > cx + 8 * s) {
+                const t_hov = tr.contains(mouse_x, mouse_y);
+                self.drawRoundedRect(tr, 2 * s, if (t_hov) config.theme.hairline_strong else config.theme.hairline);
+                self.drawDot(tr.x + 6 * s + sw_d * 0.5, tr.y + tr.h * 0.5, sw_d, config.theme.pane_focus_bar);
+                const lr = Rect{ .x = tr.x + sw_d + 6 * s, .y = tr.y, .w = tw - sw_d - 6 * s, .h = tr.h };
+                self.drawTextCentered(label, lr, xs_px, true, if (t_hov) config.theme.text_primary else config.theme.text_secondary);
+                self.pushHit(tr, .status_theme_btn, 0, 0);
+                right_x = tr.x - 10 * s;
+            }
+        }
+
         const info_w = self.atlas.measureTextWidth(info_str, xs_px, false);
-        const info_x = bar.x + bar.w - 10 * s - info_w;
+        const info_x = right_x - info_w;
         if (info_x > cx + 8 * s) {
-            self.drawTextTruncated(info_str, info_x, ty, info_w + 16 * s, xs_px, false, config.Theme.text_muted);
+            self.drawTextTruncated(info_str, info_x, ty, info_w + 16 * s, xs_px, false, config.theme.text_muted);
         }
     }
 
@@ -2559,18 +2579,18 @@ pub const Renderer = struct {
 
         const card = Rect{ .x = @round(x), .y = @round(y), .w = outer_w, .h = outer_h };
         self.drawRoundedRect(.{ .x = card.x + 2 * s, .y = card.y + 4 * s, .w = card.w, .h = card.h }, 8 * s, .{ .r = 0, .g = 0, .b = 0, .a = 120 });
-        self.drawRoundedRect(.{ .x = card.x - 1, .y = card.y - 1, .w = card.w + 2, .h = card.h + 2 }, 8 * s, config.Theme.popover_border);
-        self.drawRoundedRect(card, 8 * s, config.Theme.popover_bg.withAlpha(255));
+        self.drawRoundedRect(.{ .x = card.x - 1, .y = card.y - 1, .w = card.w + 2, .h = card.h + 2 }, 8 * s, config.theme.popover_border);
+        self.drawRoundedRect(card, 8 * s, config.theme.popover_bg.withAlpha(255));
         const dst = sdl.SDL_FRect{ .x = card.x + pad, .y = card.y + pad, .w = size.w, .h = size.h };
         _ = sdl.SDL_RenderTexture(self.sdl_renderer, tex, null, &dst);
     }
 
     fn statusColor(status: session_mod.TaskStatus) config.RGBA {
         return switch (status) {
-            .done => config.Theme.status_done_fg,
-            .running => config.Theme.status_run_fg,
-            .waiting_input => config.Theme.status_wait_fg,
-            .exited, .idle => config.Theme.text_muted,
+            .done => config.theme.status_done_fg,
+            .running => config.theme.status_run_fg,
+            .waiting_input => config.theme.status_wait_fg,
+            .exited, .idle => config.theme.text_muted,
         };
     }
 
@@ -2602,7 +2622,7 @@ pub const Renderer = struct {
 
         switch (status) {
             .running => {
-                self.drawDot(cx, cy, d, config.Theme.status_run_bg);
+                self.drawDot(cx, cy, d, config.theme.status_run_bg);
                 const dots = 8;
                 const head: usize = @intCast(@mod(@divTrunc(now_ms, status_anim_ms), dots));
                 for (0..dots) |i| {
@@ -2610,12 +2630,12 @@ pub const Renderer = struct {
                     // The dot at the head is the brightest; the ones behind it fade.
                     const behind = (head + dots - i) % dots;
                     const alpha: u8 = @intCast(255 - behind * 30);
-                    self.drawDot(cx + @cos(angle) * d * 0.31, cy + @sin(angle) * d * 0.31, 2.3 * s, config.Theme.status_run_fg.withAlpha(alpha));
+                    self.drawDot(cx + @cos(angle) * d * 0.31, cy + @sin(angle) * d * 0.31, 2.3 * s, config.theme.status_run_fg.withAlpha(alpha));
                 }
             },
             .done => {
-                self.drawDot(cx, cy, d, config.Theme.status_done_fg);
-                const ink = config.Theme.status_done_bg;
+                self.drawDot(cx, cy, d, config.theme.status_done_fg);
+                const ink = config.theme.status_done_bg;
                 self.drawStroke(cx - 2.9 * s, cy + 0.2 * s, cx - 0.9 * s, cy + 2.2 * s, 1.7 * s, ink);
                 self.drawStroke(cx - 0.9 * s, cy + 2.2 * s, cx + 2.9 * s, cy - 2.1 * s, 1.7 * s, ink);
             },
@@ -2623,9 +2643,9 @@ pub const Renderer = struct {
                 // A halo that grows and fades draws the eye: this state needs the user.
                 const phase = @as(f32, @floatFromInt(@mod(now_ms, 1400))) / 1400.0;
                 const halo_alpha: u8 = @intFromFloat(150.0 * (1.0 - phase));
-                self.drawDot(cx, cy, d + 6.0 * s * phase, config.Theme.status_wait_fg.withAlpha(halo_alpha));
-                self.drawDot(cx, cy, d, config.Theme.status_wait_fg);
-                const ink = config.Theme.status_wait_bg;
+                self.drawDot(cx, cy, d + 6.0 * s * phase, config.theme.status_wait_fg.withAlpha(halo_alpha));
+                self.drawDot(cx, cy, d, config.theme.status_wait_fg);
+                const ink = config.theme.status_wait_bg;
                 self.drawStroke(cx, cy - 3.0 * s, cx, cy + 0.4 * s, 1.9 * s, ink);
                 self.drawDot(cx, cy + 3.1 * s, 2.0 * s, ink);
             },
@@ -2724,12 +2744,12 @@ pub const Renderer = struct {
             const a = @max(st.selStart(), start);
             const sx = origin + self.atlas.measureTextWidth(buf[start..a], px_size, bold);
             const ex = @min(origin + avail, origin + self.atlas.measureTextWidth(buf[start..st.selEnd()], px_size, bold));
-            if (ex > sx) self.fillRect(.{ .x = sx, .y = y - 1 * s, .w = ex - sx, .h = line_h }, config.Theme.selection_bg);
+            if (ex > sx) self.fillRect(.{ .x = sx, .y = y - 1 * s, .w = ex - sx, .h = line_h }, config.theme.selection_bg);
         }
         if (prefix.len > 0) self.drawTextTruncated(prefix, x, y, prefix_w + 1, px_size, bold, col);
         self.drawTextTruncated(buf[start..], origin, y, avail, px_size, bold, col);
         const cx = origin + self.atlas.measureTextWidth(buf[start..st.cursor], px_size, bold);
-        self.fillRect(.{ .x = @round(cx), .y = y - 1 * s, .w = @max(1.0, @round(1.5 * s)), .h = line_h }, config.Theme.cursor_bg);
+        self.fillRect(.{ .x = @round(cx), .y = y - 1 * s, .w = @max(1.0, @round(1.5 * s)), .h = line_h }, config.theme.cursor_bg);
     }
 
     /// Byte offset in the edit buffer nearest to screen x (used for click-to-place caret).
