@@ -2,6 +2,45 @@
 
 All notable changes to **Zarp** are documented in this file.
 
+## [0.4.14] - 2026-12-22
+
+### Added
+- **Color emoji on macOS**, in the terminal, the sidebar and the titles: flags, skin tones and joined emoji too. Windows and Linux use the emoji font of the system when Zarp can read it.
+- **The kitty keyboard protocol**, focus reports (mode 1004), size reports (mode 2048) and synchronized output (mode 2026) for the programs that ask for them.
+- The mouse wheel scrolls full-screen programs without mouse support, such as `less` and `man`.
+- Curly, dotted, dashed and double underlines, with their own color.
+
+### Changed
+- **Tabs share a group only when they are in the same project.** `shop/frontend` and `shop/backend` can share one; two projects in the same projects folder can not. Drag a tab above the header of its own group, or below the list, to take it out. The dragged row says "join group" or "take out". A tab that was stuck in the group of another project comes out the same way.
+- A second Zarp that runs at the same time does not restore the tabs and does not save its own, so it no longer overwrites those of the first.
+- zsh uses your own history file again. macOS made Zarp keep a separate one: its commands are added to yours once, after a backup in `~/.config/zarp/zsh/`.
+- Zarp no longer loads `.zshrc` again by itself. It still finds new tools.
+
+### Fixed
+- **Selecting text while Claude Code works no longer takes everything up to the top of the screen.** Its fullscreen view follows new output, so the text moved away under the drag. A drag now makes the view stay, and the selection starts where you pressed. If much output arrived meanwhile, scroll to the bottom to follow it again.
+- **A question of Claude Code can be answered with an unsent message in the prompt.** The first `Up` or `Down` puts the message aside (`Ctrl + S` of Claude Code), the next ones move through the answers, and the message comes back after the answer. Permission prompts still wait until you send, clear or stash the message.
+- **Notifications of Claude Code show their text.** It arrives in base64, and Zarp showed it undecoded. A notice no longer repeats the text of the one before it, and a background task that ends no longer turns off the mark of a tab that waits for you.
+- **Tabs are no longer lost.** A long name with accents or emoji could make `workspace.json` unreadable, and a shell that failed at startup closed every tab. A folder on a disk that is not connected keeps its tab and its place.
+- **Option types characters again on macOS.** `Option + 2` gave `@@` in the shell. A held key repeats, and `Shift + Enter` at the shell prompt runs the line.
+- `Cmd + W` closes one pane and never the whole window.
+- Zarp no longer closes when a title or a path is cut in the middle of a character, or when its window is very small.
+- A program that does not read its input no longer freezes the window. Long pastes arrive whole, and `Ctrl + C` works at once.
+- A tab no longer turns into a Claude Code tab because a command or its output mentions it.
+- A selection stays on its text when the program redraws, and an old selection no longer takes the next copy.
+- A mouse button that was released over another tab no longer stays pressed in the program, and the side buttons no longer count as a left click.
+- Closing a split pane keeps the keyboard in the pane where it was. Each tab remembers its active pane after a restart.
+- Tabs opened by a Zarp that was started from Claude Code or from another Zarp no longer get the variables of that session.
+- Commands with a password or a key are no longer saved for relaunch. Commands of up to 1024 bytes are saved whole, and longer ones are not saved cut.
+- The `Up` arrow shows the commands of the project first, without writing them to your history file. Two Zarp windows no longer lose the history of each other.
+- The shell integration loads when `.zshenv` sets `ZDOTDIR`, keeps your own key bindings, and understands folders with `%` or accents. Autocomplete keeps working after a resize, also with powerlevel10k.
+- Project commands use npm, pnpm, yarn or bun as the project does, and follow changes in `package.json` and `.venv`. Commands of a repo's `.zarp-commands` say "repo".
+- The branch list always has the current branch and takes names with accents.
+- Links that are long or have accents open whole. Letters with separate accents are drawn whole.
+- The button that shows the sidebar no longer covers text, a program's own background fills the pane, and memory of inline images is freed.
+- The image preview never shows a picture of another project.
+- Windows: `exit` closes the tab, closing a tab that prints no longer hangs, text and buttons follow the display scale, and an invalid notification text no longer closes Zarp.
+- Updates: a failed download leaves no file behind. The macOS app is signed ad hoc as a whole and declares macOS 13 as its minimum. The installers say when an open Zarp must be restarted.
+
 ## [0.4.13] - 2026-12-13
 
 ### Added
