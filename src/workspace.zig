@@ -6,6 +6,8 @@ const session_mod = @import("session.zig");
 const history_mod = @import("history.zig");
 const project_commands = @import("project_commands.zig");
 const line_edit = @import("line_edit.zig");
+const project_path = @import("project_path.zig");
+const sanitize = @import("sanitize.zig");
 
 pub const MAX_PANES: usize = 4;
 
@@ -35,10 +37,27 @@ pub const ProjectGroup = struct {
     }
 
     pub fn setPath(self: *ProjectGroup, s: []const u8) void {
-        const n = @min(s.len, self.root_path.len);
-        @memcpy(self.root_path[0..n], s[0..n]);
-        self.root_path_len = n;
+        const p = sanitize.truncateUtf8(s, self.root_path.len);
+        // `s` can be a part of the path that is replaced here.
+        std.mem.copyForwards(u8, self.root_path[0..p.len], p);
+        self.root_path_len = p.len;
     }
+};
+
+/// What a drop does to the group of the dragged tab.
+pub const DropEffect = enum {
+    join,
+    take_out,
+};
+
+/// How a tab got its group.
+pub const Placement = enum {
+    /// The directory of the tab picks its group.
+    auto,
+    /// The user dropped the tab into the group: it stays there after `cd`.
+    joined,
+    /// The user took the tab out of a group: it has a group of its own until it is dropped into one.
+    alone,
 };
 
 /// A Tab inside a ProjectGroup. Holds 1..MAX_PANES split terminal sessions sharing the same group.
@@ -54,9 +73,7 @@ pub const Tab = struct {
     tag_len: usize = 0,
 
     color_override: ?config.GroupColor = null,
-    /// True once the user dragged this tab into another group. The tab then stays there:
-    /// its directory no longer picks its group.
-    manual_group: bool = false,
+    placement: Placement = .auto,
 
     split_dir: SplitDir = .horizontal,
     panes: std.ArrayList(*session_mod.Session) = .empty,
@@ -87,10 +104,9 @@ pub const Tab = struct {
     }
 
     pub fn setCustomName(self: *Tab, s: []const u8) void {
-        const trimmed = std.mem.trim(u8, s, " \t\r\n");
-        const n = @min(trimmed.len, self.custom_name.len);
-        @memcpy(self.custom_name[0..n], trimmed[0..n]);
-        self.custom_name_len = n;
+        const name = sanitize.truncateUtf8(std.mem.trim(u8, s, " \t\r\n"), self.custom_name.len);
+        @memcpy(self.custom_name[0..name.len], name);
+        self.custom_name_len = name.len;
     }
 
     pub fn tagSlice(self: *const Tab) []const u8 {
@@ -98,10 +114,9 @@ pub const Tab = struct {
     }
 
     pub fn setTag(self: *Tab, s: []const u8) void {
-        const trimmed = std.mem.trim(u8, s, " \t\r\n");
-        const n = @min(trimmed.len, self.tag.len);
-        @memcpy(self.tag[0..n], trimmed[0..n]);
-        self.tag_len = n;
+        const label = sanitize.truncateUtf8(std.mem.trim(u8, s, " \t\r\n"), self.tag.len);
+        @memcpy(self.tag[0..label.len], label);
+        self.tag_len = label.len;
     }
 
     /// Primary display title for the sidebar row (custom name wins, else active pane's title/cmd/folder).
@@ -114,10 +129,9 @@ pub const Tab = struct {
         if (self.activePaneConst()) |p| {
             p.mutex.lockUncancelable(io);
             defer p.mutex.unlock(io);
-            const dn = p.displayName();
-            const n = @min(dn.len, out_buf.len);
-            @memcpy(out_buf[0..n], dn[0..n]);
-            return out_buf[0..n];
+            const dn = sanitize.truncateUtf8(p.displayName(), out_buf.len);
+            @memcpy(out_buf[0..dn.len], dn);
+            return out_buf[0..dn.len];
         }
         return "shell";
     }
@@ -159,6 +173,10 @@ pub const Workspace = struct {
     state_file_path: []u8,
     state_tmp_path: []u8,
     state_bak_path: []u8,
+    /// Held for as long as this process runs. Null in a second Zarp of the same user.
+    state_lock: ?std.Io.File = null,
+    /// Two processes would overwrite each other's tabs, so only the first one restores and saves.
+    owns_state: bool = true,
 
     groups: std.ArrayList(ProjectGroup) = .empty,
     tabs: std.ArrayList(*Tab) = .empty,
@@ -248,6 +266,8 @@ pub const Workspace = struct {
     drag_candidate_group_id: u32 = 0,
     dragging_group_id: u32 = 0,
     drag_drop_target_group_id: u32 = 0,
+    // What the drop does, for the ghost row: null when it only changes the order.
+    drag_drop_effect: ?DropEffect = null,
 
     // Bulletproof debounced atomic auto-save
     state_dirty: bool = false,
@@ -289,44 +309,57 @@ pub const Workspace = struct {
                 defer gpa.free(zdir);
                 std.Io.Dir.cwd().createDirPath(io, zdir) catch {};
 
+                // No .zlogin: .zshrc gives ZDOTDIR back, so zsh reads the one of the user itself.
                 const zsh_files = [_]struct { name: []const u8, body: []const u8 }{
                     .{
                         .name = ".zshenv",
                         .body =
-                        \\_zarp_orig="${ZARP_ORIG_ZDOTDIR:-$HOME}"
-                        \\[[ -f "$_zarp_orig/.zshenv" ]] && source "$_zarp_orig/.zshenv"
+                        \\# Zarp points ZDOTDIR here, so that zsh loads its integration without a change in the files
+                        \\# of the user. Those files still see the ZDOTDIR of the user, and can set it.
+                        \\# The session secret leaves the environment before any other program can start.
+                        \\typeset -g +x __zarp_nonce="${ZARP_NONCE:-}" __zarp_start_path="$PATH"
+                        \\typeset -g +x __zarp_own_zdotdir="$ZDOTDIR" __zarp_user_zdotdir="${ZARP_ORIG_ZDOTDIR:-}"
+                        \\typeset -g +x __zarp_zdotdir_flag=-x
+                        \\unset ZARP_NONCE ZARP_ORIG_ZDOTDIR
+                        \\__zarp_user_dir() {
+                        \\  if [[ -n "$__zarp_user_zdotdir" ]]; then
+                        \\    typeset -g "$__zarp_zdotdir_flag" ZDOTDIR="$__zarp_user_zdotdir"
+                        \\  else
+                        \\    unset ZDOTDIR
+                        \\  fi
+                        \\}
+                        \\__zarp_own_dir() {
+                        \\  __zarp_user_zdotdir="${ZDOTDIR:-}"
+                        \\  __zarp_zdotdir_flag=+x
+                        \\  [[ "${(t)ZDOTDIR:-}" == *export* ]] && __zarp_zdotdir_flag=-x
+                        \\  typeset -g +x ZDOTDIR="$__zarp_own_zdotdir"
+                        \\}
+                        \\__zarp_user_dir
+                        \\[[ -f "${ZDOTDIR:-$HOME}/.zshenv" ]] && source "${ZDOTDIR:-$HOME}/.zshenv"
+                        \\__zarp_own_dir
                         \\
                         ,
                     },
                     .{
                         .name = ".zprofile",
                         .body =
-                        \\_zarp_orig="${ZARP_ORIG_ZDOTDIR:-$HOME}"
-                        \\[[ -f "$_zarp_orig/.zprofile" ]] && source "$_zarp_orig/.zprofile"
+                        \\__zarp_user_dir
+                        \\[[ -f "${ZDOTDIR:-$HOME}/.zprofile" ]] && source "${ZDOTDIR:-$HOME}/.zprofile"
+                        \\__zarp_own_dir
                         \\
                         ,
                     },
                     .{
                         .name = ".zshrc",
                         .body =
-                        \\_zarp_orig="${ZARP_ORIG_ZDOTDIR:-$HOME}"
-                        \\if [[ -n "$ZARP_ORIG_ZDOTDIR" ]]; then
-                        \\  export ZDOTDIR="$ZARP_ORIG_ZDOTDIR"
-                        \\else
-                        \\  unset ZDOTDIR
-                        \\fi
-                        \\unset ZARP_ORIG_ZDOTDIR
-                        \\[[ -f "$_zarp_orig/.zshrc" ]] && source "$_zarp_orig/.zshrc"
-                        \\[[ -n "$ZARP_ZSH_INTEGRATION" && -f "$ZARP_ZSH_INTEGRATION" ]] && source "$ZARP_ZSH_INTEGRATION"
-                        \\unset _zarp_orig
-                        \\
-                        ,
-                    },
-                    .{
-                        .name = ".zlogin",
-                        .body =
-                        \\_zarp_orig="${ZARP_ORIG_ZDOTDIR:-$HOME}"
-                        \\[[ -f "$_zarp_orig/.zlogin" ]] && source "$_zarp_orig/.zlogin"
+                        \\# macOS sets HISTFILE from ZDOTDIR in /etc/zshrc: point it at the file of the user again.
+                        \\[[ "${HISTFILE:-}" == "$ZDOTDIR/.zsh_history" ]] && HISTFILE="${__zarp_user_zdotdir:-$HOME}/.zsh_history"
+                        \\__zarp_start_path+=":$PATH"
+                        \\__zarp_user_dir
+                        \\unset __zarp_own_zdotdir __zarp_user_zdotdir __zarp_zdotdir_flag
+                        \\unfunction __zarp_user_dir __zarp_own_dir
+                        \\[[ -f "${ZDOTDIR:-$HOME}/.zshrc" ]] && source "${ZDOTDIR:-$HOME}/.zshrc"
+                        \\[[ -f "${ZARP_ZSH_INTEGRATION:-}" ]] && source "$ZARP_ZSH_INTEGRATION"
                         \\
                         ,
                     },
@@ -347,6 +380,25 @@ pub const Workspace = struct {
         const bak_path = try std.fmt.allocPrint(gpa, "{s}{s}workspace.json.bak", .{ cfg_dir, sep });
         errdefer gpa.free(bak_path);
 
+        var state_lock: ?std.Io.File = null;
+        var owns_state = true;
+        {
+            const lock_path = try std.fmt.allocPrint(gpa, "{s}{s}workspace.lock", .{ cfg_dir, sep });
+            defer gpa.free(lock_path);
+            if (std.Io.Dir.cwd().createFile(io, lock_path, .{
+                .truncate = false,
+                .lock = .exclusive,
+                .lock_nonblocking = true,
+            })) |f| {
+                state_lock = f;
+            } else |err| {
+                // Without a lock file (a read-only folder, a file system without locks) Zarp
+                // works as the only process.
+                if (err == error.WouldBlock) owns_state = false;
+            }
+        }
+        errdefer if (state_lock) |f| f.close(io);
+
         var hist = try history_mod.HistoryStore.init(io, gpa, environ);
         errdefer hist.deinit();
 
@@ -361,6 +413,8 @@ pub const Workspace = struct {
             .state_file_path = state_path,
             .state_tmp_path = tmp_path,
             .state_bak_path = bak_path,
+            .state_lock = state_lock,
+            .owns_state = owns_state,
             .history = hist,
             .commands = cmds,
             .wakeup_fn = wakeup_fn,
@@ -389,6 +443,7 @@ pub const Workspace = struct {
         self.gpa.free(self.state_file_path);
         self.gpa.free(self.state_tmp_path);
         self.gpa.free(self.state_bak_path);
+        if (self.state_lock) |f| f.close(self.io);
     }
 
     pub fn activeTab(self: *Workspace) ?*Tab {
@@ -447,7 +502,7 @@ pub const Workspace = struct {
             norm;
 
         for (self.groups.items) |g| {
-            if (git_info.pathsEqual(g.pathSlice(), group_key)) return g.id;
+            if (git_info.pathsEqual(g.pathSlice(), group_key) and !self.isAloneGroup(g.id)) return g.id;
         }
 
         const gid = self.next_group_id;
@@ -534,7 +589,6 @@ pub const Workspace = struct {
             .cwd = cwd,
             .shell_override = shell_override,
             .integration_script = self.integration_script_path,
-            .custom_name = custom_name,
             .cfg = &self.cfg,
             .wakeup_fn = self.wakeup_fn,
         });
@@ -640,6 +694,8 @@ pub const Workspace = struct {
         const idx = @min(pane_idx, tab.panes.items.len - 1);
         const sess = tab.panes.orderedRemove(idx);
         sess.destroy();
+        // The panes after the closed one moved: the keyboard stays in the same pane.
+        if (idx < tab.active_pane_idx) tab.active_pane_idx -= 1;
         if (tab.active_pane_idx >= tab.panes.items.len) {
             tab.active_pane_idx = tab.panes.items.len - 1;
         }
@@ -684,6 +740,7 @@ pub const Workspace = struct {
         const idx = idx_opt orelse return;
         const tab = self.tabs.orderedRemove(idx);
         const gid = tab.group_id;
+        const was_joined = tab.placement == .joined;
         tab.deinit();
         self.gpa.destroy(tab);
 
@@ -696,7 +753,7 @@ pub const Workspace = struct {
             self.color_picker_target = .none;
         }
 
-        self.pruneEmptyGroup(gid);
+        self.settleGroup(gid, was_joined);
 
         if (self.active_tab_id == id) {
             if (self.tabs.items.len > 0) {
@@ -726,8 +783,184 @@ pub const Workspace = struct {
         }
     }
 
+    /// Keeps a tab in the group of its folder after a `cd`:
+    /// - a repo has its own group; a plain folder shared by several tabs keeps a tab that moves
+    ///   into a subfolder, but a parent folder (`~/Desktop`) must not swallow the repos inside it;
+    /// - a tab that the user dropped into a group stays there, and one that the user took out
+    ///   stays out.
+    fn followFolder(self: *Workspace, tab: *Tab) void {
+        if (tab.placement == .joined) return;
+        var buf: [512]u8 = undefined;
+        const folder = self.tabFolder(tab, &buf);
+        // A pane whose folder is not there now (a disk that is not connected) keeps its group.
+        if (folder.path.len == 0 or folder.held) return;
+        const g = self.findGroup(tab.group_id) orelse return;
+        const tabs_in_group = self.groupTabCount(tab.group_id);
+        // Another tab opened in the group of a tab that was alone: it is a common group now.
+        if (tab.placement == .alone and tabs_in_group > 1) tab.placement = .auto;
+
+        const header = g.pathSlice();
+        if (git_info.pathsEqual(folder.path, header)) return;
+        const header_is_home = git_info.pathsEqual(header, self.home_dir);
+        if (tabs_in_group > 1 and !header_is_home and git_info.isSameOrSubPath(folder.path, header) and
+            (!folder.in_repo or self.isUserMadeGroup(tab.group_id))) return;
+
+        const gid = tab.group_id;
+        if (tab.placement == .auto) {
+            for (self.groups.items) |other| {
+                if (other.id == gid or !git_info.pathsEqual(other.pathSlice(), folder.path)) continue;
+                if (self.isAloneGroup(other.id)) continue;
+                setTabGroup(tab, other.id);
+                self.pruneEmptyGroup(gid);
+                self.state_dirty = true;
+                return;
+            }
+        }
+        if (tabs_in_group == 1) {
+            // The header follows its only tab and keeps its place and color.
+            g.setPath(folder.path);
+            if (header_is_home and g.color == .neutral) g.color = config.GroupColor.fromHash(folder.path);
+        } else {
+            const new_gid = self.findOrCreateGroup(folder.path, null) catch return;
+            setTabGroup(tab, new_gid);
+        }
+        self.state_dirty = true;
+    }
+
+    /// Call after a tab left group `gid`. Drops the group when it is empty. The header of a group
+    /// that the user made can name a folder above its tabs: when the tabs that are left share one
+    /// folder, the header names that folder again and the directory picks their group again.
+    fn settleGroup(self: *Workspace, gid: u32, was_joined: bool) void {
+        self.pruneEmptyGroup(gid);
+        const g = self.findGroup(gid) orelse return;
+        var first_buf: [512]u8 = undefined;
+        var first: []const u8 = "";
+        var user_made = was_joined;
+        for (self.tabs.items) |t| {
+            if (t.group_id != gid) continue;
+            if (t.placement == .joined) user_made = true;
+            var buf: [512]u8 = undefined;
+            const folder = self.tabFolder(t, &buf).path;
+            if (folder.len == 0) return;
+            if (first.len == 0) {
+                @memcpy(first_buf[0..folder.len], folder);
+                first = first_buf[0..folder.len];
+            } else if (!git_info.pathsEqual(first, folder)) return;
+        }
+        if (!user_made) return;
+        g.setPath(first);
+        for (self.tabs.items) |t| {
+            if (t.group_id == gid and t.placement == .joined) t.placement = .auto;
+        }
+    }
+
+    const TabFolder = struct { path: []const u8, in_repo: bool, held: bool = false };
+
+    /// The folder that places a tab: the root of the repo that its active pane is in, or else the
+    /// directory of that pane.
+    fn tabFolder(self: *Workspace, tab: *Tab, buf: *[512]u8) TabFolder {
+        const p = tab.activePane() orelse return .{ .path = "", .in_repo = false };
+        p.mutex.lockUncancelable(self.io);
+        defer p.mutex.unlock(self.io);
+        const in_repo = p.git.is_repo and p.git.repo_root_len > 0;
+        const path = if (in_repo) p.git.repoRootSlice() else p.cwdSlice();
+        const n = @min(path.len, buf.len);
+        @memcpy(buf[0..n], path[0..n]);
+        return .{ .path = buf[0..n], .in_repo = in_repo, .held = p.cwd_held };
+    }
+
+    pub fn groupTabCount(self: *const Workspace, gid: u32) usize {
+        var n: usize = 0;
+        for (self.tabs.items) |t| {
+            if (t.group_id == gid) n += 1;
+        }
+        return n;
+    }
+
+    /// True for the group of a tab that the user took out of another group.
+    fn isAloneGroup(self: *const Workspace, gid: u32) bool {
+        for (self.tabs.items) |t| {
+            if (t.group_id == gid and t.placement == .alone) return self.groupTabCount(gid) == 1;
+        }
+        return false;
+    }
+
+    /// True when the user dropped a tab into this group.
+    fn isUserMadeGroup(self: *const Workspace, gid: u32) bool {
+        for (self.tabs.items) |t| {
+            if (t.group_id == gid and t.placement == .joined) return true;
+        }
+        return false;
+    }
+
+    /// True when `tab` can be dropped into group `gid`: a group holds the folders of one project.
+    pub fn canJoin(self: *Workspace, tab: *Tab, gid: u32) bool {
+        if (tab.group_id == gid) return true;
+        const g = self.findGroup(gid) orelse return false;
+        var buf: [512]u8 = undefined;
+        const folder = self.tabFolder(tab, &buf).path;
+        return folder.len > 0 and project_path.commonProject(g.pathSlice(), folder, self.home_dir) != null;
+    }
+
+    fn setTabGroup(tab: *Tab, gid: u32) void {
+        tab.group_id = gid;
+        for (tab.panes.items) |p| p.group_id = gid;
+    }
+
+    /// Puts `tab` into group `gid`. The header then names the folder that holds all its tabs.
+    fn joinGroup(self: *Workspace, tab: *Tab, gid: u32) void {
+        const g = self.findGroup(gid) orelse return;
+        var buf: [512]u8 = undefined;
+        const folder = self.tabFolder(tab, &buf).path;
+        const same = git_info.pathsEqual(folder, g.pathSlice());
+        if (project_path.commonProject(g.pathSlice(), folder, self.home_dir)) |common| g.setPath(common);
+        for (self.tabs.items) |t| {
+            if (t.group_id == gid and t.placement == .alone) t.placement = if (same) .auto else .joined;
+        }
+        const old_gid = tab.group_id;
+        const was_joined = tab.placement == .joined;
+        setTabGroup(tab, gid);
+        tab.placement = if (same) .auto else .joined;
+        self.settleGroup(old_gid, was_joined);
+    }
+
+    /// Drops `tab_id` before or after group `target_gid`, outside of it. A tab that shares its
+    /// group is taken out and gets a group of its own; a tab alone in its group moves with it.
+    pub fn placeTab(self: *Workspace, tab_id: u64, target_gid: u32, insert_after: bool) void {
+        const tab = self.findTab(tab_id) orelse return;
+        const old_gid = tab.group_id;
+        if (self.groupTabCount(old_gid) <= 1) {
+            self.moveGroup(old_gid, target_gid, insert_after);
+            return;
+        }
+        var buf: [512]u8 = undefined;
+        const folder = self.tabFolder(tab, &buf).path;
+        const path = if (folder.len > 0) folder else self.home_dir;
+        var g: ProjectGroup = .{
+            .id = self.next_group_id,
+            .color = if (git_info.pathsEqual(path, self.home_dir)) .neutral else config.GroupColor.fromHash(path),
+        };
+        g.setPath(path);
+        var at: usize = self.groups.items.len;
+        for (self.groups.items, 0..) |other, i| {
+            if (other.id == target_gid) {
+                at = if (insert_after) i + 1 else i;
+                break;
+            }
+        }
+        self.groups.insert(self.gpa, at, g) catch return;
+        self.next_group_id += 1;
+
+        const was_joined = tab.placement == .joined;
+        setTabGroup(tab, g.id);
+        tab.placement = .alone;
+        self.settleGroup(old_gid, was_joined);
+        self.saveStateAtomic();
+    }
+
     /// Moves `dragged_tab_id` before or after `target_tab_id`. When the target is in another
-    /// group the tab joins that group and stays there (`manual_group`), whatever its directory.
+    /// group of the same project the tab joins that group and stays there. A tab of another
+    /// project goes next to the group.
     pub fn moveTab(
         self: *Workspace,
         dragged_tab_id: u64,
@@ -737,8 +970,11 @@ pub const Workspace = struct {
         if (dragged_tab_id == 0 or target_tab_id == 0 or dragged_tab_id == target_tab_id) return;
         const dragged = self.findTab(dragged_tab_id) orelse return;
         const target = self.findTab(target_tab_id) orelse return;
-        const old_gid = dragged.group_id;
         const new_gid = target.group_id;
+        if (!self.canJoin(dragged, new_gid)) {
+            self.placeTab(dragged_tab_id, new_gid, insert_after);
+            return;
+        }
 
         var src_idx_opt: ?usize = null;
         for (self.tabs.items, 0..) |t, i| {
@@ -760,12 +996,7 @@ pub const Workspace = struct {
         self.tabs.insert(self.gpa, @min(dst_idx, self.tabs.items.len), tab) catch {
             self.tabs.append(self.gpa, tab) catch {};
         };
-        if (old_gid != new_gid) {
-            tab.group_id = new_gid;
-            for (tab.panes.items) |p| p.group_id = new_gid;
-            tab.manual_group = true;
-            self.pruneEmptyGroup(old_gid);
-        }
+        if (tab.group_id != new_gid) self.joinGroup(tab, new_gid);
         self.saveStateAtomic();
     }
 
@@ -1037,7 +1268,7 @@ pub const Workspace = struct {
                 const p = tab.panes.items[pi];
 
                 // Flush any newly executed command from OSC 133;C into history.tsv
-                var cmd_buf: [256]u8 = undefined;
+                var cmd_buf: [session_mod.max_command_bytes]u8 = undefined;
                 var cmd_len: usize = 0;
                 var cwd_buf: [512]u8 = undefined;
                 var cwd_len: usize = 0;
@@ -1087,6 +1318,12 @@ pub const Workspace = struct {
 
                 // Auto-close exited split pane (when user runs `exit` inside a sub-pane)
                 if (!p.alive.load(.acquire)) {
+                    // A shell that ended before its first prompt keeps its tab: closing it at
+                    // every start would empty the saved workspace.
+                    p.mutex.lockUncancelable(self.io);
+                    const keep = p.diedEarly();
+                    p.mutex.unlock(self.io);
+                    if (keep) continue;
                     if (tab.panes.items.len > 1) {
                         self.closePaneAt(tab.id, pi);
                     } else if (self.tabs.items.len > 1) {
@@ -1114,76 +1351,7 @@ pub const Workspace = struct {
                 }
             }
 
-            // Keep every tab aligned with its active project/folder group!
-            // - Stays in its group when moving into subfolders of the same project (except leaving `~` home).
-            // - Automatically moves out into its own (or existing matching) project group when `cd`ing to a different repo/folder.
-            // - A tab the user dragged into a group stays in that group.
-            if (!tab.manual_group) {
-                if (tab.activePane()) |ap| {
-                    var target_buf: [512]u8 = undefined;
-                    var target_len: usize = 0;
-                    ap.mutex.lockUncancelable(self.io);
-                    const in_repo = ap.git.is_repo and ap.git.repo_root_len > 0;
-                    const desired_raw = if (in_repo)
-                        ap.git.repoRootSlice()
-                    else
-                        ap.cwdSlice();
-                    target_len = @min(desired_raw.len, target_buf.len);
-                    @memcpy(target_buf[0..target_len], desired_raw[0..target_len]);
-                    ap.mutex.unlock(self.io);
-
-                    const desired = target_buf[0..target_len];
-                    if (desired.len > 0) {
-                        if (self.findGroup(tab.group_id)) |g| {
-                            const cur_gpath = g.pathSlice();
-                            const cur_is_home = git_info.pathsEqual(cur_gpath, self.home_dir);
-                            var grp_tabs: usize = 0;
-                            for (self.tabs.items) |other| {
-                                if (other.group_id == tab.group_id) grp_tabs += 1;
-                            }
-                            // The header follows the tab: a repo's root, or the folder itself outside a repo.
-                            // Only a plain folder shared by several tabs keeps a tab that moves into a subfolder;
-                            // a parent folder (`~/Desktop`) must not swallow the repos inside it.
-                            const stays_in_group = git_info.pathsEqual(desired, cur_gpath) or
-                                (!in_repo and !cur_is_home and grp_tabs > 1 and git_info.isSameOrSubPath(desired, cur_gpath));
-
-                            if (!stays_in_group) {
-
-                                // Check if another group already owns `desired`
-                                var matching_gid: ?u32 = null;
-                                for (self.groups.items) |other_g| {
-                                    if (other_g.id != tab.group_id and git_info.pathsEqual(other_g.pathSlice(), desired)) {
-                                        matching_gid = other_g.id;
-                                        break;
-                                    }
-                                }
-
-                                if (matching_gid) |mgid| {
-                                    const old_gid = tab.group_id;
-                                    tab.group_id = mgid;
-                                    for (tab.panes.items) |p| p.group_id = mgid;
-                                    self.pruneEmptyGroup(old_gid);
-                                    self.state_dirty = true;
-                                } else if (grp_tabs == 1) {
-                                    // Sole tab in this group: update group header path in place (keeps position & color)
-                                    g.setPath(desired);
-                                    if (cur_is_home and g.color == .neutral) {
-                                        g.color = config.GroupColor.fromHash(desired);
-                                    }
-                                    self.state_dirty = true;
-                                } else {
-                                    // Multiple tabs were sharing the old group -> break this tab out into its own group!
-                                    if (self.findOrCreateGroup(desired, null)) |new_gid| {
-                                        tab.group_id = new_gid;
-                                        for (tab.panes.items) |p| p.group_id = new_gid;
-                                        self.state_dirty = true;
-                                    } else |_| {}
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            self.followFolder(tab);
         }
 
         // Keep active project's .venv + detected commands cache fresh (cached per directory, <1ms on switch)
@@ -1192,6 +1360,9 @@ pub const Workspace = struct {
             const acwd = self.activeCwdCopy(&acwd_buf);
             if (acwd.len > 0) _ = self.commands.ensureDetectedForDir(acwd);
         }
+        // The rows of an open palette point into the stores that changed above.
+        if (self.cmd_palette_open) self.refreshCommandPalette();
+        if (self.history_palette_open) self.refreshHistoryPalette();
 
         // Periodic checkpoint: atomically persist changes within 3s so reboots/crashes never lose tabs!
         if (self.state_dirty and (now - self.last_save_ms) >= 3000) {
@@ -1221,6 +1392,8 @@ pub const Workspace = struct {
         tag: []const u8 = "",
         color: []const u8 = "", // v1 group color or v2 tab override
         manual_group: bool = false,
+        alone: bool = false,
+        active_pane: usize = 0,
         split_dir: []const u8 = "horizontal",
         panes: []SavedPaneV2 = &.{},
     };
@@ -1238,6 +1411,10 @@ pub const Workspace = struct {
     /// Writes `workspace.json.tmp` -> backs up existing file to `.bak` -> atomically renames to `workspace.json`.
     pub fn saveStateAtomic(self: *Workspace) void {
         if (self.tabs.items.len == 0) return;
+        if (!self.owns_state) {
+            self.state_dirty = false;
+            return;
+        }
 
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.gpa);
@@ -1280,7 +1457,16 @@ pub const Workspace = struct {
             appendJsonString(&out, self.gpa, t.tagSlice()) catch return;
             out.appendSlice(self.gpa, ", \"color\": ") catch return;
             appendJsonString(&out, self.gpa, if (t.color_override) |c| c.name() else "") catch return;
-            if (t.manual_group) out.appendSlice(self.gpa, ", \"manual_group\": true") catch return;
+            switch (t.placement) {
+                .auto => {},
+                .joined => out.appendSlice(self.gpa, ", \"manual_group\": true") catch return,
+                .alone => out.appendSlice(self.gpa, ", \"alone\": true") catch return,
+            }
+            if (t.active_pane_idx > 0) {
+                const ap = std.fmt.allocPrint(self.gpa, ", \"active_pane\": {d}", .{t.active_pane_idx}) catch return;
+                defer self.gpa.free(ap);
+                out.appendSlice(self.gpa, ap) catch return;
+            }
             out.appendSlice(self.gpa, ", \"split_dir\": ") catch return;
             appendJsonString(&out, self.gpa, t.split_dir.name()) catch return;
             out.appendSlice(self.gpa, ", \"panes\": [") catch return;
@@ -1328,7 +1514,7 @@ pub const Workspace = struct {
         config.restrictToOwner(self.state_tmp_path, 0o600);
 
         // Step 2: Best-effort backup existing good workspace.json -> .bak
-        if (std.Io.Dir.cwd().readFileAlloc(self.io, self.state_file_path, self.gpa, .limited(512 * 1024))) |prev| {
+        if (std.Io.Dir.cwd().readFileAlloc(self.io, self.state_file_path, self.gpa, .limited(max_state_bytes))) |prev| {
             defer self.gpa.free(prev);
             if (prev.len > 10) {
                 std.Io.Dir.cwd().writeFile(self.io, .{
@@ -1353,8 +1539,10 @@ pub const Workspace = struct {
         self.last_save_ms = session_mod.nowMs(self.io);
     }
 
+    const max_state_bytes = 4 * 1024 * 1024;
+
     fn loadSavedJson(self: *Workspace, path: []const u8) ?std.json.Parsed(SavedWorkspace) {
-        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.gpa, .limited(512 * 1024)) catch return null;
+        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.gpa, .limited(max_state_bytes)) catch return null;
         defer self.gpa.free(bytes);
         // Strip UTF-8 BOM if present (e.g. edited with PowerShell / Notepad)
         const clean = if (bytes.len >= 3 and bytes[0] == 0xEF and bytes[1] == 0xBB and bytes[2] == 0xBF)
@@ -1364,19 +1552,28 @@ pub const Workspace = struct {
         return std.json.parseFromSlice(SavedWorkspace, self.gpa, clean, .{
             .ignore_unknown_fields = true,
             .allocate = .alloc_always,
-        }) catch null;
+        }) catch {
+            if (!self.owns_state) return null;
+            // Keep the unreadable file: the next save would overwrite it, and then the backup too.
+            const kept = std.fmt.allocPrint(self.gpa, "{s}.corrupt", .{path}) catch return null;
+            defer self.gpa.free(kept);
+            std.Io.Dir.rename(.cwd(), path, .cwd(), kept, self.io) catch {};
+            return null;
+        };
     }
 
     pub fn restoreOrInitTabs(self: *Workspace, cols: u16, rows: u16) !void {
         const parsed_opt = self.loadSavedJson(self.state_file_path) orelse self.loadSavedJson(self.state_bak_path);
 
-        if (parsed_opt) |parsed| {
+        if (parsed_opt) |parsed| restore: {
             defer parsed.deinit();
             const sv = parsed.value;
             self.cfg.sidebar_visible = sv.sidebar_visible;
             self.cfg.term_font_size = std.math.clamp(sv.term_font_size, 10.0, 28.0);
             // Before any session exists: each new terminal takes the theme's colors.
             config.setTheme(.fromString(sv.theme));
+            // The tabs belong to the Zarp that already runs.
+            if (!self.owns_state) break :restore;
 
             // Restore explicit v2 groups first preserving exact order, colors & collapsed state
             var group_id_map = std.AutoHashMapUnmanaged(u32, u32).empty;
@@ -1432,16 +1629,16 @@ pub const Workspace = struct {
                     false,
                 ) catch continue;
 
-                tab.manual_group = st.manual_group and mapped_gid != null;
+                if (mapped_gid != null) {
+                    tab.placement = if (st.manual_group) .joined else if (st.alone) .alone else .auto;
+                }
                 tab.split_dir = SplitDir.fromString(st.split_dir);
                 if (st.panes.len > 0) {
                     tab.pane_weights[0] = st.panes[0].weight;
                     if (st.panes[0].last_cmd.len > 0 and tab.panes.items.len > 0) {
                         const p0 = tab.panes.items[0];
                         p0.mutex.lockUncancelable(self.io);
-                        const rn = @min(st.panes[0].last_cmd.len, p0.relaunch_cmd.len);
-                        @memcpy(p0.relaunch_cmd[0..rn], st.panes[0].last_cmd[0..rn]);
-                        p0.relaunch_cmd_len = rn;
+                        p0.setSavedRelaunch(st.panes[0].last_cmd);
                         p0.mutex.unlock(self.io);
                     }
                 }
@@ -1474,6 +1671,7 @@ pub const Workspace = struct {
                     }
                     tab.normalizeWeights();
                 }
+                tab.active_pane_idx = @min(st.active_pane, tab.panes.items.len - 1);
             }
 
             // Prune any saved groups that ended up empty
@@ -1500,7 +1698,22 @@ pub const Workspace = struct {
 
 fn appendJsonString(out: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const u8) !void {
     try out.append(gpa, '"');
-    for (s) |c| {
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c >= 0x80) {
+            // One invalid byte would make the whole file unreadable.
+            const len = std.unicode.utf8ByteSequenceLength(c) catch 1;
+            const end = @min(i + len, s.len);
+            if (std.unicode.utf8ValidateSlice(s[i..end])) {
+                try out.appendSlice(gpa, s[i..end]);
+                i = end;
+            } else {
+                try out.appendSlice(gpa, "\xef\xbf\xbd");
+                i += 1;
+            }
+            continue;
+        }
         switch (c) {
             '"' => try out.appendSlice(gpa, "\\\""),
             '\\' => try out.appendSlice(gpa, "\\\\"),
@@ -1509,6 +1722,7 @@ fn appendJsonString(out: *std.ArrayList(u8), gpa: std.mem.Allocator, s: []const 
             '\t' => try out.appendSlice(gpa, "\\t"),
             else => if (c >= 0x20) try out.append(gpa, c),
         }
+        i += 1;
     }
     try out.append(gpa, '"');
 }

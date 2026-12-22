@@ -5,6 +5,7 @@ const config = @import("config.zig");
 const git_info = @import("git_info.zig");
 const pty_mod = @import("pty.zig");
 const session_mod = @import("session.zig");
+const url_detect = @import("url_detect.zig");
 const workspace_mod = @import("workspace.zig");
 const key_encoder = @import("key_encoder.zig");
 const renderer_mod = @import("renderer.zig");
@@ -61,6 +62,50 @@ fn isSessionVisible(session_id: u64) bool {
     return false;
 }
 
+fn findSession(ws: *workspace_mod.Workspace, id: u64) ?*session_mod.Session {
+    for (ws.tabs.items) |tab| {
+        for (tab.panes.items) |p| {
+            if (p.id == id) return p;
+        }
+    }
+    return null;
+}
+
+/// Tells programs that asked for it (mode 1004) when their pane gets or loses the keyboard.
+fn syncFocusReports(ws: *workspace_mod.Workspace, window: *sdl.SDL_Window, io: std.Io, focused_id: *u64) void {
+    const has_focus = (sdl.SDL_GetWindowFlags(window) & sdl.SDL_WINDOW_INPUT_FOCUS) != 0;
+    const now: ?*session_mod.Session = if (has_focus) ws.activeSession() else null;
+    const id: u64 = if (now) |s| s.id else 0;
+    if (id == focused_id.*) return;
+    if (findSession(ws, focused_id.*)) |old| reportFocus(old, io, "\x1b[O");
+    if (now) |s| reportFocus(s, io, "\x1b[I");
+    focused_id.* = id;
+}
+
+fn reportFocus(sess: *session_mod.Session, io: std.Io, seq: []const u8) void {
+    sess.mutex.lockUncancelable(io);
+    const wanted = sess.terminal.modes.get(.focus_event);
+    sess.mutex.unlock(io);
+    if (wanted) sess.pty.write(seq) catch {};
+}
+
+/// How much larger than 100% text and buttons are drawn. On macOS the pixel density says it; on
+/// Windows that is always 1 and the display scale says it.
+fn uiScale(window: *sdl.SDL_Window) f32 {
+    const scale = if (builtin.os.tag == .macos) sdl.SDL_GetWindowPixelDensity(window) else sdl.SDL_GetWindowDisplayScale(window);
+    return @max(1.0, scale);
+}
+
+/// True when Alt and this key type a character in the layout of the user, such as `@`.
+fn altTypesText(ev: sdl.SDL_KeyboardEvent) bool {
+    if ((ev.mod & sdl.SDL_KMOD_ALT) == 0) return false;
+    if (builtin.os.tag == .macos) return true;
+    if ((ev.mod & sdl.SDL_KMOD_RALT) == 0) return false;
+    // SDL calls AltGr "mode". A layout without it gives the same key with and without.
+    const plain = sdl.SDL_GetKeyFromScancode(ev.scancode, sdl.SDL_KMOD_NONE, false);
+    return sdl.SDL_GetKeyFromScancode(ev.scancode, sdl.SDL_KMOD_MODE, false) != plain;
+}
+
 fn syncVisiblePaneIds(ws: *workspace_mod.Workspace) void {
     const tab = ws.activeTab();
     for (&g_visible_pane_ids, 0..) |*slot, i| {
@@ -82,11 +127,23 @@ fn onPtyWakeup(session_id: u64, throttled_bg: bool) void {
     _ = sdl.SDL_PushEvent(&ev);
 }
 
+/// When Cmd+W was pressed last (see SDL_EVENT_WINDOW_CLOSE_REQUESTED).
+var g_cmd_w_ms: i64 = -1000;
+/// The key that is down was sent as a control code: the text that macOS makes of it is dropped.
+var g_drop_key_text = false;
+
 const MouseTrackState = struct {
     last_col: i32 = -1,
     last_row: i32 = -1,
     last_pane_idx: usize = 0,
     held_btn: ?u8 = null,
+    /// The pane that got the press. Its program gets the rest of the drag and the release,
+    /// also when another tab shows by then.
+    held_session_id: u64 = 0,
+    /// The pointer moved since the button went down in a program that reads the mouse.
+    drag_started: bool = false,
+    /// This drag made Claude Code stop following new output (see `holdViewForDrag`).
+    view_held: bool = false,
     sel_pane_idx: usize = 0,
     sel_autoscroll: ghostty_vt.SelectionGesture.Autoscroll = .none,
     last_autoscroll_ms: i64 = 0,
@@ -126,6 +183,9 @@ var g_img: ImagePreviewState = .{};
 var g_update: updater.State = .{};
 var g_update_dir: [600]u8 = undefined;
 var g_update_dir_len: usize = 0;
+/// The file that remembers which package the updater downloaded.
+var g_update_record: [600]u8 = undefined;
+var g_update_record_len: usize = 0;
 
 const UpdateJob = enum { check, download, reveal };
 
@@ -133,10 +193,10 @@ fn updateWorker(io: std.Io, job: UpdateJob) void {
     switch (job) {
         .check => if (updater.parseVersion(zarp_build.version)) |current| {
             // A package of this version or an older one was installed already: remove it.
-            if (g_update_dir_len > 0) updater.cleanDownloads(io, g_update_dir[0..g_update_dir_len], current);
+            updater.cleanDownloads(io, g_update_record[0..g_update_record_len], current);
             updater.check(io, &g_update, current);
         },
-        .download => updater.download(io, &g_update, g_update_dir[0..g_update_dir_len]),
+        .download => updater.download(io, &g_update, g_update_dir[0..g_update_dir_len], g_update_record[0..g_update_record_len]),
         .reveal => updater.reveal(io, &g_update),
     }
     g_update.busy.store(false, .release);
@@ -332,11 +392,15 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
 
-    pty_mod.initProcessEnv(gpa);
+    pty_mod.initProcessEnv(gpa, init.environ_map);
     ghostty_vt.sys.decode_png = &decodePngSdl;
 
     // Do not hijack SIGINT/SIGTERM inside SDL so forked shells inherit clean default signals.
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+    // A held key repeats, as terminals do, instead of opening the menu of accents.
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_MAC_PRESS_AND_HOLD, "0");
+    // Cmd+W closes a pane, and the menu of SDL also asks to close the window: Zarp decides.
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
 
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO | sdl.SDL_INIT_EVENTS)) {
         std.log.err("SDL_Init failed: {s}", .{sdl.SDL_GetError()});
@@ -383,6 +447,12 @@ pub fn main(init: std.process.Init) !void {
     if (std.fmt.bufPrint(&g_update_dir, "{s}" ++ std.fs.path.sep_str ++ "Downloads", .{config.AppConfig.homeDir(init.environ_map)})) |dir| {
         g_update_dir_len = dir.len;
     } else |_| {}
+    if (config.AppConfig.configDirPath(gpa, init.environ_map)) |cfg_dir| {
+        defer gpa.free(cfg_dir);
+        if (std.fmt.bufPrint(&g_update_record, "{s}" ++ std.fs.path.sep_str ++ "update_package.txt", .{cfg_dir})) |path| {
+            g_update_record_len = path.len;
+        } else |_| {}
+    } else |_| {}
     var last_update_check_ms: i64 = session_mod.nowMs(io);
     if (update_checks) _ = startUpdateJob(io, .check);
 
@@ -398,7 +468,7 @@ pub fn main(init: std.process.Init) !void {
     var fb_w: c_int = 1360;
     var fb_h: c_int = 840;
     _ = sdl.SDL_GetWindowSizeInPixels(window, &fb_w, &fb_h);
-    var dpi_scale: f32 = @max(1.0, sdl.SDL_GetWindowPixelDensity(window));
+    var dpi_scale: f32 = uiScale(window);
 
     const initial_layout = rend.computeLayout(&ws, fb_w, fb_h, dpi_scale);
     try ws.restoreOrInitTabs(initial_layout.cols, initial_layout.rows);
@@ -425,6 +495,7 @@ pub fn main(init: std.process.Init) !void {
     var last_click_ms: i64 = 0;
     var last_click_tab_id: u64 = 0;
     var last_tick_ms: i64 = session_mod.nowMs(io);
+    var focused_session_id: u64 = 0;
 
     while (running) {
         const now = session_mod.nowMs(io);
@@ -483,6 +554,7 @@ pub fn main(init: std.process.Init) !void {
                     }
                 }
                 if (p.tickSelectionRepair()) sel_repair_pending = true;
+                p.tickDraftRestore();
             }
         }
 
@@ -580,6 +652,7 @@ pub fn main(init: std.process.Init) !void {
             _ = startUpdateJob(io, .check);
         }
         if (syncUpdateChip(&rend)) needs_redraw = true;
+        syncFocusReports(&ws, window, io, &focused_session_id);
 
         status_anim = ws.cfg.sidebar_visible and !was_hidden and anyTabAnimates(&ws);
         if (status_anim and now2 - last_status_anim_ms >= renderer_mod.status_anim_ms) {
@@ -641,7 +714,10 @@ fn handleEvent(
     }
 
     switch (ev.type) {
-        sdl.SDL_EVENT_QUIT => {
+        sdl.SDL_EVENT_QUIT, sdl.SDL_EVENT_WINDOW_CLOSE_REQUESTED => {
+            // The key was handled above as "close the pane"; this is the echo of the menu.
+            if (ev.type == sdl.SDL_EVENT_WINDOW_CLOSE_REQUESTED and
+                session_mod.nowMs(io) - g_cmd_w_ms < 500) return false;
             ws.saveStateAtomic();
             running.* = false;
             return false;
@@ -653,7 +729,7 @@ fn handleEvent(
         sdl.SDL_EVENT_WINDOW_EXPOSED,
         => {
             _ = sdl.SDL_GetWindowSizeInPixels(window, fb_w, fb_h);
-            const new_scale = @max(1.0, sdl.SDL_GetWindowPixelDensity(window));
+            const new_scale = uiScale(window);
             if (@abs(new_scale - dpi_scale.*) > 0.01) {
                 dpi_scale.* = new_scale;
                 rend.atlas.resetAtlas();
@@ -670,6 +746,10 @@ fn handleEvent(
             // Control keys (Ctrl+C, Enter, Tab, Esc) are encoded in SDL_EVENT_KEY_DOWN;
             // never forward raw ASCII control bytes from TEXT_INPUT (prevents double ^C on macOS).
             if (txt.len == 1 and txt[0] < 0x20) return false;
+            if (g_drop_key_text) {
+                g_drop_key_text = false;
+                return false;
+            }
 
             if (ws.cmd_palette_open) {
                 appendTextToBuf(&ws.cmd_query, &ws.cmd_query_len, txt);
@@ -696,7 +776,9 @@ fn handleEvent(
                 return true;
             }
             if (ws.activeSession()) |active| {
-                active.writeInput(txt);
+                // Option+Space types a no-break space on macOS. After Option+1 (`|`) it slips in
+                // easily, and the shell takes it as a part of the next word.
+                active.writeInput(if (std.mem.eql(u8, txt, "\xc2\xa0")) " " else txt);
             }
             return true;
         },
@@ -710,6 +792,7 @@ fn handleEvent(
             const gui = (mod & sdl.SDL_KMOD_GUI) != 0;
             const is_macos = (builtin.os.tag == .macos);
             const app_mod = if (is_macos) gui else (ctrl and shift);
+            g_drop_key_text = false;
 
             // Live Ctrl/Cmd hover underline when pressing modifier over a URL
             if (key == sdl.SDLK_LCTRL or key == sdl.SDLK_RCTRL or key == sdl.SDLK_LGUI or key == sdl.SDLK_RGUI) {
@@ -1163,7 +1246,7 @@ fn handleEvent(
 
             // Ctrl+Space: Split console horizontally (same group & cwd, like Warp!)
             // Ctrl+Shift+Space: Split console vertically (top / bottom)
-            if (ctrl and !alt and key == sdl.SDLK_SPACE) {
+            if (ctrl and !alt and !gui and key == sdl.SDLK_SPACE) {
                 const dir: workspace_mod.SplitDir = if (shift) .vertical else .horizontal;
                 const m = rend.layout;
                 _ = ws.splitActiveTab(dir, m.cols, m.rows) catch {};
@@ -1214,6 +1297,7 @@ fn handleEvent(
             }
             // Ctrl+Shift+W / Cmd+W: Close active split pane (or tab if single pane)
             if (app_mod and key == sdl.SDLK_W) {
+                g_cmd_w_ms = session_mod.nowMs(io);
                 ws.closeActivePane();
                 return true;
             }
@@ -1309,13 +1393,30 @@ fn handleEvent(
 
             // 4. Forward encoded keystroke to active terminal pane
             if (ws.activeSession()) |active| {
+                // A question of Claude Code takes no keys while the prompt holds an unsent message.
+                // The first arrow puts the message aside; the next ones move through the answers.
+                if ((key == sdl.SDLK_UP or key == sdl.SDLK_DOWN) and !ctrl and !alt and !shift and !gui and
+                    active.stashDraftForQuestion()) return true;
+
                 active.mutex.lockUncancelable(io);
-                const app_cursor = active.terminal.modes.get(.cursor_keys);
+                const key_opts: ghostty_vt.input.KeyEncodeOptions = .fromTerminal(&active.terminal);
+                const csi_enter = active.is_claude or !active.at_prompt or key_opts.modify_other_keys_state_2;
                 active.mutex.unlock(io);
 
+                const alt_is_text = altTypesText(ev.key);
+                var kitty_buf: [64]u8 = undefined;
                 var seq_buf: [32]u8 = undefined;
-                const seq = key_encoder.encodeKeyDown(key, mod, app_cursor, &seq_buf);
+                // Cmd keys are Zarp's own, so they keep their classic codes.
+                const seq = if (key_opts.kitty_flags.int() != 0 and !gui)
+                    key_encoder.encodeKitty(ev.key, key_opts, alt_is_text, &kitty_buf)
+                else
+                    key_encoder.encodeKeyDown(key, mod, .{
+                        .app_cursor_keys = key_opts.cursor_key_application,
+                        .csi_enter = csi_enter,
+                        .alt_is_text = alt_is_text,
+                    }, &seq_buf);
                 if (seq.len > 0) {
+                    g_drop_key_text = ctrl and !alt and key_encoder.isPrintable(key);
                     active.writeInput(seq);
                     return true;
                 }
@@ -1325,6 +1426,17 @@ fn handleEvent(
 
         sdl.SDL_EVENT_KEY_UP => {
             const key = ev.key.key;
+            g_drop_key_text = false;
+            if (ws.activeSession()) |active| {
+                active.mutex.lockUncancelable(io);
+                const key_opts: ghostty_vt.input.KeyEncodeOptions = .fromTerminal(&active.terminal);
+                active.mutex.unlock(io);
+                if (key_opts.kitty_flags.report_events and (ev.key.mod & sdl.SDL_KMOD_GUI) == 0) {
+                    var kitty_buf: [64]u8 = undefined;
+                    const seq = key_encoder.encodeKitty(ev.key, key_opts, altTypesText(ev.key), &kitty_buf);
+                    if (seq.len > 0) active.pty.write(seq) catch {};
+                }
+            }
             if (key == sdl.SDLK_LCTRL or key == sdl.SDLK_RCTRL or key == sdl.SDLK_LGUI or key == sdl.SDLK_RGUI) {
                 return updateHoveredLink(ws, rend, mouse_x.*, mouse_y.*, mouse_track);
             }
@@ -1349,6 +1461,8 @@ fn handleEvent(
                         if (bracketed) active.writeInput("\x1b[200~");
                         active.writeInput(quoted);
                         if (bracketed) active.writeInput("\x1b[201~");
+                        // Several files arrive one by one: keep them apart.
+                        active.writeInput(" ");
                         return true;
                     }
                 }
@@ -1357,8 +1471,8 @@ fn handleEvent(
         },
 
         sdl.SDL_EVENT_MOUSE_MOTION => {
-            mouse_x.* = ev.motion.x * dpi_scale.*;
-            mouse_y.* = ev.motion.y * dpi_scale.*;
+            mouse_x.* = ev.motion.x * sdl.SDL_GetWindowPixelDensity(window);
+            mouse_y.* = ev.motion.y * sdl.SDL_GetWindowPixelDensity(window);
             // On an `[Image #N]` Zarp shows the picture itself and the program is not told the
             // pointer is there, so a mod of its own does not open a second, slower preview.
             const over_image = updateImageHover(ws, rend, io, mouse_x.*, mouse_y.*, mouse_track.held_btn != null or dragging_selection.*);
@@ -1444,7 +1558,7 @@ fn handleEvent(
                 const bypass_mouse = (mod & sdl.SDL_KMOD_SHIFT) != 0 or (builtin.os.tag == .macos and (mod & sdl.SDL_KMOD_ALT) != 0);
                 if (mouse_track.held_btn != null or !bypass_mouse) {
                     const target_pidx: ?usize = if (mouse_track.held_btn != null)
-                        mouse_track.last_pane_idx
+                        heldPaneIndex(ws, mouse_track)
                     else
                         rend.paneIndexAt(mouse_x.*, mouse_y.*);
                     if (target_pidx) |raw_pidx| {
@@ -1463,7 +1577,11 @@ fn handleEvent(
                                         const btn_code: u8 = mouse_track.held_btn orelse 3;
                                         var seq_buf: [32]u8 = undefined;
                                         const seq = key_encoder.encodeMouse(.motion, btn_code, cell.col, cell.row, mod, m_modes.sgr, &seq_buf);
-                                        if (seq.len > 0) sess.pty.write(seq) catch {};
+                                        if (seq.len > 0) sess.pty.writeEvent(seq);
+                                        if (btn_code == 0 and !mouse_track.drag_started) {
+                                            mouse_track.drag_started = true;
+                                            holdViewForDrag(sess, mouse_track, m_modes);
+                                        }
                                     }
                                 }
                             }
@@ -1475,9 +1593,17 @@ fn handleEvent(
         },
 
         sdl.SDL_EVENT_MOUSE_BUTTON_DOWN => {
-            mouse_x.* = ev.button.x * dpi_scale.*;
-            mouse_y.* = ev.button.y * dpi_scale.*;
+            mouse_x.* = ev.button.x * sdl.SDL_GetWindowPixelDensity(window);
+            mouse_y.* = ev.button.y * sdl.SDL_GetWindowPixelDensity(window);
             const btn = ev.button.button;
+            // The side buttons of a mouse have no meaning here, and are not a left click.
+            if (btn != sdl.SDL_BUTTON_LEFT and btn != sdl.SDL_BUTTON_MIDDLE and btn != sdl.SDL_BUTTON_RIGHT) return false;
+            // A program already follows a drag: one button at a time. The same button again
+            // means that its release got lost.
+            if (mouse_track.held_btn) |held| {
+                if (buttonCode(btn) != held and findSession(ws, mouse_track.held_session_id) != null) return false;
+                mouse_track.held_btn = null;
+            }
 
             if (rend.hitTest(mouse_x.*, mouse_y.*)) |hit| {
                 if (hit.kind != .search_box) ws.search_focused = false;
@@ -1764,6 +1890,8 @@ fn handleEvent(
             if (rend.layout.term_rect.contains(mouse_x.*, mouse_y.*)) {
                 if (rend.paneIndexAt(mouse_x.*, mouse_y.*)) |pidx| {
                     ws.focusPaneIndex(pidx);
+                    // The title bar of a split pane is not a part of its program's screen.
+                    if (rend.layout.pane_count > 1 and mouse_y.* < rend.layout.panes[pidx].grid_rect.y) return true;
 
                     const mod = sdl.SDL_GetModState();
                     const link_mod = if (builtin.os.tag == .macos)
@@ -1775,7 +1903,7 @@ fn handleEvent(
                     if (btn == sdl.SDL_BUTTON_LEFT and link_mod) {
                         if (ws.activeSession()) |active| {
                             const cell = pixelToCell(rend.layout.panes[pidx], rend.layout, mouse_x.*, mouse_y.*);
-                            var url_buf: [512]u8 = undefined;
+                            var url_buf: [url_detect.max_url_bytes]u8 = undefined;
                             if (active.urlAtViewportCell(cell.col, cell.row, &url_buf)) |link| {
                                 _ = sdl.SDL_OpenURL(link.url.ptr);
                                 return true;
@@ -1792,17 +1920,18 @@ fn handleEvent(
                             const m_modes = queryMouseModes(active, io);
                             if (m_modes.enabled) {
                                 active.resetSelectionGesture();
-                                const btn_code: u8 = switch (btn) {
-                                    sdl.SDL_BUTTON_LEFT => 0,
-                                    sdl.SDL_BUTTON_MIDDLE => 1,
-                                    sdl.SDL_BUTTON_RIGHT => 2,
-                                    else => 0,
-                                };
+                                // The program makes its own selection now. An old one of Zarp would
+                                // take the next Cmd+C / Ctrl+C.
+                                active.clearSelection();
+                                const btn_code = buttonCode(btn);
                                 const cell = pixelToCell(rend.layout.panes[pidx], rend.layout, mouse_x.*, mouse_y.*);
                                 mouse_track.last_col = cell.col;
                                 mouse_track.last_row = cell.row;
                                 mouse_track.last_pane_idx = pidx;
                                 mouse_track.held_btn = btn_code;
+                                mouse_track.held_session_id = active.id;
+                                mouse_track.drag_started = false;
+                                mouse_track.view_held = false;
                                 _ = sdl.SDL_CaptureMouse(true);
                                 var seq_buf: [32]u8 = undefined;
                                 const seq = key_encoder.encodeMouse(.press, btn_code, cell.col, cell.row, mod, m_modes.sgr, &seq_buf);
@@ -1842,8 +1971,8 @@ fn handleEvent(
         },
 
         sdl.SDL_EVENT_MOUSE_BUTTON_UP => {
-            mouse_x.* = ev.button.x * dpi_scale.*;
-            mouse_y.* = ev.button.y * dpi_scale.*;
+            mouse_x.* = ev.button.x * sdl.SDL_GetWindowPixelDensity(window);
+            mouse_y.* = ev.button.y * sdl.SDL_GetWindowPixelDensity(window);
             const btn = ev.button.button;
 
             if (btn == sdl.SDL_BUTTON_LEFT) {
@@ -1871,6 +2000,11 @@ fn handleEvent(
                     return true;
                 }
 
+                // The drop targets come from the last frame. The pointer can have moved since.
+                if (ws.dragging_tab_id != 0 or ws.dragging_group_id != 0) {
+                    rend.renderFrame(ws, fb_w.*, fb_h.*, dpi_scale.*, mouse_x.*, mouse_y.*, session_mod.nowMs(io));
+                }
+
                 // Finish Sidebar Tab Drag-to-Reorder!
                 if (ws.dragging_tab_id != 0) {
                     if (ws.drag_drop_target_tab_id != 0) {
@@ -1880,10 +2014,7 @@ fn handleEvent(
                             ws.drag_drop_after,
                         );
                     } else if (ws.drag_drop_target_group_id != 0) {
-                        // Dropped on another group's header: the tab's whole group moves there.
-                        if (ws.findTab(ws.dragging_tab_id)) |dt| {
-                            ws.moveGroup(dt.group_id, ws.drag_drop_target_group_id, ws.drag_drop_after);
-                        }
+                        ws.placeTab(ws.dragging_tab_id, ws.drag_drop_target_group_id, ws.drag_drop_after);
                     }
                     ws.dragging_tab_id = 0;
                     ws.drag_candidate_tab_id = 0;
@@ -1911,19 +2042,28 @@ fn handleEvent(
             }
 
             if (mouse_track.held_btn) |held| {
+                if (buttonCode(btn) != held) return false;
+                // The pane is on screen, or another tab took its place during the drag.
+                const shown_pidx = heldPaneIndex(ws, mouse_track);
                 mouse_track.held_btn = null;
                 _ = sdl.SDL_CaptureMouse(false);
-                if (ws.activeTab()) |tab| {
-                    const pidx = @min(mouse_track.last_pane_idx, tab.panes.items.len - 1);
-                    const sess = tab.panes.items[pidx];
+                if (findSession(ws, mouse_track.held_session_id)) |sess| {
                     const m_modes = queryMouseModes(sess, io);
                     if (m_modes.enabled and !m_modes.x10_only) {
                         const mod = sdl.SDL_GetModState();
-                        const pl = rend.layout.panes[@min(pidx, rend.layout.pane_count - 1)];
-                        const cell = pixelToCell(pl, rend.layout, mouse_x.*, mouse_y.*);
+                        var col = mouse_track.last_col;
+                        var row = mouse_track.last_row;
+                        if (shown_pidx) |pidx| {
+                            if (pidx < rend.layout.pane_count) {
+                                const cell = pixelToCell(rend.layout.panes[pidx], rend.layout, mouse_x.*, mouse_y.*);
+                                col = cell.col;
+                                row = cell.row;
+                            }
+                        }
                         var seq_buf: [32]u8 = undefined;
-                        const seq = key_encoder.encodeMouse(.release, held, cell.col, cell.row, mod, m_modes.sgr, &seq_buf);
+                        const seq = key_encoder.encodeMouse(.release, held, col, row, mod, m_modes.sgr, &seq_buf);
                         if (seq.len > 0) sess.pty.write(seq) catch {};
+                        if (mouse_track.view_held) sendWheelNotch(sess, mouse_track, m_modes, .wheel_down);
                     }
                 }
             }
@@ -2025,12 +2165,25 @@ fn handleEvent(
                             var seq_buf: [32]u8 = undefined;
                             const seq = key_encoder.encodeMouse(kind, 0, cell.col, cell.row, mod, m_modes.sgr, &seq_buf);
                             var sent: u32 = 0;
-                            while (seq.len > 0 and sent < @min(@abs(notches), 8)) : (sent += 1) sess.pty.write(seq) catch {};
+                            while (seq.len > 0 and sent < @min(@abs(notches), 8)) : (sent += 1) sess.pty.writeEvent(seq);
                             return true;
                         }
                         // Three lines a notch of travel.
                         const lines = image_preview.wheelSteps(&mouse_track.wheel_term, dy, 3.0);
                         if (lines == 0) return true;
+                        if (m_modes.wheel_keys and !dragging_selection.*) {
+                            // A full-screen program without mouse support (less, man, git log)
+                            // has no scrollback to show: it scrolls with the arrow keys.
+                            const arrow = if (lines > 0)
+                                (if (m_modes.app_cursor) "\x1bOA" else "\x1b[A")
+                            else
+                                (if (m_modes.app_cursor) "\x1bOB" else "\x1b[B");
+                            var keys_buf: [3 * 24]u8 = undefined;
+                            const n = @min(@abs(lines), 24);
+                            for (0..n) |i| @memcpy(keys_buf[i * 3 ..][0..3], arrow);
+                            sess.pty.writeEvent(keys_buf[0 .. n * 3]);
+                            return true;
+                        }
                         sess.scrollBy(-@as(isize, lines));
                         if (dragging_selection.*) {
                             const spidx = @min(mouse_track.sel_pane_idx, @min(tab.panes.items.len - 1, rend.layout.pane_count - 1));
@@ -2064,7 +2217,27 @@ const MouseModes = struct {
     button_event: bool = false,
     any_event: bool = false,
     sgr: bool = false,
+    /// The wheel sends arrow keys: alternate screen with mode 1007, on by default.
+    wheel_keys: bool = false,
+    app_cursor: bool = false,
 };
+
+fn buttonCode(btn: u8) u8 {
+    return switch (btn) {
+        sdl.SDL_BUTTON_MIDDLE => 1,
+        sdl.SDL_BUTTON_RIGHT => 2,
+        else => 0,
+    };
+}
+
+/// The place in the active tab of the pane that got the press, or null when it is not on screen.
+fn heldPaneIndex(ws: *workspace_mod.Workspace, mouse_track: *const MouseTrackState) ?usize {
+    const tab = ws.activeTab() orelse return null;
+    for (tab.panes.items, 0..) |p, i| {
+        if (p.id == mouse_track.held_session_id) return i;
+    }
+    return null;
+}
 
 fn queryMouseModes(sess: *session_mod.Session, io: std.Io) MouseModes {
     sess.mutex.lockUncancelable(io);
@@ -2080,7 +2253,24 @@ fn queryMouseModes(sess: *session_mod.Session, io: std.Io) MouseModes {
         .button_event = btn,
         .any_event = any,
         .sgr = sgr,
+        .wheel_keys = sess.terminal.screens.active_key == .alternate and sess.terminal.modes.get(.mouse_alternate_scroll),
+        .app_cursor = sess.terminal.modes.get(.cursor_keys),
     };
+}
+
+/// While Claude Code works, its fullscreen view follows new output: the text moves up under a
+/// drag, and the selection grows to the top of the screen. One notch up makes the view stay, and
+/// the start of the selection stays on its text. The release sends the notch back.
+fn holdViewForDrag(sess: *session_mod.Session, mouse_track: *MouseTrackState, m_modes: MouseModes) void {
+    if (!sess.claudeIsWorking()) return;
+    mouse_track.view_held = true;
+    sendWheelNotch(sess, mouse_track, m_modes, .wheel_up);
+}
+
+fn sendWheelNotch(sess: *session_mod.Session, mouse_track: *const MouseTrackState, m_modes: MouseModes, kind: key_encoder.MouseEventKind) void {
+    var seq_buf: [32]u8 = undefined;
+    const seq = key_encoder.encodeMouse(kind, 0, mouse_track.last_col, mouse_track.last_row, 0, m_modes.sgr, &seq_buf);
+    if (seq.len > 0) sess.pty.write(seq) catch {};
 }
 
 fn pasteClipboard(ws: *workspace_mod.Workspace, io: std.Io) void {
@@ -2153,7 +2343,7 @@ fn startEdit(ws: *workspace_mod.Workspace, tab: *workspace_mod.Tab, mode: worksp
         .edit_tag => tab.tagSlice(),
         .none => "",
     };
-    const n = @min(init_txt.len, ws.edit_buf.len);
+    const n = sanitize.truncateUtf8(init_txt, ws.edit_buf.len).len;
     @memcpy(ws.edit_buf[0..n], init_txt[0..n]);
     ws.edit_len = n;
     ws.edit_line.selectAll(n);
@@ -2196,10 +2386,9 @@ fn selectionGridPos(
 }
 
 fn appendTextToBuf(buf: []u8, len: *usize, txt: []const u8) void {
-    const avail = buf.len - len.*;
-    const n = @min(avail, txt.len);
-    @memcpy(buf[len.* .. len.* + n], txt[0..n]);
-    len.* += n;
+    const part = sanitize.truncateUtf8(txt, buf.len - len.*);
+    @memcpy(buf[len.*..][0..part.len], part);
+    len.* += part.len;
 }
 
 fn updateHoveredLink(
@@ -2223,7 +2412,7 @@ fn updateHoveredLink(
                     const pl = rend.layout.panes[pidx];
                     if (pl.grid_rect.contains(mx, my)) {
                         const cell = pixelToCell(pl, rend.layout, mx, my);
-                        var url_buf: [512]u8 = undefined;
+                        var url_buf: [url_detect.max_url_bytes]u8 = undefined;
                         if (tab.panes.items[pidx].urlAtViewportCell(cell.col, cell.row, &url_buf)) |link| {
                             var hl: renderer_mod.HoveredLink = .{
                                 .pane_idx = pidx,
@@ -2231,7 +2420,7 @@ fn updateHoveredLink(
                                 .start_col = link.start_col,
                                 .end_row = link.end_row,
                                 .end_col = link.end_col,
-                                .url_len = @min(link.url.len, 512),
+                                .url_len = link.url.len,
                             };
                             @memcpy(hl.url_buf[0..hl.url_len], link.url[0..hl.url_len]);
                             rend.hovered_link = hl;
@@ -2331,11 +2520,12 @@ fn acceptBranchPickerRow(ws: *workspace_mod.Workspace, row_idx: usize) void {
 
 fn relaunchSavedPaneCommand(ws: *workspace_mod.Workspace) void {
     const active = ws.activeSession() orelse return;
-    var cmd_buf: [256]u8 = undefined;
+    var cmd_buf: [session_mod.max_command_bytes]u8 = undefined;
     var cmd_len: usize = 0;
     {
         active.mutex.lockUncancelable(ws.io);
-        const rc = active.relaunchSlice();
+        // The folder of the command is not there: it would run in the home folder.
+        const rc = if (active.cwd_held) "" else active.relaunchSlice();
         cmd_len = @min(rc.len, cmd_buf.len);
         @memcpy(cmd_buf[0..cmd_len], rc[0..cmd_len]);
         active.mutex.unlock(ws.io);

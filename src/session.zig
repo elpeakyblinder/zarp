@@ -7,6 +7,11 @@ const pty_mod = @import("pty.zig");
 const url_detect = @import("url_detect.zig");
 const image_preview = @import("image_preview.zig");
 const sanitize = @import("sanitize.zig");
+const claude_prompt = @import("claude_prompt.zig");
+
+/// The longest command that history and "relaunch" keep. A longer one is not kept at all: a cut
+/// command can do something else than the one the user ran.
+pub const max_command_bytes: usize = 1024;
 
 pub const TaskStatus = enum {
     idle,
@@ -28,9 +33,9 @@ pub const BlockRecord = struct {
     }
 
     pub fn setCommand(self: *BlockRecord, s: []const u8) void {
-        const n = @min(s.len, self.command.len);
-        @memcpy(self.command[0..n], s[0..n]);
-        self.command_len = n;
+        const cut = sanitize.truncateUtf8(s, self.command.len);
+        @memcpy(self.command[0..cut.len], cut);
+        self.command_len = cut.len;
     }
 };
 
@@ -64,6 +69,23 @@ pub const Session = struct {
     alive: std.atomic.Value(bool) = .init(true),
     closing: std.atomic.Value(bool) = .init(false),
 
+    // How the shell started and ended (see `diedEarly`)
+    started_ms: i64 = 0,
+    exited_ms: i64 = 0,
+    // The shell integration marks each prompt (OSC 133). A shell that ends before the first one
+    // never gave the user a prompt.
+    reached_prompt: bool = false,
+    marks_prompts: bool = false,
+
+    // The saved folder is not there (a disk that is not connected), so the shell started in the
+    // home folder. `cwd` keeps the saved folder until the user runs a command here.
+    cwd_held: bool = false,
+
+    // The program asked to hide its half-drawn frame (DEC 2026) since this time; 0 when it did not.
+    hold_since_ms: i64 = 0,
+    // The frame took too long and shows as it is.
+    held_too_long: bool = false,
+
     // Metadata shown in Warp-style vertical sidebar & hover tooltip
     custom_name: [96]u8 = undefined,
     custom_name_len: usize = 0,
@@ -78,7 +100,7 @@ pub const Session = struct {
     last_command_len: usize = 0,
 
     // Persisted primary command for 1-click relaunch (`↻`) after restarts (ignores trivial cd/clear/ls)
-    relaunch_cmd: [256]u8 = undefined,
+    relaunch_cmd: [max_command_bytes]u8 = undefined,
     relaunch_cmd_len: usize = 0,
     relaunch_cmd_dirty: bool = false,
     has_run_in_session: bool = false,
@@ -102,13 +124,20 @@ pub const Session = struct {
     unread: bool = false,
     at_prompt: bool = false,
     has_pending_history: bool = false,
-    pending_history_cmd: [256]u8 = undefined,
+    pending_history_cmd: [max_command_bytes]u8 = undefined,
     pending_history_len: usize = 0,
     last_exit_code: ?i32 = null,
     cmd_start_ms: i64 = 0,
     last_duration_ms: u64 = 0,
     last_output_ms: i64 = 0,
     last_sidebar_notify_ms: i64 = 0,
+
+    // Claude Code asked a question and waits for the answer (OSC 7501 `blocked`, `kind=question`).
+    question_open: bool = false,
+    question_closed_ms: i64 = 0,
+    // Zarp put the unsent message aside to free the question, and brings it back after the answer.
+    draft_stashed: bool = false,
+    draft_stashed_ms: i64 = 0,
 
     // Recent OSC 133 command blocks metadata (capped ring)
     blocks: std.ArrayList(BlockRecord) = .empty,
@@ -134,7 +163,7 @@ pub const Session = struct {
     // command, so a "command started" mark printed by any other program is not believed.
     nonce: [32]u8 = undefined,
     nonce_len: usize = 0,
-    trusted_cmd: [256]u8 = undefined,
+    trusted_cmd: [max_command_bytes]u8 = undefined,
     trusted_cmd_len: usize = 0,
     has_trusted_cmd: bool = false,
 
@@ -164,7 +193,7 @@ pub const Session = struct {
         var vt_colors: ghostty_vt.Terminal.Colors = .default;
         setThemeColors(&vt_colors);
 
-        const term = try ghostty_vt.Terminal.init(io, gpa, .{
+        var term = try ghostty_vt.Terminal.init(io, gpa, .{
             .cols = @max(@as(u16, 10), opts.cols),
             .rows = @max(@as(u16, 4), opts.rows),
             .max_scrollback_bytes = opts.cfg.max_scrollback_bytes,
@@ -185,23 +214,33 @@ pub const Session = struct {
             var t = term;
             t.deinit(gpa);
         }
+        // A flag or a joined emoji takes two cells, as Claude Code and other programs count it.
+        // ConPTY counts each part, and the text after it would land in the wrong place.
+        if (builtin.os.tag != .windows) term.modes.setDefault(.grapheme_cluster, true);
 
         var nonce_raw: [16]u8 = undefined;
         io.randomSecure(&nonce_raw) catch io.random(&nonce_raw);
         const nonce_hex = std.fmt.bytesToHex(nonce_raw, .lower);
-        ensureLocalHostName();
+        rememberHostName(io);
 
-        const pty = try pty_mod.Pty.spawn(gpa, .{
+        const pty = try pty_mod.Pty.spawn(io, gpa, .{
             .nonce = &nonce_hex,
             .cols = @max(@as(u16, 10), opts.cols),
             .rows = @max(@as(u16, 4), opts.rows),
+            // The defaults of `cell_w_px` and `cell_h_px`; the first frame sends the real size.
+            .cell_w_px = 8,
+            .cell_h_px = 16,
             .cwd = opts.cwd,
             .shell_override = opts.shell_override,
             .integration_script = opts.integration_script,
         });
+        // From `self.*` on, the threads of the PTY use the copy in `self`.
+        var placed = false;
         errdefer {
             var p = pty;
-            p.close();
+            const owner = if (placed) &self.pty else &p;
+            owner.close();
+            owner.finalize();
         }
 
         self.* = .{
@@ -216,7 +255,10 @@ pub const Session = struct {
             .rows = @max(@as(u16, 4), opts.rows),
             .nonce = nonce_hex,
             .nonce_len = nonce_hex.len,
+            .cwd_held = pty.cwd_missing,
+            .marks_prompts = pty.has_integration,
         };
+        placed = true;
 
         self.setCwd(opts.cwd);
         if (opts.custom_name.len > 0) {
@@ -225,11 +267,8 @@ pub const Session = struct {
         self.git = git_info.detect(io, self.cwdSlice());
         self.last_git_check_ms = nowMs(io);
         self.last_output_ms = self.last_git_check_ms;
-        if (opts.saved_relaunch_cmd.len > 0) {
-            const rn = @min(opts.saved_relaunch_cmd.len, self.relaunch_cmd.len);
-            @memcpy(self.relaunch_cmd[0..rn], opts.saved_relaunch_cmd[0..rn]);
-            self.relaunch_cmd_len = rn;
-        }
+        self.started_ms = self.last_git_check_ms;
+        self.setSavedRelaunch(opts.saved_relaunch_cmd);
 
         // Wire Ghostty VT stream + full Effects callbacks (now that `self` has a permanent heap address!)
         self.stream = self.terminal.vtStream();
@@ -255,6 +294,9 @@ pub const Session = struct {
             .render_hold = null,
         };
         self.stream_initialized = true;
+        if (self.cwd_held) self.showMissingFolder();
+
+        if (@hasDecl(pty_mod.Pty, "start")) self.pty.start();
 
         // Spawn dedicated blocking PTY reader thread (0% CPU when shell is idle!)
         self.reader_thread = try std.Thread.spawn(.{ .stack_size = config.worker_stack_size }, readerThreadMain, .{self});
@@ -274,7 +316,7 @@ pub const Session = struct {
             t.join();
             self.reader_thread = null;
         }
-        if (@hasDecl(pty_mod.Pty, "finalize")) self.pty.finalize();
+        self.pty.finalize();
         if (self.stream_initialized) {
             self.stream.deinit();
             self.stream_initialized = false;
@@ -301,27 +343,35 @@ pub const Session = struct {
             self.mutex.lockUncancelable(self.io);
             self.feedOutput(chunk);
             self.last_output_ms = now;
-            if (self.status == .idle and n > 32) {
-                // Heuristically recognize sustained activity when shell doesn't emit OSC 133
-                self.checkClaudeHeuristics(chunk);
-            } else {
-                self.checkClaudeHeuristics(chunk);
+            // A chunk that ends one frame and starts the next leaves the old time in place, so a
+            // program that draws without a pause still shows after `max_hold_ms`.
+            if (!self.terminal.modes.get(.synchronized_output)) {
+                self.hold_since_ms = 0;
+                self.held_too_long = false;
+            } else if (self.hold_since_ms == 0) {
+                self.hold_since_ms = now;
             }
+            const half_drawn = self.holdsFrame();
             const should_notify_sidebar = (now - self.last_sidebar_notify_ms) >= 180;
             if (should_notify_sidebar) {
                 self.last_sidebar_notify_ms = now;
             }
             self.mutex.unlock(self.io);
 
-            self.dirty.store(true, .release);
-            if (self.wakeup_fn) |wake| {
-                const urgent = should_notify_sidebar or self.has_pending_clipboard.load(.acquire);
-                wake(self.id, !urgent);
-            }
+            const urgent = should_notify_sidebar or self.has_pending_clipboard.load(.acquire);
+            // A half-drawn frame is not worth a redraw: the end of the frame comes at once.
+            if (!half_drawn) self.dirty.store(true, .release) else if (!urgent) continue;
+            if (self.wakeup_fn) |wake| wake(self.id, !urgent);
         }
 
         self.mutex.lockUncancelable(self.io);
         self.status = .exited;
+        self.exited_ms = nowMs(self.io);
+        self.hold_since_ms = 0;
+        if (self.diedEarly() and !self.closing.load(.acquire)) {
+            // The tab stays open, so say why nothing answers.
+            self.stream.nextSlice("\x1b[0m\r\n\x1b[2mZarp: the shell ended right after it started. Check its startup files.\x1b[0m\r\n");
+        }
         self.mutex.unlock(self.io);
 
         self.alive.store(false, .release);
@@ -352,14 +402,34 @@ pub const Session = struct {
         self.dirty.store(true, .release);
     }
 
-    fn checkClaudeHeuristics(self: *Session, chunk: []const u8) void {
-        if (!self.is_claude and !self.at_prompt) {
-            if (std.mem.indexOf(u8, chunk, "Claude Code") != null or
-                std.mem.indexOf(u8, chunk, "\xe2\x9c\xb3") != null) // ✳ U+2733
-            {
-                self.is_claude = true;
-            }
-        }
+    /// True when the shell ended without a prompt for the user: a `.zshrc` that ends it, a shell
+    /// that does not exist. The tab must stay then: closing it at every start would remove all the
+    /// saved tabs. A shell that shows no marks counts only if it lasted a few seconds.
+    /// Call with the mutex held.
+    pub fn diedEarly(self: *const Session) bool {
+        if (self.status != .exited or self.reached_prompt) return false;
+        const limit_ms: i64 = if (self.marks_prompts) 30_000 else 5_000;
+        return self.exited_ms - self.started_ms < limit_ms;
+    }
+
+    /// A program can hide its frame while it draws (DEC 2026). One that stops in the middle must
+    /// not freeze the tab, so this is the longest time that Zarp keeps the previous frame.
+    const max_hold_ms: i64 = 100;
+
+    /// True while the screen holds a half-drawn frame. The previous frame should stay on the
+    /// window. Call with the mutex held.
+    pub fn holdsFrame(self: *const Session) bool {
+        // A resize ends the hold without output.
+        if (!self.terminal.modes.get(.synchronized_output)) return false;
+        return self.hold_since_ms != 0 and nowMs(self.io) - self.hold_since_ms < max_hold_ms;
+    }
+
+    /// Prints a notice into the terminal of a pane whose saved folder is not there.
+    fn showMissingFolder(self: *Session) void {
+        var clean: [512]u8 = undefined;
+        self.stream.nextSlice("\x1b[2mZarp: this folder is not there now, so the shell starts in your home folder: ");
+        self.stream.nextSlice(sanitize.strip(self.cwdSlice(), &clean, .none));
+        self.stream.nextSlice("\x1b[0m\r\n");
     }
 
     pub fn writeInput(self: *Session, data: []const u8) void {
@@ -373,6 +443,54 @@ pub const Session = struct {
         self.pty.write(data) catch {};
     }
 
+    /// True while Claude Code works on a turn, so its view follows new output.
+    pub fn claudeIsWorking(self: *Session) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.is_claude and self.status == .running;
+    }
+
+    /// Claude Code's own key to put the unsent message aside and to bring it back.
+    const stash_key = "\x13"; // Ctrl+S
+    /// Claude Code needs a moment to redraw. A second Ctrl+S before that would undo the first.
+    const stash_settle_ms: i64 = 500;
+    /// The message comes back only right after the question closes, before the user types a new one.
+    const draft_restore_ms: i64 = 3000;
+
+    /// Puts the unsent message aside when it keeps the question on screen from taking keys.
+    /// Returns whether it did. Permission prompts are left alone: Claude Code holds them back so
+    /// that a key meant for the message does not approve a command.
+    pub fn stashDraftForQuestion(self: *Session) bool {
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (!self.question_open or !claude_prompt.questionWaitsForDraft(self.terminal.screens.active)) return false;
+            const now = nowMs(self.io);
+            if (self.draft_stashed and now - self.draft_stashed_ms < stash_settle_ms) return true;
+            self.draft_stashed = true;
+            self.draft_stashed_ms = now;
+        }
+        self.writeInput(stash_key);
+        return true;
+    }
+
+    /// Called every UI loop pass. Brings back the message that `stashDraftForQuestion` put aside,
+    /// once the question is closed and Claude Code shows the prompt again.
+    pub fn tickDraftRestore(self: *Session) void {
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (!self.draft_stashed or self.question_open) return;
+            if (!self.is_claude or nowMs(self.io) - self.question_closed_ms > draft_restore_ms) {
+                self.draft_stashed = false;
+                return;
+            }
+            if (!claude_prompt.draftIsStashed(self.terminal.screens.active)) return;
+            self.draft_stashed = false;
+        }
+        self.writeInput(stash_key);
+    }
+
     pub fn resize(self: *Session, cols: u16, rows: u16, cell_w_px: u32, cell_h_px: u32) void {
         const c = @max(@as(u16, 10), cols);
         const r = @max(@as(u16, 4), rows);
@@ -384,14 +502,16 @@ pub const Session = struct {
         self.rows = r;
         self.cell_w_px = cell_w_px;
         self.cell_h_px = cell_h_px;
-        self.terminal.resize(self.gpa, .{
+        // Through the handler: it also reports the new size to a program that asked for it
+        // (mode 2048). Neovim ignores the resize signal then.
+        self.stream.handler.resize(.{
             .cols = c,
             .rows = r,
             .cell_size_px = .{ .width = cell_w_px, .height = cell_h_px },
         }) catch {};
         self.mutex.unlock(self.io);
 
-        self.pty.resize(c, r) catch {};
+        self.pty.resize(c, r, cell_w_px, cell_h_px) catch {};
         self.dirty.store(true, .release);
     }
 
@@ -434,10 +554,9 @@ pub const Session = struct {
     }
 
     pub fn setCustomName(self: *Session, s: []const u8) void {
-        const trimmed = std.mem.trim(u8, s, " \t\r\n");
-        const n = @min(trimmed.len, self.custom_name.len);
-        @memcpy(self.custom_name[0..n], trimmed[0..n]);
-        self.custom_name_len = n;
+        const cut = sanitize.truncateUtf8(std.mem.trim(u8, s, " \t\r\n"), self.custom_name.len);
+        @memcpy(self.custom_name[0..cut.len], cut);
+        self.custom_name_len = cut.len;
     }
 
     pub fn setTitle(self: *Session, s: []const u8) void {
@@ -451,43 +570,49 @@ pub const Session = struct {
         {
             return;
         }
-        const n = @min(trimmed.len, self.title.len);
-        @memcpy(self.title[0..n], trimmed[0..n]);
-        self.title_len = n;
+        const cut = sanitize.truncateUtf8(trimmed, self.title.len);
+        @memcpy(self.title[0..cut.len], cut);
+        self.title_len = cut.len;
 
         // Detect authentic Claude Code window titles set by a running Claude session
         // (e.g. "✳ Session title" or "Claude Code" — never raw shell preexec "claude")
-        if (!self.at_prompt and (std.mem.indexOf(u8, trimmed, "\xe2\x9c\xb3") != null or
-            std.mem.indexOf(u8, trimmed, "Claude Code") != null))
-        {
-            self.is_claude = true;
-        }
+        if (!self.at_prompt and claude_prompt.isClaudeTitle(trimmed)) self.is_claude = true;
     }
 
     pub fn setCwd(self: *Session, raw: []const u8) void {
-        self.cwd_len = git_info.normalizePath(raw, &self.cwd);
+        var buf: [1024]u8 = undefined;
+        const n = git_info.normalizePath(raw, &buf);
+        // A path that does not fit would name another folder: keep the last one.
+        if (n > self.cwd.len) return;
+        @memcpy(self.cwd[0..n], buf[0..n]);
+        self.cwd_len = n;
+    }
+
+    /// Sets the command that the relaunch chip offers after a restart, from the saved state.
+    /// A command that is too long or holds a credential is not kept.
+    pub fn setSavedRelaunch(self: *Session, s: []const u8) void {
+        const cmd = std.mem.trim(u8, s, " \t\r\n");
+        if (cmd.len > self.relaunch_cmd.len or sanitize.looksLikeSecret(cmd)) return;
+        @memcpy(self.relaunch_cmd[0..cmd.len], cmd);
+        self.relaunch_cmd_len = cmd.len;
     }
 
     /// Shows a command in the tab without saving it: its source is not proven.
     pub fn setDisplayCommand(self: *Session, s: []const u8) void {
-        const trimmed = std.mem.trim(u8, s, " \t\r\n");
-        const n = @min(trimmed.len, self.last_command.len);
-        @memcpy(self.last_command[0..n], trimmed[0..n]);
-        self.last_command_len = n;
+        const cut = sanitize.truncateUtf8(std.mem.trim(u8, s, " \t\r\n"), self.last_command.len);
+        @memcpy(self.last_command[0..cut.len], cut);
+        self.last_command_len = cut.len;
         self.has_run_in_session = true;
     }
 
     pub fn setLastCommand(self: *Session, s: []const u8) void {
+        self.setDisplayCommand(s);
         const trimmed = std.mem.trim(u8, s, " \t\r\n");
-        const n = @min(trimmed.len, self.last_command.len);
-        @memcpy(self.last_command[0..n], trimmed[0..n]);
-        self.last_command_len = n;
-        self.has_run_in_session = true;
-        if (isMeaningfulRelaunchCmd(trimmed)) {
-            const rn = @min(trimmed.len, self.relaunch_cmd.len);
-            if (rn != self.relaunch_cmd_len or !std.mem.eql(u8, self.relaunch_cmd[0..self.relaunch_cmd_len], trimmed[0..rn])) {
-                @memcpy(self.relaunch_cmd[0..rn], trimmed[0..rn]);
-                self.relaunch_cmd_len = rn;
+        // The state file is plain text: a command with a credential stays out of it, as in history.
+        if (isMeaningfulRelaunchCmd(trimmed) and trimmed.len <= self.relaunch_cmd.len and !sanitize.looksLikeSecret(trimmed)) {
+            if (!std.mem.eql(u8, self.relaunchSlice(), trimmed)) {
+                @memcpy(self.relaunch_cmd[0..trimmed.len], trimmed);
+                self.relaunch_cmd_len = trimmed.len;
                 self.relaunch_cmd_dirty = true;
             }
         }
@@ -503,18 +628,16 @@ pub const Session = struct {
 
     fn queueOsNotify(self: *Session, body: []const u8) void {
         const trimmed = std.mem.trim(u8, body, " \t\r\n");
-        const msg = if (trimmed.len > 0) trimmed else "Task finished";
-        const n = @min(msg.len, self.pending_os_notify_body.len);
-        @memcpy(self.pending_os_notify_body[0..n], msg[0..n]);
-        self.pending_os_notify_body_len = n;
+        const msg = sanitize.truncateUtf8(if (trimmed.len > 0) trimmed else "Task finished", self.pending_os_notify_body.len);
+        @memcpy(self.pending_os_notify_body[0..msg.len], msg);
+        self.pending_os_notify_body_len = msg.len;
         self.pending_os_notify = true;
     }
 
     pub fn setNotification(self: *Session, s: []const u8) void {
-        const trimmed = std.mem.trim(u8, s, " \t\r\n");
-        const n = @min(trimmed.len, self.last_notification.len);
-        @memcpy(self.last_notification[0..n], trimmed[0..n]);
-        self.last_notification_len = n;
+        const msg = sanitize.truncateUtf8(std.mem.trim(u8, s, " \t\r\n"), self.last_notification.len);
+        @memcpy(self.last_notification[0..msg.len], msg);
+        self.last_notification_len = msg.len;
     }
 
     const word_boundary_codepoints = [_]u21{
@@ -531,7 +654,63 @@ pub const Session = struct {
         sel: ?struct { sx: u16, sy: u32, ex: u16, ey: u32, rect: bool },
         // Drag anchor of the in-progress gesture, same coordinates.
         anchor: ?struct { x: u16, y: u32 },
+        taken_ms: i64,
+        // What the first rows of the selection (or the row of the anchor) say. The repair puts the
+        // selection on these rows wherever the new frame has them, and on no others.
+        text_y: u32,
+        text: [max_text_rows]u64 = undefined,
+        text_len: usize = 0,
+
+        const max_text_rows = 32;
     };
+
+    /// A redraw may move the text this many rows from where it was.
+    const sel_search_rows: u32 = 8000;
+    /// A program that never stops its output must not keep a repair waiting.
+    const sel_repair_max_ms: i64 = 1000;
+
+    /// Identifies the text of a row. A blank row gives 0.
+    fn rowHash(screen: anytype, y: u32) ?u64 {
+        const pin = screen.pages.pin(.{ .screen = .{ .x = 0, .y = y } }) orelse return null;
+        const cells = pin.cells(.all);
+        var n = cells.len;
+        while (n > 0 and (cells[n - 1].codepoint() == 0 or cells[n - 1].codepoint() == ' ')) n -= 1;
+        if (n == 0) return 0;
+        var h = std.hash.Wyhash.init(0);
+        for (cells[0..n]) |cell| {
+            const cp: u32 = if (cell.codepoint() == 0) ' ' else cell.codepoint();
+            h.update(std.mem.asBytes(&cp));
+        }
+        return h.final();
+    }
+
+    fn sameTextAt(screen: anytype, snap: *const SelSnapshot, y: u32) bool {
+        for (snap.text[0..snap.text_len], 0..) |want, i| {
+            const got = rowHash(screen, y + @as(u32, @intCast(i))) orelse return false;
+            if (got != want) return false;
+        }
+        return true;
+    }
+
+    /// The row of the new frame that holds the text of the snapshot. `search` looks at every row
+    /// around the two places where the text usually is: the same distance from the top, and the
+    /// same distance from the bottom.
+    fn findSnapshotText(screen: anytype, snap: *const SelSnapshot, bottom_now: u32, search: bool) ?u32 {
+        const from_top = snap.bottom_y - snap.text_y;
+        const from_bottom: ?u32 = if (bottom_now >= snap.text_y) bottom_now - snap.text_y else null;
+        const grew = bottom_now >= snap.bottom_y;
+        const first = if (grew) from_top else from_bottom orelse from_top;
+        const second = if (grew) from_bottom orelse from_top else from_top;
+        if (sameTextAt(screen, snap, first)) return first;
+        if (sameTextAt(screen, snap, second)) return second;
+        if (!search) return null;
+        var d: u32 = 1;
+        while (d <= sel_search_rows and (d <= first or first + d <= bottom_now)) : (d += 1) {
+            if (first + d <= bottom_now and sameTextAt(screen, snap, first + d)) return first + d;
+            if (d <= first and sameTextAt(screen, snap, first - d)) return first - d;
+        }
+        return null;
+    }
 
     /// Index of the last row of the screen (scrollback + active area).
     fn screenBottomY(screen: anytype) ?u32 {
@@ -603,15 +782,25 @@ pub const Session = struct {
             .bottom_y = bottom_y,
             .sel = null,
             .anchor = null,
+            .taken_ms = nowMs(self.io),
+            .text_y = 0,
         };
+        var rows: u32 = 1;
         if (screen.selection) |sel| {
             const s = bottomCoord(screen, bottom_y, sel.start()) orelse return null;
             const e = bottomCoord(screen, bottom_y, sel.end()) orelse return null;
             snap.sel = .{ .sx = s.x, .sy = s.y, .ex = e.x, .ey = e.y, .rect = sel.rectangle };
+            snap.text_y = @max(s.y, e.y);
+            rows = snap.text_y - @min(s.y, e.y) + 1;
         }
         if (anchor_pin) |ap| {
             const a = bottomCoord(screen, bottom_y, ap.*) orelse return null;
             snap.anchor = .{ .x = a.x, .y = a.y };
+            if (snap.sel == null) snap.text_y = a.y;
+        }
+        snap.text_len = @min(rows, SelSnapshot.max_text_rows);
+        for (snap.text[0..snap.text_len], 0..) |*h, i| {
+            h.* = rowHash(screen, bottom_y - snap.text_y + @as(u32, @intCast(i))) orelse return null;
         }
         return snap;
     }
@@ -638,8 +827,8 @@ pub const Session = struct {
     /// Output must stop for this long before a redraw that gave no other end signal counts as finished.
     const sel_repair_quiet_ms: i64 = 60;
 
-    /// Re-anchors a selection moved by a redraw onto the same cells of the reprinted frame, once
-    /// the frame is complete. Re-anchoring on a half-printed frame leaves the pins on rows that
+    /// Re-anchors a selection moved by a redraw onto the same text of the reprinted frame, once
+    /// the frame is complete. If the new frame does not have that text, the selection goes away. Re-anchoring on a half-printed frame leaves the pins on rows that
     /// then scroll away, and the selection ends at the top of the screen. `quiet` is true when
     /// output has stopped. Returns true while the repair is still waiting. Caller holds the mutex.
     fn applySelectionRepair(self: *Session, quiet: bool) bool {
@@ -649,18 +838,23 @@ pub const Session = struct {
         const bottom_now = screenBottomY(screen);
         // The screen is as long as before the clear: every row above the old bottom is reprinted.
         const regained = if (bottom_now) |b| b >= snap.bottom_y else false;
-        if (!quiet and (in_sync or !(regained or snap.saw_sync))) return true;
+        const settled = quiet or nowMs(self.io) - snap.taken_ms > sel_repair_max_ms;
+        if (!settled and (in_sync or !(regained or snap.saw_sync))) return true;
 
-        self.sel_repair = null;
-        if (snap.alt_screen != (self.terminal.screens.active_key == .alternate)) {
+        if (bottom_now == null or snap.alt_screen != (self.terminal.screens.active_key == .alternate)) {
             self.dropSelectionState();
             return false;
         }
-        // A frame that grew keeps its rows at the same distance from the top; otherwise count from the bottom.
-        const bottom_y = if (regained) snap.bottom_y else bottom_now orelse {
+        const text_row = findSnapshotText(screen, &snap, bottom_now.?, settled) orelse {
+            // More of the frame may still come.
+            if (!settled) return true;
             self.dropSelectionState();
+            self.dirty.store(true, .release);
             return false;
         };
+        self.sel_repair = null;
+        // The coordinates count from the old bottom row: this is where it would be now.
+        const bottom_y = text_row + snap.text_y;
 
         if (snap.anchor) |a| {
             // No anchor left means the drag already ended: only the selection needs repair.
@@ -696,9 +890,14 @@ pub const Session = struct {
     }
 
     /// Called every UI loop pass. Returns true while a selection repair waits for a redraw to end.
+    /// Also shows the frame of a program that began to draw and never said that it was done.
     pub fn tickSelectionRepair(self: *Session) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        if (self.hold_since_ms != 0 and !self.held_too_long and !self.holdsFrame()) {
+            self.held_too_long = true;
+            self.dirty.store(true, .release);
+        }
         return self.settleSelectionRepair();
     }
 
@@ -949,8 +1148,13 @@ pub const Session = struct {
         return .{ .id = tag.id, .row = row, .start_col = @intCast(tag.start), .end_col = @intCast(tag.end) };
     }
 
+    /// Rows of one wrapped line that are searched for a link.
+    const max_link_rows = 64;
+    const link_line_bytes = 32 * 1024;
+
     /// Resolves either an OSC 8 hyperlink or a plain-text URL (even soft-wrapped across rows!)
     /// under viewport cell `(col, row)`. Strictly validates safe schemes (`http/https/mailto`).
+    /// `out_url` should hold `url_detect.max_url_bytes`.
     pub fn urlAtViewportCell(self: *Session, col: i32, row: i32, out_url: []u8) ?DetectedLink {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -1000,55 +1204,71 @@ pub const Session = struct {
             }
         }
 
-        // 2. Plain-text URL across soft-wrapped logical rows (up to 4 rows up / 4 rows down)
-        var first_row: i32 = row;
-        var up_steps: usize = 0;
-        while (first_row > 0 and up_steps < 4) : (up_steps += 1) {
-            const rp = screen.pages.pin(.{ .viewport = .{ .x = 0, .y = @intCast(first_row) } }) orelse break;
-            if (!rp.rowAndCell().row.wrap_continuation) break;
-            first_row -= 1;
+        // 2. Plain-text URL on a line that the terminal wrapped over several rows
+        const target_row = blk: {
+            var p = target_pin;
+            p.x = 0;
+            break :blk p;
+        };
+        var first_pin = target_row;
+        var up: usize = 0;
+        while (first_pin.rowAndCell().row.wrap_continuation and up + 1 < max_link_rows) : (up += 1) {
+            first_pin = switch (first_pin.upOverflow(1)) {
+                .offset => |p| p,
+                .overflow => break,
+            };
         }
-        var last_row: i32 = row;
-        var dn_steps: usize = 0;
-        while (last_row + 1 < rows and dn_steps < 4) : (dn_steps += 1) {
-            const rp = screen.pages.pin(.{ .viewport = .{ .x = 0, .y = @intCast(last_row) } }) orelse break;
-            if (!rp.rowAndCell().row.wrap) break;
-            last_row += 1;
-        }
+        // The start or the end of the line is out of reach: a link there may be cut.
+        const cut_start = first_pin.rowAndCell().row.wrap_continuation;
+        var cut_end = false;
 
-        var line_buf: [2048]u8 = undefined;
-        var row_map: [2048]i32 = undefined;
-        var col_map: [2048]i32 = undefined;
+        var line_buf: [link_line_bytes]u8 = undefined;
+        var cell_of: [link_line_bytes]u32 = undefined;
         var line_len: usize = 0;
         var target_idx: ?usize = null;
 
-        var ry = first_row;
-        while (ry <= last_row) : (ry += 1) {
-            const rp = screen.pages.pin(.{ .viewport = .{ .x = 0, .y = @intCast(ry) } }) orelse break;
-            const cells = rp.cells(.all);
-            for (cells, 0..) |cell, cx| {
-                if (line_len >= line_buf.len) break;
-                if (ry == row and @as(i32, @intCast(cx)) == col) {
-                    target_idx = line_len;
+        var rp = first_pin;
+        var r: usize = 0;
+        while (true) : (r += 1) {
+            const page = rp.node.page();
+            for (rp.cells(.all), 0..) |*cell, cx| {
+                // Room for a character and the accents on it.
+                if (line_len + 32 > line_buf.len) {
+                    cut_end = true;
+                    break;
                 }
-                const cp = cell.codepoint();
-                const ch: u8 = if (cp >= 0x20 and cp < 0x7f) @intCast(cp) else ' ';
-                line_buf[line_len] = ch;
-                row_map[line_len] = ry;
-                col_map[line_len] = @intCast(cx);
-                line_len += 1;
+                if (r == up and cx == @as(usize, @intCast(col))) target_idx = line_len;
+                const start = line_len;
+                line_len += url_detect.encodeCell(cell.codepoint(), if (cell.hasGrapheme()) page.lookupGrapheme(cell) orelse &.{} else &.{}, line_buf[line_len..][0..32]);
+                @memset(cell_of[start..line_len], @intCast(r * @as(usize, @intCast(cols)) + cx));
             }
+            if (cut_end or !rp.rowAndCell().row.wrap) break;
+            if (r + 1 >= max_link_rows) {
+                cut_end = true;
+                break;
+            }
+            rp = switch (rp.downOverflow(1)) {
+                .offset => |p| p,
+                .overflow => break,
+            };
         }
 
         const idx = target_idx orelse return null;
         const span = url_detect.findUrlAtIndex(line_buf[0..line_len], idx) orelse return null;
+        // Half a link opens another page: better none.
+        if ((cut_start and span.start == 0) or (cut_end and span.end == line_len)) return null;
         const safe = url_detect.normalizeSafeUrl(line_buf[span.start..span.end], out_url) orelse return null;
+        const c0 = cell_of[span.start];
+        const c1 = cell_of[span.end - 1];
+        const width: u32 = @intCast(cols);
+        // Rows above the viewport give a negative number.
+        const top_row = row - @as(i32, @intCast(up));
         return .{
             .url = safe,
-            .start_row = row_map[span.start],
-            .start_col = col_map[span.start],
-            .end_row = row_map[span.end - 1],
-            .end_col = col_map[span.end - 1],
+            .start_row = top_row + @as(i32, @intCast(c0 / width)),
+            .start_col = @intCast(c0 % width),
+            .end_row = top_row + @as(i32, @intCast(c1 / width)),
+            .end_col = @intCast(c1 % width),
         };
     }
 
@@ -1059,13 +1279,8 @@ pub const Session = struct {
     }
 
     fn onWritePty(handler: *ghostty_vt.TerminalStream.Handler, data: []const u8) void {
-        const self = fromHandler(handler);
-        // Runs on the reader thread with the mutex held: never wait long for room.
-        if (@hasDecl(pty_mod.Pty, "writeWithTimeout")) {
-            self.pty.writeWithTimeout(data, 100) catch {};
-        } else {
-            self.pty.write(data) catch {};
-        }
+        // Runs with the mutex held. The answer goes to the queue of the PTY and never waits.
+        fromHandler(handler).pty.writeReply(data);
     }
 
     fn onBell(handler: *ghostty_vt.TerminalStream.Handler) void {
@@ -1096,10 +1311,9 @@ pub const Session = struct {
         // Silent venv telemetry emitted by zarp.ps1 / zarp.zsh on prompt
         const venv_prefix = "__zarp_venv__:";
         if (std.mem.startsWith(u8, raw, venv_prefix)) {
-            const vname = std.mem.trim(u8, raw[venv_prefix.len..], " \t\r\n");
-            const vn = @min(vname.len, self.active_venv.len);
-            @memcpy(self.active_venv[0..vn], vname[0..vn]);
-            self.active_venv_len = vn;
+            const vname = sanitize.truncateUtf8(std.mem.trim(u8, raw[venv_prefix.len..], " \t\r\n"), self.active_venv.len);
+            @memcpy(self.active_venv[0..vname.len], vname);
+            self.active_venv_len = vname.len;
             return;
         }
 
@@ -1143,12 +1357,18 @@ pub const Session = struct {
         const self = fromHandler(handler);
         if (self.terminal.getPwd()) |pwd| {
             // A remote session (ssh) reports a path of another machine: it is not a local folder.
-            if (!git_info.osc7IsLocal(pwd, g_host_name[0..g_host_name_len])) return;
-            self.setCwd(pwd);
-            // Force immediate git refresh & debounced workspace auto-save
-            self.last_git_check_ms = 0;
-            self.cwd_changed.store(true, .release);
+            // The saved folder is not there. Its place in the saved tabs outlives a start in the
+            // home folder that the user did not ask for.
+            if (!self.cwd_held) self.takeCwd(pwd);
         }
+    }
+
+    fn takeCwd(self: *Session, pwd: []const u8) void {
+        if (!reportIsLocal(self.io, pwd)) return;
+        self.setCwd(pwd);
+        // Force immediate git refresh & debounced workspace auto-save
+        self.last_git_check_ms = 0;
+        self.cwd_changed.store(true, .release);
     }
 
     fn onProgressReport(
@@ -1214,6 +1434,18 @@ pub const Session = struct {
         write.reply(.unsupported);
     }
 
+    /// The longest text of a status report (OSC 7501 specification).
+    pub const max_status_text = 2048;
+
+    /// The text of a status report for people: its message, or else its title. It travels as
+    /// base64, and `readOption` returns it that way.
+    pub fn statusText(report: ghostty_vt.osc.Command.ProgramStatus.Report, buf: *[max_status_text]u8) []const u8 {
+        var w: std.Io.Writer = .fixed(buf);
+        report.writeText(.msg, &w) catch return "";
+        if (w.end == 0) report.writeText(.title, &w) catch return "";
+        return w.buffered();
+    }
+
     fn onProgramStatus(
         handler: *ghostty_vt.TerminalStream.Handler,
         report: ghostty_vt.osc.Command.ProgramStatus.Report,
@@ -1224,11 +1456,15 @@ pub const Session = struct {
         }
         // Only Claude Code shows a state in the tab. Reports of other programs are dropped.
         if (!self.is_claude) return;
-        if (report.readOption(.msg)) |msg| {
-            self.setNotification(msg);
-        } else if (report.readOption(.title)) |title| {
-            self.setNotification(title);
-        }
+        // A report with an id is about a background task, not about the program itself.
+        if (report.readOption(.id) != null) return;
+        const open = report.state == .blocked and report.readOption(.kind) == .question;
+        if (self.question_open and !open) self.question_closed_ms = nowMs(self.io);
+        self.question_open = open;
+
+        // A report replaces the one before it: without a text, the old text is gone too.
+        var text_buf: [max_status_text]u8 = undefined;
+        self.setNotification(statusText(report, &text_buf));
         switch (report.state) {
             .working => self.status = .running,
             .done => {
@@ -1241,7 +1477,12 @@ pub const Session = struct {
                 self.unread = true;
                 self.queueOsNotify(if (self.last_notification_len > 0) self.last_notification[0..self.last_notification_len] else "Waiting for input");
             },
-            .idle, .clear => self.status = .idle,
+            .idle => self.status = .idle,
+            .clear => {
+                self.status = .idle;
+                // The program ended. A shell without prompt marks has no other way to say so.
+                if (!self.reached_prompt) self.is_claude = false;
+            },
         }
     }
 
@@ -1255,6 +1496,7 @@ pub const Session = struct {
             .prompt_start => {
                 self.at_prompt = false;
                 self.is_claude = false;
+                self.reached_prompt = true;
                 if (self.status == .running) {
                     self.status = .idle;
                 }
@@ -1262,6 +1504,7 @@ pub const Session = struct {
             .input_start => {
                 self.at_prompt = true;
                 self.is_claude = false;
+                self.reached_prompt = true;
                 if (self.status == .running) {
                     self.status = .idle;
                 }
@@ -1273,6 +1516,11 @@ pub const Session = struct {
                 // OSC 9;4). A new command clears the state of the last one.
                 self.status = .idle;
                 self.cmd_start_ms = now;
+                if (self.cwd_held) {
+                    // The user works in the folder where the shell is: this pane is there now.
+                    self.cwd_held = false;
+                    if (self.terminal.getPwd()) |pwd| self.takeCwd(pwd);
+                }
                 const raw_src = if (sp.command.len > 0)
                     sp.command
                 else if (self.title_len > 0)
@@ -1281,7 +1529,7 @@ pub const Session = struct {
                     "";
                 // Any program can print this mark. Only a command that came with the session
                 // secret goes to history and "relaunch"; the rest is shown, never saved.
-                var clean_buf: [256]u8 = undefined;
+                var clean_buf: [max_command_bytes]u8 = undefined;
                 var cmd_src: []const u8 = undefined;
                 if (self.has_trusted_cmd) {
                     self.has_trusted_cmd = false;
@@ -1289,6 +1537,7 @@ pub const Session = struct {
                     @memcpy(clean_buf[0..tn], self.trusted_cmd[0..tn]);
                     cmd_src = clean_buf[0..tn];
                     self.setLastCommand(cmd_src);
+                    if (claude_prompt.isClaudeCommand(cmd_src)) self.is_claude = true;
                     @memcpy(self.pending_history_cmd[0..tn], cmd_src);
                     self.pending_history_len = tn;
                     self.has_pending_history = true;
@@ -1343,25 +1592,48 @@ pub const Session = struct {
     }
 };
 
-// This machine's host name, read once. OSC 7 reports with another host are remote paths.
-var g_host_name: [256]u8 = undefined;
-var g_host_name_len: usize = 0;
-var g_host_name_ready: bool = false;
+// The names this machine had since Zarp started. OSC 7 reports with another host are remote paths.
+// A network can rename the machine: a shell keeps the name of its start, so older ones stay valid.
+var g_hosts: [4][256]u8 = undefined;
+var g_host_lens: [4]usize = .{ 0, 0, 0, 0 };
+var g_host_next: usize = 0;
+var g_host_lock: std.Io.Mutex = .init;
 
 const host_c = if (builtin.os.tag != .windows) struct {
     extern "c" fn gethostname(name: [*]u8, len: usize) c_int;
 } else struct {};
 
-/// Call from the UI thread (session creation).
-fn ensureLocalHostName() void {
-    if (g_host_name_ready) return;
-    g_host_name_ready = true;
+fn rememberHostName(io: std.Io) void {
     if (builtin.os.tag == .windows) return; // the PowerShell integration reports "localhost"
     var buf: [256]u8 = @splat(0);
     if (host_c.gethostname(&buf, buf.len - 1) != 0) return;
     const name = std.mem.sliceTo(&buf, 0);
-    @memcpy(g_host_name[0..name.len], name);
-    g_host_name_len = name.len;
+    if (name.len == 0) return;
+    g_host_lock.lockUncancelable(io);
+    defer g_host_lock.unlock(io);
+    for (&g_hosts, g_host_lens) |*h, n| {
+        if (std.mem.eql(u8, h[0..n], name)) return;
+    }
+    @memcpy(g_hosts[g_host_next][0..name.len], name);
+    g_host_lens[g_host_next] = name.len;
+    g_host_next = (g_host_next + 1) % g_hosts.len;
+}
+
+fn knownHost(io: std.Io, raw: []const u8) bool {
+    g_host_lock.lockUncancelable(io);
+    defer g_host_lock.unlock(io);
+    for (&g_hosts, g_host_lens) |*h, n| {
+        if (n > 0 and git_info.osc7IsLocal(raw, h[0..n])) return true;
+    }
+    return false;
+}
+
+/// Whether an OSC 7 report names a folder of this machine.
+fn reportIsLocal(io: std.Io, raw: []const u8) bool {
+    if (git_info.osc7IsLocal(raw, "") or knownHost(io, raw)) return true;
+    // Perhaps the machine has a new name.
+    rememberHostName(io);
+    return knownHost(io, raw);
 }
 
 pub fn nowMs(io: std.Io) i64 {

@@ -8,6 +8,10 @@ const sanitize = @import("sanitize.zig");
 const image_preview = @import("image_preview.zig");
 const updater = @import("updater.zig");
 const project_commands = @import("project_commands.zig");
+const claude_prompt = @import("claude_prompt.zig");
+const session_mod = @import("session.zig");
+const project_path = @import("project_path.zig");
+const notify = @import("notify.zig");
 
 test "git_info normalizes OSC 7 file:// URIs" {
     var buf: [256]u8 = undefined;
@@ -495,6 +499,8 @@ test "a program status report reaches Zarp and the support query is answered" {
         var states: [8]ghostty_vt.osc.Command.ProgramStatus.State = undefined;
         var count: usize = 0;
         var from_claude = false;
+        var text_buf: [session_mod.Session.max_status_text]u8 = undefined;
+        var text: []const u8 = "";
         var reply: [160]u8 = undefined;
         var reply_len: usize = 0;
 
@@ -502,6 +508,7 @@ test "a program status report reaches Zarp and the support query is answered" {
             states[count] = report.state;
             count += 1;
             if (report.readOption(.app)) |app| from_claude = std.mem.eql(u8, app, "claude");
+            text = session_mod.Session.statusText(report, &text_buf);
         }
 
         fn writePty(_: *ghostty_vt.TerminalStream.Handler, data: []const u8) void {
@@ -529,6 +536,20 @@ test "a program status report reaches Zarp and the support query is answered" {
     try std.testing.expectEqual(.blocked, S.states[1]);
     try std.testing.expectEqual(.done, S.states[2]);
     try std.testing.expect(S.from_claude);
+    try std.testing.expectEqualStrings("", S.text);
+
+    // The text travels as base64. The message wins over the title.
+    stream.nextSlice("\x1b]7501;state=done:app=claude:title=emFycA==:msg=QcOxbyBudWV2bw\x1b\\");
+    try std.testing.expectEqualStrings("A\xc3\xb1o nuevo", S.text);
+    stream.nextSlice("\x1b]7501;state=done:app=claude:title=emFycA==\x1b\\");
+    try std.testing.expectEqualStrings("zarp", S.text);
+}
+
+test "a text cut to fit keeps its last character whole" {
+    try std.testing.expectEqualStrings("a\xc3\xb1o", sanitize.truncateUtf8("a\xc3\xb1o", 8));
+    try std.testing.expectEqualStrings("a\xc3\xb1", sanitize.truncateUtf8("a\xc3\xb1o", 3));
+    try std.testing.expectEqualStrings("a", sanitize.truncateUtf8("a\xc3\xb1o", 2));
+    try std.testing.expectEqualStrings("", sanitize.truncateUtf8("\xf0\x9f\x98\x80", 3));
 }
 
 test "a picture sent as bytes is kept and one named by a file path is not read" {
@@ -570,6 +591,38 @@ test "the pointer finds the [Image #N] it is on" {
     try std.testing.expect(image_preview.findTag(line, 66) == null);
     try std.testing.expect(image_preview.findTag(line, 76) == null);
     try std.testing.expect(image_preview.findTag(line, line.len - 3) == null);
+}
+
+test "a question of Claude Code that waits for the unsent message is found on screen" {
+    const alloc = std.testing.allocator;
+    const Case = struct { cols: u16, text: []const u8, waits: bool };
+    const cases = [_]Case{
+        .{ .cols = 80, .waits = true, .text = "  Which color?\r\n    1. Red\r\n    2. Green\r\n  Send or clear your message to answer \u{b7} ctrl+s to stash\r\n\r\n\u{276f} mi borrador" },
+        .{ .cols = 80, .waits = true, .text = "  Send or clear your message to answer \u{b7} ctrl+s to stash \u{b7} esc to decline\r\n\u{276f} a" },
+        // A narrow pane wraps the row.
+        .{ .cols = 50, .waits = true, .text = "  Send or clear your message to answer \u{b7} ctrl+s\r\n  to stash\r\n\u{276f} a" },
+        // The question has the keys, and the transcript above it quotes the row.
+        .{ .cols = 80, .waits = false, .text = "  Send or clear your message to answer \u{b7} ctrl+s to stash\r\n  \u{276f} 1. Red\r\n  \u{2191}/\u{2193} to navigate \u{b7} enter to select" },
+        // Nothing to put aside: an entry of the history is in the prompt.
+        .{ .cols = 80, .waits = false, .text = "  Send or clear your message to answer\r\n\u{276f} a" },
+        .{ .cols = 80, .waits = false, .text = "\u{276f} mi borrador" },
+    };
+    for (cases) |case| {
+        var term = try ghostty_vt.Terminal.init(std.testing.io, alloc, .{ .cols = case.cols, .rows = 10 });
+        defer term.deinit(alloc);
+        var stream = term.vtStream();
+        defer stream.deinit();
+        stream.nextSlice(case.text);
+        try std.testing.expectEqual(case.waits, claude_prompt.questionWaitsForDraft(term.screens.active));
+        try std.testing.expect(!claude_prompt.draftIsStashed(term.screens.active));
+    }
+
+    var term = try ghostty_vt.Terminal.init(std.testing.io, alloc, .{ .cols = 80, .rows = 10 });
+    defer term.deinit(alloc);
+    var stream = term.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("done\r\n\x1b[60Gdraft stashed\r\n\u{276f} ");
+    try std.testing.expect(claude_prompt.draftIsStashed(term.screens.active));
 }
 
 test "the transcript folder of a project is its path with dashes" {
@@ -710,4 +763,954 @@ test "text in every theme is readable on the window and on a tab row" {
             try std.testing.expect(contrastRatio(t.text_muted, bg) >= 3.0);
         }
     }
+}
+
+fn expectProject(want: ?[]const u8, a: []const u8, b: []const u8) !void {
+    const home = "/Users/dev";
+    const got = project_path.commonProject(a, b, home);
+    if (want) |w| {
+        try std.testing.expectEqualStrings(w, got orelse return error.TestExpectedProject);
+    } else {
+        try std.testing.expect(got == null);
+    }
+}
+
+test "folders of one project can share a group, two projects can not" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    try expectProject("/Users/dev/Desktop/Shop", "/Users/dev/Desktop/Shop/frontend", "/Users/dev/Desktop/Shop/backend");
+    try expectProject("/Users/dev/Desktop/Shop", "/Users/dev/Desktop/Shop", "/Users/dev/Desktop/Shop/backend");
+    try expectProject("/Users/dev/Desktop/Shop/apps", "/Users/dev/Desktop/Shop/apps/web", "/Users/dev/Desktop/Shop/apps/api");
+    try expectProject("/Volumes/Disk/Shop", "/Volumes/Disk/Shop/web", "/Volumes/Disk/Shop/src/api");
+    try expectProject("/Users/dev/zarp", "/Users/dev/zarp", "/Users/dev/zarp");
+
+    // Folders that hold projects do not join them.
+    try expectProject(null, "/Users/dev/Projects/one", "/Users/dev/Projects/two");
+    try expectProject(null, "/Users/dev/Desktop/proyectos/one", "/Users/dev/Desktop/proyectos/two");
+    try expectProject(null, "/Volumes/Disk/Proyectos/one", "/Volumes/Disk/Proyectos/two");
+    try expectProject(null, "/Volumes/Disk/one", "/Volumes/Disk/two");
+    try expectProject(null, "/Users/dev/one", "/Users/dev/two");
+    try expectProject(null, "/Users/dev", "/Users/dev/one");
+    try expectProject(null, "/Users/dev/Projects", "/Users/dev/Projects/one");
+    // A name that only starts the same is another folder.
+    try expectProject(null, "/Users/dev/Shop", "/Users/dev/Shop-old/web");
+}
+
+// ---- Terminal input and output ----
+
+const pty_queue = @import("pty_queue.zig");
+
+fn repeated(comptime s: []const u8, comptime n: usize) *const [s.len * n]u8 {
+    @setEvalBranchQuota(100_000);
+    comptime var out: [s.len * n]u8 = undefined;
+    inline for (0..n) |i| out[i * s.len ..][0..s.len].* = s[0..s.len].*;
+    const done = out;
+    return &done;
+}
+
+fn drainQueue(q: *pty_queue.PendingInput, step: usize, out: *std.ArrayList(u8)) !void {
+    const gpa = std.testing.allocator;
+    while (!q.isEmpty()) {
+        const n = @min(step, q.pending().len);
+        try out.appendSlice(gpa, q.pending()[0..n]);
+        q.consume(gpa, n);
+    }
+}
+
+test "a paste leaves the input queue whole and a reply goes after it" {
+    const gpa = std.testing.allocator;
+    var q: pty_queue.PendingInput = .{};
+    defer q.deinit(gpa);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+
+    try q.addInput(gpa, "a");
+    try q.addInput(gpa, pty_queue.paste_start);
+    try q.addInput(gpa, "one ");
+    try q.addReply(gpa, "<r1>");
+    try q.addInput(gpa, "two");
+    try q.addInput(gpa, pty_queue.paste_end);
+    try q.addReply(gpa, "<r2>");
+    try q.addInput(gpa, "b");
+    try drainQueue(&q, 3, &out);
+    try std.testing.expectEqualStrings("a\x1b[200~one two\x1b[201~<r1><r2>b", out.items);
+    try std.testing.expectEqual(@as(usize, 0), q.reply_bytes);
+}
+
+test "replies that nobody reads stop at a limit and are never cut" {
+    const gpa = std.testing.allocator;
+    var q: pty_queue.PendingInput = .{};
+    defer q.deinit(gpa);
+    const reply = "\x1b[?62;22;52c";
+    var refused: usize = 0;
+    for (0..20_000) |_| q.addReply(gpa, reply) catch {
+        refused += 1;
+    };
+    try std.testing.expect(refused > 0);
+    try std.testing.expect(q.pending().len <= pty_queue.max_reply_bytes);
+    try std.testing.expectEqual(@as(usize, 0), q.pending().len % reply.len);
+    // Input still enters, and there is room for replies again once the program reads.
+    try q.addInput(gpa, "x");
+    q.consume(gpa, q.pending().len);
+    try q.addReply(gpa, reply);
+    try std.testing.expectEqualStrings(reply, q.pending());
+}
+
+test "mouse motion for a busy program does not pile up" {
+    const gpa = std.testing.allocator;
+    var q: pty_queue.PendingInput = .{};
+    defer q.deinit(gpa);
+    try q.addInput(gpa, "press");
+    for (0..1000) |i| {
+        var buf: [16]u8 = undefined;
+        try q.addEvent(gpa, try std.fmt.bufPrint(&buf, "<{d}>", .{i}));
+    }
+    try q.addInput(gpa, "release");
+    try q.addEvent(gpa, "<after>");
+    try std.testing.expectEqualStrings("press<999>release<after>", q.pending());
+    // An event that is half sent must end: the next one does not replace it.
+    q.consume(gpa, "press<999>release<af".len);
+    try q.addEvent(gpa, "<new>");
+    try std.testing.expectEqualStrings("ter><new>", q.pending());
+}
+
+test "Ctrl+C drops waiting input and closes a paste that began" {
+    const gpa = std.testing.allocator;
+    const Case = struct { sent: usize, want: []const u8 };
+    const cases = [_]Case{
+        // Nothing of the paste was sent: nothing of it stays.
+        .{ .sent = 0, .want = "<r>" },
+        // Half of the start mark was sent: it ends, and the paste is closed.
+        .{ .sent = 3, .want = "00~\x1b[201~<r>" },
+        // In the middle of the text, inside the two bytes of "é".
+        .{ .sent = 6 + 2, .want = "\xa9\x1b[201~<r>" },
+        // Half of the end mark was sent.
+        .{ .sent = 6 + 60 + 2, .want = "201~<r>" },
+    };
+    for (cases) |case| {
+        var q: pty_queue.PendingInput = .{};
+        defer q.deinit(gpa);
+        try q.addInput(gpa, pty_queue.paste_start);
+        try q.addInput(gpa, "a\xc3\xa9" ++ comptime repeated("b", 57));
+        try q.addInput(gpa, pty_queue.paste_end);
+        try q.addReply(gpa, "<r>");
+        try q.addInput(gpa, "typed later");
+        if (case.sent > 0) q.consume(gpa, case.sent);
+        try q.cancelInput(gpa);
+        try std.testing.expectEqualStrings(case.want, q.pending());
+        try std.testing.expectEqual(@as(usize, 3), q.reply_bytes);
+    }
+}
+
+test "only a command that starts Claude Code counts as Claude Code" {
+    const yes = [_][]const u8{
+        "claude",
+        "claude --resume",
+        "/opt/homebrew/bin/claude -c",
+        "FOO=1 claude",
+        "env FOO=1 claude",
+        "cd app && claude",
+        "cd app; claude",
+        "npx @anthropic-ai/claude-code",
+        "npx -y @anthropic-ai/claude-code@latest --model haiku",
+        "claude.cmd --continue",
+    };
+    for (yes) |cmd| try std.testing.expect(claude_prompt.isClaudeCommand(cmd));
+    const no = [_][]const u8{
+        "",
+        "git commit -m \"fix Claude Code tab\"",
+        "git commit -m \"done && claude\"",
+        "echo claude",
+        "cat claude.md",
+        "vim ~/.claude/settings.json",
+        "claude-monitor",
+        "grep @anthropic-ai/claude-code package.json",
+    };
+    for (no) |cmd| try std.testing.expect(!claude_prompt.isClaudeCommand(cmd));
+
+    try std.testing.expect(claude_prompt.isClaudeTitle("\xe2\x9c\xb3 Fix the login"));
+    try std.testing.expect(claude_prompt.isClaudeTitle("Claude Code"));
+    try std.testing.expect(!claude_prompt.isClaudeTitle("notes on Claude Code.md - vim"));
+    try std.testing.expect(!claude_prompt.isClaudeTitle("done \xe2\x9c\xb3"));
+}
+
+test "a link with accents is found whole and opens as a browser writes it" {
+    var out: [url_detect.max_url_bytes]u8 = undefined;
+    const line = "ver https://es.wikipedia.org/wiki/Espa\xc3\xb1a, y m\xc3\xa1s";
+    const span = url_detect.findUrlAtIndex(line, 10).?;
+    try std.testing.expectEqualStrings("https://es.wikipedia.org/wiki/Espa\xc3\xb1a", line[span.start..span.end]);
+    try std.testing.expectEqualStrings(
+        "https://es.wikipedia.org/wiki/Espa%C3%B1a",
+        url_detect.normalizeSafeUrl(line[span.start..span.end], &out).?,
+    );
+    // A box drawing, a wide character and an empty cell end a link; an accent does not.
+    var cell: [32]u8 = undefined;
+    try std.testing.expectEqualStrings(" ", cell[0..url_detect.encodeCell(0x2502, &.{}, &cell)]);
+    try std.testing.expectEqualStrings(" ", cell[0..url_detect.encodeCell(0x4E2D, &.{}, &cell)]);
+    try std.testing.expectEqualStrings(" ", cell[0..url_detect.encodeCell(0, &.{}, &cell)]);
+    try std.testing.expectEqualStrings("n\xcc\x83", cell[0..url_detect.encodeCell('n', &.{0x303}, &cell)]);
+}
+
+/// A tab whose "shell" is a script, so a test needs no shell of the user and writes nothing
+/// into the home folder.
+const ScriptTab = struct {
+    tmp: std.testing.TmpDir,
+    cfg: *config.AppConfig,
+    s: *session_mod.Session,
+
+    fn wake(_: u64, _: bool) void {}
+
+    fn open(script: []const u8, cwd: []const u8, cols: u16) !ScriptTab {
+        const io = std.testing.io;
+        const gpa = std.testing.allocator;
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const text = try std.mem.concat(gpa, u8, &.{ "#!/bin/sh\n", script, "\n" });
+        defer gpa.free(text);
+        try tmp.dir.writeFile(io, .{ .sub_path = "tab.sh", .data = text, .flags = .{ .permissions = .executable_file } });
+        var path_buf: [1024]u8 = undefined;
+        const path = path_buf[0..try tmp.dir.realPathFile(io, "tab.sh", &path_buf)];
+        const cfg = try gpa.create(config.AppConfig);
+        errdefer gpa.destroy(cfg);
+        cfg.* = .{};
+        const s = try session_mod.Session.create(io, gpa, .{
+            .id = 1,
+            .group_id = 1,
+            .cols = cols,
+            .rows = 10,
+            .cwd = cwd,
+            .shell_override = path,
+            .cfg = cfg,
+            .wakeup_fn = &wake,
+        });
+        return .{ .tmp = tmp, .cfg = cfg, .s = s };
+    }
+
+    fn close(self: *ScriptTab) void {
+        self.s.destroy();
+        std.testing.allocator.destroy(self.cfg);
+        self.tmp.cleanup();
+    }
+
+    /// Waits until the terminal shows `text`, with line breaks where rows end.
+    fn waitFor(self: *ScriptTab, text: []const u8) !void {
+        const io = std.testing.io;
+        const gpa = std.testing.allocator;
+        const start = session_mod.nowMs(io);
+        while (session_mod.nowMs(io) - start < 10_000) {
+            {
+                self.s.mutex.lockUncancelable(io);
+                defer self.s.mutex.unlock(io);
+                const screen = try self.s.terminal.plainString(gpa);
+                defer gpa.free(screen);
+                if (std.mem.indexOf(u8, screen, text) != null) return;
+            }
+            try io.sleep(.fromMilliseconds(10), .awake);
+        }
+        return error.TextDidNotShow;
+    }
+};
+
+test "a paste to a busy program never blocks and arrives whole" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tab = try ScriptTab.open(
+        \\stty raw -echo
+        \\printf 'ready\r\n'
+        \\sleep 0.7
+        \\head -c 20012 | tail -c 9 | od -An -c
+        \\sleep 5
+    , "/", 80);
+    defer tab.close();
+    try tab.waitFor("ready");
+    const start = session_mod.nowMs(io);
+    tab.s.writeInput(pty_queue.paste_start);
+    tab.s.writeInput(comptime repeated("x", 19_997) ++ "end");
+    tab.s.writeInput(pty_queue.paste_end);
+    for (0..400) |_| tab.s.pty.writeEvent("\x1b[<35;1;1M");
+    try std.testing.expect(session_mod.nowMs(io) - start < 200);
+    try tab.waitFor("e   n   d 033   [   2   0   1   ~");
+}
+
+test "Ctrl+C stops a program that does not read its input" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var tab = try ScriptTab.open(
+        \\trap 'echo stopped' INT
+        \\echo ready
+        \\sleep 8
+        \\sleep 5
+    , "/", 80);
+    defer tab.close();
+    try tab.waitFor("ready");
+    const text = try gpa.alloc(u8, 50_000);
+    defer gpa.free(text);
+    @memset(text, 'x');
+    tab.s.writeInput(text);
+    tab.s.writeInput("\x03");
+    try tab.waitFor("stopped");
+}
+
+test "a program that names Claude Code in its output is not Claude Code" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tab = try ScriptTab.open(
+        \\printf 'fix Claude Code tab \342\234\263\r\nfirst\r\n'
+        \\read x
+        \\printf '\033]0;\342\234\263 Fix the login\007second\r\n'
+        \\sleep 5
+    , "/", 80);
+    defer tab.close();
+    try tab.waitFor("first");
+    try std.testing.expect(!tab.s.is_claude);
+    tab.s.writeInput("\r");
+    try tab.waitFor("second");
+    tab.s.mutex.lockUncancelable(io);
+    defer tab.s.mutex.unlock(io);
+    try std.testing.expect(tab.s.is_claude);
+}
+
+test "a tab whose folder is gone starts at home and keeps the folder" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const gone = "/nonexistent-disk/projects/app";
+    var tab = try ScriptTab.open(
+        \\[ "$PWD" = "$(cd && pwd)" ] || [ "$(pwd -P)" = "$(cd && pwd -P)" ] && echo at-home
+        \\printf '\033]7;file://localhost/usr\007\033]133;A\007'
+        \\echo first
+        \\read x
+        \\printf '\033]133;C\007'
+        \\echo second
+        \\sleep 5
+    , gone, 80);
+    defer tab.close();
+    try tab.waitFor("at-home");
+    try tab.waitFor("first");
+    try std.testing.expect(tab.s.cwd_held);
+    try std.testing.expectEqualStrings(gone, tab.s.cwdSlice());
+    tab.s.writeInput("\r");
+    try tab.waitFor("second");
+    tab.s.mutex.lockUncancelable(io);
+    defer tab.s.mutex.unlock(io);
+    try std.testing.expect(!tab.s.cwd_held);
+    try std.testing.expectEqualStrings("/usr", tab.s.cwdSlice());
+}
+
+test "a shell that ends at once is reported and one that showed a prompt is not" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    for ([_][]const u8{ "exit 1", "printf '\\033]133;A\\007'; exit 0" }, [_]bool{ true, false }) |script, want| {
+        var tab = try ScriptTab.open(script, "/", 80);
+        defer tab.close();
+        const start = session_mod.nowMs(io);
+        while (tab.s.alive.load(.acquire) and session_mod.nowMs(io) - start < 10_000) try io.sleep(.fromMilliseconds(10), .awake);
+        tab.s.mutex.lockUncancelable(io);
+        defer tab.s.mutex.unlock(io);
+        try std.testing.expectEqual(want, tab.s.diedEarly());
+    }
+}
+
+test "a selection follows its text through a redraw or goes away" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    // Each frame clears the screen and the history, as Claude Code does.
+    var tab = try ScriptTab.open(
+        \\stty -echo
+        \\frame() { printf '\033[2J\033[3J\033[H'; i=$1; while [ $i -le 60 ]; do echo "row $i"; i=$((i+1)); done; echo "$2"; }
+        \\frame 1 one
+        \\read x
+        \\frame 7 two
+        \\read x
+        \\frame 59 three
+        \\sleep 5
+    , "/", 80);
+    defer tab.close();
+    try tab.waitFor("one");
+    // The last rows of the screen are "row 60", "one" and the cursor: this selects in "row 57".
+    tab.s.pressSelection(0, 4, 0, 0, 8);
+    _ = tab.s.dragSelection(6, 4, 48, 0, 8, 160, false);
+    tab.s.releaseSelection(6, 4);
+    const before = (try tab.s.copySelectionText(gpa)).?;
+    defer gpa.free(before);
+    try std.testing.expect(std.mem.startsWith(u8, "row 57", before));
+
+    try tab.s.pty.write("\r");
+    try tab.waitFor("two");
+    try std.testing.io.sleep(.fromMilliseconds(300), .awake);
+    try std.testing.expect(tab.s.hasSelection());
+    const after = (try tab.s.copySelectionText(gpa)).?;
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
+
+    // The new frame does not have that row any more.
+    try tab.s.pty.write("\r");
+    try tab.waitFor("three");
+    try std.testing.io.sleep(.fromMilliseconds(300), .awake);
+    try std.testing.expect(!tab.s.hasSelection());
+}
+
+test "a link over many rows is found whole from any of them" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tab = try ScriptTab.open(
+        \\printf 'go https://example.com/ca\303\261a/'
+        \\i=0; while [ $i -lt 70 ]; do printf '0123456789'; i=$((i+1)); done
+        \\printf '/end now\r\nready\r\n'
+        \\sleep 5
+    , "/", 40);
+    defer tab.close();
+    try tab.waitFor("ready");
+    const want = "https://example.com/ca%C3%B1a/" ++ comptime repeated("0123456789", 70) ++ "/end";
+    var url_buf: [url_detect.max_url_bytes]u8 = undefined;
+    // The link starts above the window: 18 rows of text and 10 rows on screen.
+    const link = tab.s.urlAtViewportCell(3, 2, &url_buf).?;
+    try std.testing.expectEqualStrings(want, link.url);
+    try std.testing.expect(link.start_row < 0);
+    try std.testing.expect(link.end_row > 2);
+}
+
+test "a saved command with a credential is not offered again" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tab = try ScriptTab.open("sleep 5", "/", 80);
+    defer tab.close();
+    tab.s.setSavedRelaunch("curl -H 'Authorization: Bearer sk-ant-REDACTED' x");
+    try std.testing.expectEqualStrings("", tab.s.relaunchSlice());
+    tab.s.setSavedRelaunch(comptime repeated("x", session_mod.max_command_bytes + 1));
+    try std.testing.expectEqualStrings("", tab.s.relaunchSlice());
+    tab.s.setSavedRelaunch("npm run dev");
+    try std.testing.expectEqualStrings("npm run dev", tab.s.relaunchSlice());
+    // A title is cut at a character.
+    tab.s.setTitle("a" ++ comptime repeated("\xc3\xa9", 200));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(tab.s.title[0..tab.s.title_len]));
+}
+
+// ---- Drawing: text, emoji, accents, prompt, image preview ----
+
+const text_mod = @import("text.zig");
+const vt = @import("ghostty-vt");
+
+test "a cut or invalid character is read as U+FFFD and never stops the program" {
+    // A title cut in the middle of a dash, an emoji cut at each byte, and bytes that start nothing.
+    const cases = [_][]const u8{ "ab\xe2\x80", "\xf0\x9f\x9a", "\xf0\x9f", "\xf0", "\x80", "\xff", "\xc0\x80", "\xed\xa0\x80" };
+    for (cases) |bytes| {
+        var i: usize = 0;
+        var saw_replacement = false;
+        while (i < bytes.len) {
+            const d = text_mod.decode(bytes, i);
+            try std.testing.expect(d.end > i and d.end <= bytes.len);
+            if (d.cp == text_mod.replacement) saw_replacement = true;
+            i = d.end;
+        }
+        try std.testing.expect(saw_replacement);
+    }
+    // The letter after a cut character is kept.
+    const d = text_mod.decode("\xe2A", 0);
+    try std.testing.expectEqual(text_mod.replacement, d.cp);
+    try std.testing.expectEqual(@as(u21, 'A'), text_mod.decode("\xe2A", d.end).cp);
+
+    var prng = std.Random.DefaultPrng.init(7);
+    var noise: [64]u8 = undefined;
+    for (0..2000) |_| {
+        prng.random().bytes(&noise);
+        var i: usize = 0;
+        while (i < noise.len) i = text_mod.nextCluster(&noise, i).end;
+        try std.testing.expectEqual(noise.len, i);
+    }
+}
+
+fn expectClusters(text: []const u8, count: usize, cells: usize) !void {
+    var i: usize = 0;
+    var n: usize = 0;
+    var w: usize = 0;
+    while (i < text.len) : (n += 1) {
+        const cluster = text_mod.nextCluster(text, i);
+        i = cluster.end;
+        w += cluster.cells;
+    }
+    try std.testing.expectEqual(count, n);
+    try std.testing.expectEqual(cells, w);
+}
+
+test "an emoji made of several characters is one cluster of two cells" {
+    try expectClusters("ab c", 4, 4);
+    try expectClusters("\u{1F680}", 1, 2);
+    try expectClusters("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}", 1, 2); // family
+    try expectClusters("\u{1F44D}\u{1F3FD}", 1, 2); // skin tone
+    try expectClusters("\u{1F1F2}\u{1F1FD}\u{1F1EA}\u{1F1F8}", 2, 4); // two flags
+    try expectClusters("1\u{FE0F}\u{20E3}", 1, 2); // keycap
+    try expectClusters("\u{2764}\u{FE0F}", 1, 2);
+    try expectClusters("e\u{301}a", 2, 2); // an accent apart takes no cell
+    try expectClusters("\u{65E5}\u{672C}", 2, 4);
+}
+
+test "only emoji show in color, and symbols that programs use as text stay text" {
+    const color = [_][]const u21{
+        &.{0x1F680},                            &.{0x2705},
+        &.{0x26A1},                             &.{ 0x2764, 0xFE0F },
+        &.{ 0x1F44D, 0x1F3FD },                 &.{ 0x1F1F2, 0x1F1FD },
+        &.{ '1', 0xFE0F, 0x20E3 },              &.{ 0x270C, 0x1F3FD },
+        &.{ 0x1F3F3, 0xFE0F, 0x200D, 0x1F308 },
+    };
+    for (color) |cps| try std.testing.expect(text_mod.wantsColor(cps));
+    const plain = [_][]const u21{
+        &.{'a'},    &.{0x2713}, &.{0x2714},           &.{0x23FA},        &.{0x2733},
+        &.{0x2192}, &.{0x2764}, &.{ 0x26A1, 0xFE0E }, &.{ '1', 0xFE0F }, &.{ 'e', 0x301 },
+    };
+    for (plain) |cps| try std.testing.expect(!text_mod.wantsColor(cps));
+}
+
+test "the parts of an emoji in cells of their own are found" {
+    const joins = text_mod.continuesEmoji;
+    try std.testing.expect(joins(&.{0x1F1F2}, 0x1F1FD)); // two halves of a flag
+    try std.testing.expect(!joins(&.{ 0x1F1F2, 0x1F1FD }, 0x1F1EA)); // the next flag
+    try std.testing.expect(joins(&.{0x1F44D}, 0x1F3FD)); // skin tone
+    try std.testing.expect(joins(&.{ 0x1F468, 0x200D }, 0x1F469));
+    try std.testing.expect(!joins(&.{0x1F680}, 0x1F680));
+    try std.testing.expect(!joins(&.{'a'}, 0x1F3FD));
+}
+
+test "an accent that comes apart joins its letter when Unicode has the pair" {
+    try std.testing.expectEqual(@as(?u21, 0xE9), text_mod.compose('e', 0x301));
+    try std.testing.expectEqual(@as(?u21, 0xF1), text_mod.compose('n', 0x303));
+    try std.testing.expectEqual(@as(?u21, 0xDC), text_mod.compose('U', 0x308));
+    try std.testing.expectEqual(@as(?u21, 0x30AC), text_mod.compose(0x30AB, 0x3099));
+    try std.testing.expectEqual(@as(?u21, null), text_mod.compose('q', 0x303));
+    try std.testing.expectEqual(@as(?u21, null), text_mod.compose('e', 'e'));
+
+    const two = text_mod.composeCluster(&.{ 'e', 0x323, 0x302 });
+    try std.testing.expectEqual(@as(u21, 0x1EC7), two.cp);
+    try std.testing.expectEqual(@as(usize, 0), two.marks.len);
+    const korean = text_mod.composeCluster(&.{ 0x1100, 0x1161, 0x11A8 });
+    try std.testing.expectEqual(@as(u21, 0xAC01), korean.cp);
+    const left = text_mod.composeCluster(&.{ 'q', 0x303 });
+    try std.testing.expectEqual(@as(u21, 'q'), left.cp);
+    try std.testing.expectEqualSlices(u21, &.{0x303}, left.marks);
+}
+
+test "a prompt without marks ends at its first sign" {
+    const cases = [_]struct { line: []const u8, cmd: []const u8 }{
+        .{ .line = "PS C:\\dev> git log > out.txt", .cmd = "git log > out.txt" },
+        .{ .line = "PS C:\\a $ b> echo 100% done", .cmd = "echo 100% done" },
+        .{ .line = "C:\\Users\\dev>dir", .cmd = "dir" },
+        .{ .line = "user@mac ~ % echo a > b", .cmd = "echo a > b" },
+        .{ .line = "user@box:~$ echo $ x", .cmd = "echo $ x" },
+    };
+    for (cases) |case| try std.testing.expectEqualStrings(case.cmd, case.line[text_mod.promptEnd(case.line).?..]);
+    try std.testing.expect(text_mod.promptEnd("no prompt here") == null);
+}
+
+fn typedAfter(output: []const u8, cols: u16, out: []u8) !?text_mod.Typed {
+    const alloc = std.testing.allocator;
+    var term = try vt.Terminal.init(std.testing.io, alloc, .{ .cols = cols, .rows = 6, .max_scrollback_lines = 20 });
+    defer term.deinit(alloc);
+    var stream = term.vtStream();
+    defer stream.deinit();
+    stream.nextSlice(output);
+    var state: vt.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.beginUpdate(alloc, &term);
+    state.endUpdate();
+    const at = state.cursor.viewport.?;
+    return text_mod.typedCommand(&state, at.x, at.y, out);
+}
+
+test "the typed command is read whole when it wraps, has a sign in it, or lost its marks" {
+    var out: [256]u8 = undefined;
+    const a = "\x1b]133;A\x07";
+    const b = "\x1b]133;B\x07";
+
+    try std.testing.expectEqualStrings("git st", (try typedAfter(a ++ "me % " ++ b ++ "git st", 40, &out)).?.text);
+    const wrapped = (try typedAfter(a ++ "me % " ++ b ++ "echo one two three four", 12, &out)).?;
+    try std.testing.expectEqualStrings("echo one two three four", wrapped.text);
+    try std.testing.expect(wrapped.at_end);
+    // After a resize the shell draws the prompt again without the mark that opens it.
+    try std.testing.expectEqualStrings("git st", (try typedAfter(b ++ "me % git st", 40, &out)).?.text);
+    // No marks at all.
+    try std.testing.expectEqualStrings("git log > a", (try typedAfter("PS C:\\dev> git log > a", 40, &out)).?.text);
+    try std.testing.expect(try typedAfter("just output", 40, &out) == null);
+    // The cursor is back inside the command.
+    try std.testing.expect(!(try typedAfter(a ++ "me % " ++ b ++ "git st\x1b[3D", 40, &out)).?.at_end);
+    // A command that does not fit gives nothing, and not its first part.
+    try std.testing.expect(try typedAfter(a ++ "me % " ++ b ++ "echo 12345678", 40, out[0..8]) == null);
+}
+
+test "the folder name of a project has a dash for each UTF-16 unit" {
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings("-Users-dev-dise-o", image_preview.projectKey("/Users/dev/dise\u{F1}o", &buf));
+    try std.testing.expectEqualStrings("-dev-a---b", image_preview.projectKey("/dev/a \u{1F680}b", &buf));
+}
+
+test "the image preview never takes the picture of another project" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [1024]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPathFile(io, ".", &root_buf)];
+
+    // Two projects, each with a session, and an image 1 only in the other one.
+    for ([_][]const u8{ "temp/-w-mine/s1/images", "temp/-w-other/s2/images", "projects/-w-mine", "projects/-w-other" }) |dir| {
+        try tmp.dir.createDirPath(io, dir);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "projects/-w-mine/s1.jsonl", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "projects/-w-other/s2.jsonl", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "temp/-w-other/s2/images/1.png", .data = "x" });
+
+    var temp_buf: [1100]u8 = undefined;
+    var projects_buf: [1100]u8 = undefined;
+    const sep = std.fs.path.sep_str;
+    const roots: image_preview.Roots = .{
+        .temp = try std.fmt.bufPrint(&temp_buf, "{s}" ++ sep ++ "temp", .{root}),
+        .projects = try std.fmt.bufPrint(&projects_buf, "{s}" ++ sep ++ "projects", .{root}),
+    };
+    var out: [2048]u8 = undefined;
+    try std.testing.expect(image_preview.resolve(io, roots, "/w/mine", 1, &out) == null);
+    // Nor for a project without transcripts, while the session is known to be of another.
+    try std.testing.expect(image_preview.resolve(io, roots, "/w/new", 1, &out) == null);
+    const theirs = image_preview.resolve(io, roots, "/w/other", 1, &out).?;
+    try std.testing.expect(std.mem.endsWith(u8, theirs, "1.png"));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "temp/-w-mine/s1/images/1.png", .data = "y" });
+    const mine = image_preview.resolve(io, roots, "/w/mine", 1, &out).?;
+    try std.testing.expect(std.mem.indexOf(u8, mine, "-w-mine") != null);
+}
+
+// ---- Shell integration files, history, project commands, git, updater ----
+
+/// A folder on disk for one test, with its full path.
+const TestFolder = struct {
+    tmp: std.testing.TmpDir,
+    buf: [std.fs.max_path_bytes]u8 = undefined,
+    len: usize = 0,
+
+    fn init(self: *TestFolder) !void {
+        self.* = .{ .tmp = std.testing.tmpDir(.{}) };
+        self.len = try self.tmp.dir.realPath(std.testing.io, &self.buf);
+    }
+
+    fn deinit(self: *TestFolder) void {
+        self.tmp.cleanup();
+    }
+
+    fn path(self: *const TestFolder) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    fn put(self: *TestFolder, name: []const u8, data: []const u8) !void {
+        if (std.fs.path.dirname(name)) |parent| try self.tmp.dir.createDirPath(std.testing.io, parent);
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = data });
+    }
+
+    fn has(self: *TestFolder, name: []const u8) bool {
+        self.tmp.dir.access(std.testing.io, name, .{}) catch return false;
+        return true;
+    }
+
+    /// An environment whose home and configuration are in this folder.
+    fn environ(self: *const TestFolder) !std.process.Environ.Map {
+        var map: std.process.Environ.Map = .init(std.testing.allocator);
+        errdefer map.deinit();
+        for ([_][]const u8{ "HOME", "USERPROFILE", "APPDATA" }) |key| try map.put(key, self.path());
+        return map;
+    }
+};
+
+test "percent codes are decoded in an OSC 7 report and only there" {
+    if (builtin.os.tag == .windows) return;
+    var buf: [256]u8 = undefined;
+    const cases = [_][2][]const u8{
+        .{ "file://localhost/dev/100%25%20sure", "/dev/100% sure" },
+        .{ "file://localhost/dev/a%2520b", "/dev/a%20b" },
+        .{ "file://localhost/dev/%C3%B1and%C3%BA/", "/dev/ñandú" },
+        .{ "file://localhost/dev/back%5Cslash", "/dev/back\\slash" },
+        // A plain path is a name as it is on disk.
+        .{ "/dev/a%20b", "/dev/a%20b" },
+        .{ "/dev/100%25", "/dev/100%25" },
+        // No file name has a zero byte.
+        .{ "file://localhost/dev/a%00b", "/dev/a%00b" },
+    };
+    for (cases) |c| {
+        const len = git_info.normalizePath(c[0], &buf);
+        try std.testing.expectEqualStrings(c[1], buf[0..len]);
+        // The result goes through the same function again in other parts of Zarp.
+        var again: [256]u8 = undefined;
+        const again_len = git_info.normalizePath(buf[0..len], &again);
+        try std.testing.expectEqualStrings(c[1], again[0..again_len]);
+    }
+}
+
+test "a repository in a folder with a percent in its name is found" {
+    var dir: TestFolder = undefined;
+    try dir.init();
+    defer dir.deinit();
+    try dir.put("a%20b/.git/HEAD", "ref: refs/heads/main\n");
+    const root = try std.fs.path.join(std.testing.allocator, &.{ dir.path(), "a%20b" });
+    defer std.testing.allocator.free(root);
+    const info = git_info.detect(std.testing.io, root);
+    try std.testing.expect(info.is_repo);
+    try std.testing.expectEqualStrings(root, info.repoRootSlice());
+}
+
+test "branch names in any language are valid and shell characters are not" {
+    for ([_][]const u8{ "función/ñandú", "修复/登录", "feat/#123-x", "release/v1.0+build", "a=b" }) |name| {
+        try std.testing.expect(git_info.isValidBranchName(name));
+    }
+    for ([_][]const u8{
+        "a!b",       "a{b,c}",     "a,b",        "#x",        "=ls",        "@x",
+        "\xff",      "caf\xc3",    "a\xc2\x9bb", "a\u{a0}b",  "a\u{202e}b", "a\u{3000}b",
+        "a\u{feff}", "a\u{2018}b", "a\u{201d}b", "\u{2013}x", "a\x00b",     "a$(x)",
+    }) |name| {
+        try std.testing.expect(!git_info.isValidBranchName(name));
+    }
+}
+
+test "the branch list keeps the current branch in a repository with a large packed-refs" {
+    const alloc = std.testing.allocator;
+    var dir: TestFolder = undefined;
+    try dir.init();
+    defer dir.deinit();
+
+    var refs: std.ArrayList(u8) = .empty;
+    defer refs.deinit(alloc);
+    const sha: [40]u8 = @splat('a');
+    try refs.appendSlice(alloc, "# pack-refs with: peeled fully-peeled \n");
+    // The tags are first and take more than 256 KB: this file does not say that it is sorted.
+    for (0..6000) |i| try refs.print(alloc, "{s} refs/tags/v{d}\n", .{ sha, i });
+    for (0..600) |i| try refs.print(alloc, "{s} refs/heads/task/{d:0>4}\n", .{ sha, i });
+    try refs.print(alloc, "{s} refs/heads/main\n{s} refs/heads/zz/última\n", .{ sha, sha });
+    try dir.put(".git/HEAD", "ref: refs/heads/zz/última\n");
+    try dir.put(".git/packed-refs", refs.items);
+
+    var out: [git_info.MAX_BRANCHES]git_info.BranchEntry = undefined;
+    const n = git_info.listLocalBranches(std.testing.io, alloc, dir.path(), "zz/última", &out);
+    try std.testing.expectEqual(out.len, n);
+    try std.testing.expectEqualStrings("zz/última", out[0].slice());
+    try std.testing.expect(out[0].is_current);
+    try std.testing.expectEqualStrings("main", out[1].slice());
+    try std.testing.expectEqualStrings("task/0000", out[2].slice());
+    try std.testing.expectEqualStrings("task/0253", out[n - 1].slice());
+}
+
+test "a repeated command becomes the last one, and a full history loses the oldest use" {
+    var store = try history_mod.HistoryStore.initInMemory(std.testing.io, std.testing.allocator);
+    defer store.deinit();
+    store.record("make first", "/p", 1);
+    store.record("make second", "/p", 2);
+    store.record("make first", "/p", 3);
+    try std.testing.expectEqual(@as(usize, 2), store.entries.items.len);
+    try std.testing.expectEqualStrings("make second", store.entries.items[0].cmd);
+    try std.testing.expectEqualStrings("make first", store.entries.items[1].cmd);
+    try std.testing.expectEqual(@as(u32, 2), store.entries.items[1].count);
+
+    // What an open palette shows stays readable after its entry is gone.
+    var out: [1]history_mod.Suggestion = undefined;
+    try std.testing.expectEqual(@as(usize, 1), store.query("make second", "/p", false, false, &out));
+    var buf: [32]u8 = undefined;
+    for (0..history_mod.max_entries - 1) |i| {
+        store.record(try std.fmt.bufPrint(&buf, "run {d}", .{i}), "/p", 10);
+    }
+    try std.testing.expectEqual(@as(usize, history_mod.max_entries), store.entries.items.len);
+    try std.testing.expectEqualStrings("make first", store.entries.items[0].cmd);
+    try std.testing.expectEqualStrings("make second", out[0].cmd);
+}
+
+test "a long command is stored whole or not at all" {
+    var store = try history_mod.HistoryStore.initInMemory(std.testing.io, std.testing.allocator);
+    defer store.deinit();
+    const long: [history_mod.max_cmd_len + 1]u8 = @splat('x');
+    store.record(long[1..], "/p", 1);
+    store.record(&long, "/p", 2);
+    try std.testing.expectEqual(@as(usize, 1), store.entries.items.len);
+    try std.testing.expectEqualStrings(long[1..], store.entries.items[0].cmd);
+}
+
+test "two Zarp processes keep each other's history" {
+    const alloc = std.testing.allocator;
+    var dir: TestFolder = undefined;
+    try dir.init();
+    defer dir.deinit();
+    var env = try dir.environ();
+    defer env.deinit();
+    // Together they are longer than a kilobyte.
+    const long_cmd: [1000]u8 = @splat('z');
+    var long_dir: [400]u8 = @splat('d');
+    long_dir[0] = '/';
+
+    {
+        var a = try history_mod.HistoryStore.init(std.testing.io, alloc, &env);
+        defer a.deinit();
+        a.record("shared cmd", "/p", 10);
+        var b = try history_mod.HistoryStore.init(std.testing.io, alloc, &env);
+        defer b.deinit();
+        a.record("only in a", "/p", 11);
+        b.record("only in b", "/p", 12);
+        b.record("shared cmd", "/p", 13);
+        a.record("a again", "/p", 14);
+        a.record(&long_cmd, &long_dir, 15);
+    }
+    var c = try history_mod.HistoryStore.init(std.testing.io, alloc, &env);
+    defer c.deinit();
+    const want = [_][]const u8{ "only in a", "only in b", "shared cmd", "a again", &long_cmd };
+    try std.testing.expectEqual(want.len, c.entries.items.len);
+    for (want, c.entries.items) |cmd, e| try std.testing.expectEqualStrings(cmd, e.cmd);
+    try std.testing.expectEqual(@as(u32, 2), c.entries.items[2].count);
+}
+
+test "two Zarp processes keep each other's pins" {
+    const alloc = std.testing.allocator;
+    var dir: TestFolder = undefined;
+    try dir.init();
+    defer dir.deinit();
+    var env = try dir.environ();
+    defer env.deinit();
+
+    var a = try project_commands.ProjectCommandStore.init(std.testing.io, alloc, &env);
+    defer a.deinit();
+    var b = try project_commands.ProjectCommandStore.init(std.testing.io, alloc, &env);
+    defer b.deinit();
+    a.pin("/dev/api", "one", "make one");
+    b.pin("/dev/api", "two", "make two");
+    try std.testing.expect(a.unpin("/dev/api", "make one"));
+    b.pin("/dev/api", "three", "make three");
+    var c = try project_commands.ProjectCommandStore.init(std.testing.io, alloc, &env);
+    defer c.deinit();
+    try std.testing.expect(!c.isPinned("/dev/api", "make one"));
+    try std.testing.expect(c.isPinned("/dev/api", "make two"));
+    try std.testing.expect(c.isPinned("/dev/api", "make three"));
+}
+
+fn hasDetected(store: *const project_commands.ProjectCommandStore, cmd: []const u8) bool {
+    for (store.detected.items) |d| if (std.mem.eql(u8, d.cmd, cmd)) return true;
+    return false;
+}
+
+test "package scripts run with the package manager of the project" {
+    const Case = struct { lock: []const u8, json: []const u8 = "{\"scripts\":{\"dev\":\"x\"}}", cmd: []const u8 };
+    for ([_]Case{
+        .{ .lock = "package-lock.json", .cmd = "npm run dev" },
+        .{ .lock = "pnpm-lock.yaml", .cmd = "pnpm run dev" },
+        .{ .lock = "yarn.lock", .cmd = "yarn dev" },
+        .{ .lock = "bun.lock", .cmd = "bun run dev" },
+        .{ .lock = "README.md", .cmd = "pnpm run dev" },
+        .{ .lock = "yarn.lock", .json = "{\"packageManager\":\"npm@10.1.0\",\"scripts\":{\"dev\":\"x\"}}", .cmd = "npm run dev" },
+        // The root of a workspace has the lock file.
+        .{ .lock = "../package-lock.json", .cmd = "npm run dev" },
+    }) |case| {
+        var dir: TestFolder = undefined;
+        try dir.init();
+        defer dir.deinit();
+        try dir.put("app/package.json", case.json);
+        if (std.mem.startsWith(u8, case.lock, "../")) {
+            try dir.put(case.lock[3..], "");
+        } else {
+            var buf: [64]u8 = undefined;
+            try dir.put(try std.fmt.bufPrint(&buf, "app/{s}", .{case.lock}), "");
+        }
+        try dir.put(".git/HEAD", "ref: refs/heads/main\n");
+        const app = try std.fs.path.join(std.testing.allocator, &.{ dir.path(), "app" });
+        defer std.testing.allocator.free(app);
+
+        var store = try project_commands.ProjectCommandStore.initInMemory(std.testing.io, std.testing.allocator);
+        defer store.deinit();
+        _ = store.ensureDetectedForDir(app);
+        try std.testing.expect(hasDetected(&store, case.cmd));
+        try std.testing.expectEqual(@as(usize, 1), store.detected.items.len);
+    }
+}
+
+test "detected commands follow the files of the project" {
+    var dir: TestFolder = undefined;
+    try dir.init();
+    defer dir.deinit();
+    try dir.put("package.json", "{\"scripts\":{\"dev\":\"x\"}}");
+    try dir.put("package-lock.json", "");
+
+    var store = try project_commands.ProjectCommandStore.initInMemory(std.testing.io, std.testing.allocator);
+    defer store.deinit();
+    try std.testing.expect(!store.ensureDetectedForDir(dir.path()).found);
+    try std.testing.expect(hasDetected(&store, "npm run dev"));
+    var rows: [8]project_commands.PaletteItem = undefined;
+    const n = store.queryPalette(dir.path(), "", &rows);
+
+    // Nothing changed: the same rows.
+    const before = store.generation;
+    store.next_check_ms = 0;
+    _ = store.ensureDetectedForDir(dir.path());
+    try std.testing.expectEqual(before, store.generation);
+
+    // A script name that is not one plain word is not offered.
+    try dir.put("package.json", "{\"scripts\":{\"lint\":\"x\",\"a; rm -rf ~\":\"x\",\"b\\nc\":\"x\"}}");
+    const venv = if (builtin.os.tag == .windows) ".venv/Scripts/Activate.ps1" else ".venv/bin/activate";
+    try dir.put(venv, "");
+    store.next_check_ms = 0;
+    try std.testing.expect(store.ensureDetectedForDir(dir.path()).found);
+    try std.testing.expect(store.generation != before);
+    try std.testing.expect(hasDetected(&store, "npm run lint"));
+    try std.testing.expect(!hasDetected(&store, "npm run dev"));
+    for (store.detected.items) |d| try std.testing.expect(std.mem.indexOf(u8, d.cmd, "rm -rf") == null and !sanitize.hasControl(d.cmd));
+    // The rows of a palette that is open are still text.
+    for (rows[0..n]) |row| try std.testing.expectEqualStrings("npm run dev", row.cmd);
+}
+
+test "commands from a file of the repository are not pins of the user" {
+    var dir: TestFolder = undefined;
+    try dir.init();
+    defer dir.deinit();
+    try dir.put(".zarp-commands", "# comment\nserve | make serve\nmake lint\n");
+
+    var store = try project_commands.ProjectCommandStore.initInMemory(std.testing.io, std.testing.allocator);
+    defer store.deinit();
+    var rows: [8]project_commands.PaletteItem = undefined;
+    try std.testing.expectEqual(@as(usize, 2), store.queryPalette(dir.path(), "", &rows));
+    for (rows[0..2]) |row| {
+        try std.testing.expectEqual(project_commands.CommandSource.repo_file, row.source);
+        try std.testing.expect(!row.source.isPinned());
+        try std.testing.expectEqualStrings("repo", row.source.badge());
+    }
+    // The user can still pin one of them.
+    store.pin(dir.path(), "serve", "make serve");
+    try std.testing.expectEqual(@as(usize, 2), store.queryPalette(dir.path(), "", &rows));
+    try std.testing.expectEqualStrings("make serve", rows[0].cmd);
+    try std.testing.expect(rows[0].source.isPinned());
+}
+
+test "a notification with broken or cut UTF-8 becomes valid UTF-16" {
+    var out: [6]u16 = undefined;
+    notify.utf8ToUtf16Fixed(&out, "a\xffb");
+    try std.testing.expectEqualSlices(u16, &.{ 'a', 0xFFFD, 'b', 0, 0, 0 }, &out);
+    // Two bytes of a character of three.
+    notify.utf8ToUtf16Fixed(&out, "x\xe2\x9c");
+    try std.testing.expectEqualSlices(u16, &.{ 'x', 0xFFFD, 0xFFFD, 0, 0, 0 }, &out);
+    notify.utf8ToUtf16Fixed(&out, "ñ\u{1F600}");
+    try std.testing.expectEqualSlices(u16, &.{ 0xF1, 0xD83D, 0xDE00, 0, 0, 0 }, &out);
+    // The last unit is always zero, and no pair is cut.
+    notify.utf8ToUtf16Fixed(&out, "abcd\u{1F600}");
+    try std.testing.expectEqualSlices(u16, &.{ 'a', 'b', 'c', 'd', 0, 0 }, &out);
+}
+
+test "the updater deletes the package it remembers and no other file" {
+    const asset = updater.assetName() orelse return;
+    const alloc = std.testing.allocator;
+    var dir: TestFolder = undefined;
+    try dir.init();
+    defer dir.deinit();
+    const dot = std.mem.lastIndexOfScalar(u8, asset, '.').?;
+    var names: [4][64]u8 = undefined;
+    const old = try std.fmt.bufPrint(&names[0], "{s}-v0.4.9{s}", .{ asset[0..dot], asset[dot..] });
+    const other = try std.fmt.bufPrint(&names[1], "{s}-v0.4.8{s}", .{ asset[0..dot], asset[dot..] });
+    const next = try std.fmt.bufPrint(&names[2], "{s}-v0.5.0{s}", .{ asset[0..dot], asset[dot..] });
+    const part = try std.fmt.bufPrint(&names[3], "{s}.part", .{old});
+    for ([_][]const u8{ old, other, next, part }) |name| try dir.put(name, "x");
+
+    const record = try std.fs.path.join(alloc, &.{ dir.path(), "record.txt" });
+    defer alloc.free(record);
+    const current = updater.parseVersion("0.4.10").?;
+    updater.cleanDownloads(std.testing.io, record, current);
+    try std.testing.expect(dir.has(old));
+
+    for ([_][]const u8{ next, old }) |name| {
+        const path = try std.fs.path.join(alloc, &.{ dir.path(), name });
+        defer alloc.free(path);
+        try dir.put("record.txt", path);
+        updater.cleanDownloads(std.testing.io, record, current);
+    }
+    try std.testing.expect(!dir.has(old) and !dir.has(part) and !dir.has("record.txt"));
+    try std.testing.expect(dir.has(other) and dir.has(next));
 }

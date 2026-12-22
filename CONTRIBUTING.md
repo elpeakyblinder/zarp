@@ -50,10 +50,14 @@ zig build -Doptimize=ReleaseSafe
 | `src/renderer.zig` | GPU renderer (SDL3), multi-pane terminal layout, Kitty Graphics, linear sidebar, autocomplete & `Ctrl+R` UI |
 | `src/workspace.zig` | Project groups, tabs, split panes, atomic `workspace.json` persistence, command history integration |
 | `src/session.zig` | Per-pane PTY reader thread, `libghostty-vt` terminal state, OSC 7 / OSC 133 semantic prompt tracking |
+| `src/project_path.zig` | Which folders belong to one project, for the tab groups |
 | `src/history.zig` | Persistent per-project & global command history (`history.tsv`) + frecency ranking |
 | `src/pty.zig` | Cross-platform PTY facade (`src/pty_windows.zig` ConPTY, `src/pty_posix.zig` POSIX `openpty`) |
-| `src/key_encoder.zig` | VT key encoding, fast editing chords, SGR 1006 / X10 mouse event encoding |
+| `src/pty_queue.zig` | Input that waits for a busy program, in order and in whole units |
+| `src/key_encoder.zig` | VT and kitty key encoding, fast editing chords, SGR 1006 / X10 mouse event encoding |
 | `src/font_atlas.zig` | FreeType + SDL3 `2048x2048` RGBA32 shelf-packed glyph atlas with Nerd Font fallback |
+| `src/color_emoji.zig` | Color emoji on macOS (CoreText) |
+| `src/text.zig` | UTF-8 decoding, character clusters and emoji rules |
 | `src/git_info.zig` | Zero-spawn `.git/HEAD` (and worktree) branch detector + OSC 7 URI normalizer |
 | `src/config.zig` | Theme tokens, 7-color group/tab palettes, config directory resolution |
 | `shell-integration/` | Embedded `zarp.ps1` (PowerShell) and `zarp.zsh` (Zsh) integration scripts |

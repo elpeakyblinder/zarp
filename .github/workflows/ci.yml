@@ -26,6 +26,7 @@ jobs:
             zig_target: -Dtarget=x86_64-windows-gnu -Dcpu=baseline
           - name: macOS Apple Silicon
             os: macos-15
+            zig_target: -Dtarget=aarch64-macos.13.0 -Dmacos-sdk="$(xcrun --show-sdk-path)"
 
     steps:
       - name: Checkout

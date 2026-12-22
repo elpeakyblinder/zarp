@@ -1,12 +1,36 @@
 const std = @import("std");
 
+/// The longest link that Zarp opens. Login links of web services pass 2000 bytes.
+pub const max_url_bytes = 4096;
+
+/// Writes the character of a terminal cell, with its accents, for the search of a link. Returns
+/// the length. A cell that cannot be part of a link gives a space: an empty one, a wide or
+/// graphic character, a box drawing, punctuation that is not ASCII.
+pub fn encodeCell(cp: u21, accents: []const u21, out: *[32]u8) usize {
+    const letter = cp >= 0xC0 and cp < 0x2000 and cp != 0xD7 and cp != 0xF7;
+    if (!(cp > 0x20 and cp < 0x7f) and !letter) {
+        out[0] = ' ';
+        return 1;
+    }
+    var n: usize = std.unicode.utf8Encode(cp, out) catch {
+        out[0] = ' ';
+        return 1;
+    };
+    for (accents) |a| {
+        if (a < 0x300 or a > 0x36F or n + 4 > out.len) break;
+        n += std.unicode.utf8Encode(a, out[n..]) catch break;
+    }
+    return n;
+}
+
 pub const UrlSpan = struct {
     start: usize,
     end: usize,
 };
 
 fn isUrlDelimiter(c: u8) bool {
-    return c <= 0x20 or c >= 0x7f or
+    // Bytes from 0x80 on are letters here: see `encodeCell`.
+    return c <= 0x20 or c == 0x7f or
         c == '"' or c == '\'' or c == '<' or c == '>' or
         c == '`' or c == '{' or c == '}' or c == '|' or
         c == '^' or c == '\\';
@@ -94,6 +118,7 @@ pub fn findUrlAtIndex(line: []const u8, col: usize) ?UrlSpan {
 }
 
 /// Validates and normalizes a URL to a null-terminated safe URI for `SDL_OpenURL`.
+/// A byte outside ASCII is written as `%XX`, as a browser does.
 /// Restricts strictly to `http://`, `https://`, and `mailto:` (never executes local binaries).
 pub fn normalizeSafeUrl(raw: []const u8, out: []u8) ?[:0]const u8 {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
@@ -117,10 +142,21 @@ pub fn normalizeSafeUrl(raw: []const u8, out: []u8) ?[:0]const u8 {
         return null;
     }
 
-    const total = prefix.len + trimmed.len;
-    if (total + 1 > out.len) return null;
+    if (prefix.len + trimmed.len + 1 > out.len) return null;
     @memcpy(out[0..prefix.len], prefix);
-    @memcpy(out[prefix.len..total], trimmed);
-    out[total] = 0;
-    return out[0..total :0];
+    var n = prefix.len;
+    for (trimmed) |ch| {
+        if (ch < 0x80) {
+            if (n + 2 > out.len) return null;
+            out[n] = ch;
+            n += 1;
+        } else {
+            if (n + 4 > out.len) return null;
+            const hex = "0123456789ABCDEF";
+            out[n..][0..3].* = .{ '%', hex[ch >> 4], hex[ch & 0xF] };
+            n += 3;
+        }
+    }
+    out[n] = 0;
+    return out[0..n :0];
 }

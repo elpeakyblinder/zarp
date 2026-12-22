@@ -6,6 +6,9 @@ pub fn build(b: *std.Build) void {
         .default_target = if (builtin.os.tag == .windows) .{ .abi = .gnu } else .{},
     });
     const optimize = b.standardOptimizeOption(.{});
+    // For a macOS target with a version (the releases: `aarch64-macos.13.0`) Zig does not look for
+    // the SDK by itself. Pass `-Dmacos-sdk="$(xcrun --show-sdk-path)"`.
+    const macos_sdk = b.option([]const u8, "macos-sdk", "Path of the macOS SDK, for a target with a macOS version");
     const attach_console = b.option(bool, "console", "Keep console window attached on Windows (for debug logging)") orelse (optimize == .debug);
 
     const exe_mod = b.createModule(.{
@@ -24,10 +27,25 @@ pub fn build(b: *std.Build) void {
     }
 
     // 2. SDL3 (Metal on macOS M2, Direct3D12/11/Vulkan on Windows)
-    if (b.lazyDependency("sdl", .{
+    const sdl_package = if (macos_sdk) |sdk| sdl: {
+        const include: std.Build.LazyPath = .{ .cwd_relative = b.pathJoin(&.{ sdk, "usr/include" }) };
+        const frameworks: std.Build.LazyPath = .{ .cwd_relative = b.pathJoin(&.{ sdk, "System/Library/Frameworks" }) };
+        const libs: std.Build.LazyPath = .{ .cwd_relative = b.pathJoin(&.{ sdk, "usr/lib" }) };
+        exe_mod.addSystemIncludePath(include);
+        exe_mod.addSystemFrameworkPath(frameworks);
+        exe_mod.addLibraryPath(libs);
+        break :sdl b.lazyDependency("sdl", .{
+            .target = target,
+            .optimize = optimize,
+            .system_include_path = include,
+            .system_framework_path = frameworks,
+            .library_path = libs,
+        });
+    } else b.lazyDependency("sdl", .{
         .target = target,
         .optimize = optimize,
-    })) |sdl_dep| {
+    });
+    if (sdl_package) |sdl_dep| {
         const sdl_lib = sdl_dep.artifact("SDL3");
         exe_mod.linkLibrary(sdl_lib);
 
@@ -100,6 +118,11 @@ pub fn build(b: *std.Build) void {
         exe_mod.addWin32ResourceFile(.{ .file = b.path("assets/zarp.rc") });
     } else if (target.result.os.tag == .linux) {
         exe_mod.linkSystemLibrary("util", .{});
+    } else if (target.result.os.tag == .macos) {
+        // Color emoji (src/color_emoji.zig)
+        exe_mod.linkFramework("CoreText", .{});
+        exe_mod.linkFramework("CoreGraphics", .{});
+        exe_mod.linkFramework("CoreFoundation", .{});
     }
 
     const exe = b.addExecutable(.{

@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const font_mod = @import("font_atlas.zig");
+const sanitize = @import("sanitize.zig");
 
 const sdl = font_mod.sdl;
 
@@ -101,22 +102,37 @@ const win32 = if (builtin.os.tag == .windows) struct {
     extern "user32" fn LoadIconW(hInstance: ?*anyopaque, lpIconName: usize) callconv(.winapi) ?*anyopaque;
 } else struct {};
 
-fn utf8ToUtf16Fixed(dst: []u16, src: []const u8) void {
+/// Fills `dst` with `src` as UTF-16 and zeros after it. The text comes from a program: a byte that
+/// is not UTF-8, or a character cut at the end, becomes U+FFFD. It cuts between characters.
+pub fn utf8ToUtf16Fixed(dst: []u16, src: []const u8) void {
     @memset(dst, 0);
-    if (dst.len <= 1) return;
     var i: usize = 0;
     var o: usize = 0;
-    while (i < src.len and o + 1 < dst.len) {
-        const len = std.unicode.utf8ByteSequenceLength(src[i]) catch 1;
-        const end = @min(i + len, src.len);
-        const cp = std.unicode.utf8Decode(src[i..end]) catch '?';
-        if (cp <= 0xFFFF) {
+    while (i < src.len) {
+        var cp: u21 = 0xFFFD;
+        var used: usize = 1;
+        if (std.unicode.utf8ByteSequenceLength(src[i])) |len| {
+            if (len <= src.len - i) {
+                if (std.unicode.utf8Decode(src[i .. i + len])) |decoded| {
+                    cp = decoded;
+                    used = len;
+                } else |_| {}
+            }
+        } else |_| {}
+
+        // The last unit stays zero.
+        const units: usize = if (cp > 0xFFFF) 2 else 1;
+        if (o + units >= dst.len) return;
+        if (units == 2) {
+            const v = cp - 0x10000;
+            dst[o] = @intCast(0xD800 + (v >> 10));
+            dst[o + 1] = @intCast(0xDC00 + (v & 0x3FF));
+        } else {
             dst[o] = @intCast(cp);
-            o += 1;
         }
-        i = end;
+        o += units;
+        i += used;
     }
-    dst[o] = 0;
 }
 
 fn winShowBalloon(hwnd: *anyopaque, added: *bool, title: []const u8, body: []const u8) bool {
@@ -162,8 +178,8 @@ const posix_c = if (builtin.os.tag == .macos) struct {
 
 fn sanitizeAppleScript(dst: []u8, src: []const u8) []const u8 {
     var n: usize = 0;
-    for (src) |ch| {
-        if (n >= dst.len) break;
+    // osascript refuses a script with half a character.
+    for (sanitize.truncateUtf8(src, dst.len)) |ch| {
         if (ch < 0x20 or ch == 0x7f) {
             dst[n] = ' ';
             n += 1;

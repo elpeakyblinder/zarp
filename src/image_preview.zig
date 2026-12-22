@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const text = @import("text.zig");
 
 pub const Tag = struct {
     /// Byte range of the pointer target in the line.
@@ -45,12 +46,55 @@ pub fn findTag(line: []const u8, idx: usize) ?Tag {
 }
 
 /// The name Claude Code gives the transcript folder of a project: its path, every character that
-/// is not a letter or a digit turned into `-`.
+/// is not an ASCII letter or digit turned into `-`. Claude Code is JavaScript, so a character is a
+/// UTF-16 unit: `ñ` gives one dash and an emoji two.
 pub fn projectKey(cwd: []const u8, out: []u8) []const u8 {
-    const n = @min(cwd.len, out.len);
-    for (cwd[0..n], 0..) |ch, i| out[i] = if (std.ascii.isAlphanumeric(ch)) ch else '-';
+    return keyOf(cwd, out, false);
+}
+
+/// `compose` joins a letter and its separate accent first, for a folder that macOS names in parts.
+fn keyOf(cwd: []const u8, out: []u8, compose: bool) []const u8 {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < cwd.len) {
+        var d = text.decode(cwd, i);
+        while (compose and d.end < cwd.len) {
+            const mark = text.decode(cwd, d.end);
+            d = .{ .cp = text.compose(d.cp, mark.cp) orelse break, .end = mark.end };
+        }
+        i = d.end;
+        const units: usize = if (d.cp >= 0x10000) 2 else 1;
+        if (n + units > out.len) break;
+        const plain = d.cp < 0x80 and std.ascii.isAlphanumeric(@intCast(d.cp));
+        @memset(out[n..][0..units], if (plain) @as(u8, @intCast(d.cp)) else '-');
+        n += units;
+    }
     return out[0..n];
 }
+
+/// The names that the folder of one project can have: from the path as the shell gives it, and from
+/// the real path, which Claude Code uses (`/tmp` is `/private/tmp` on macOS).
+const ProjectNames = struct {
+    bufs: [3][512]u8 = undefined,
+    lens: [3]usize = @splat(0),
+
+    fn init(io: std.Io, cwd: []const u8) ProjectNames {
+        var self: ProjectNames = .{};
+        self.lens[0] = keyOf(cwd, &self.bufs[0], false).len;
+        var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const real = real_buf[0 .. std.Io.Dir.cwd().realPathFile(io, cwd, &real_buf) catch return self];
+        self.lens[1] = keyOf(real, &self.bufs[1], false).len;
+        self.lens[2] = keyOf(real, &self.bufs[2], true).len;
+        return self;
+    }
+
+    fn has(self: *const ProjectNames, name: []const u8) bool {
+        for (&self.bufs, self.lens) |*buf, len| {
+            if (len > 0 and std.ascii.eqlIgnoreCase(buf[0..len], name)) return true;
+        }
+        return false;
+    }
+};
 
 pub const Roots = struct {
     /// Claude Code's temp folder for this user.
@@ -76,13 +120,18 @@ const sep = std.fs.path.sep_str;
 
 /// The file of image `id` for a session that runs in `cwd`, written to `out`.
 ///
-/// Zarp does not know which session a pane runs, so it looks at every session folder. A session
-/// of this project (one with a transcript under the project's name) wins over the others; among
-/// equals, the newest file wins. Two sessions of one project that both hold an image `id` cannot
-/// be told apart: the newest is shown.
+/// Zarp does not know which session a pane runs, so it looks at every session folder and takes only
+/// those of this project: the folder has the project's name, or the transcript of the session is
+/// under that name. Two sessions of one project that both hold an image `id` cannot be told apart:
+/// the newest is shown.
+///
+/// A project without any transcript may be named in a way that Zarp does not know. Only then a
+/// session that belongs to no known project can match.
 pub fn resolve(io: std.Io, roots: Roots, cwd: []const u8, id: u32, out: []u8) ?[]const u8 {
-    var key_buf: [512]u8 = undefined;
-    const key = projectKey(cwd, &key_buf);
+    const names = ProjectNames.init(io, cwd);
+    const has_transcripts = for (&names.bufs, names.lens) |*buf, len| {
+        if (len > 0 and exists(io, &.{ roots.projects, buf[0..len] }, "")) break true;
+    } else false;
 
     var root = std.Io.Dir.cwd().openDir(io, roots.temp, .{ .iterate = true }) catch return null;
     defer root.close(io);
@@ -105,11 +154,13 @@ pub fn resolve(io: std.Io, roots: Roots, cwd: []const u8, id: u32, out: []u8) ?[
             const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch continue;
             if (stat.kind != .file or path.len > out.len) continue;
 
-            var transcript_buf: [1024]u8 = undefined;
-            const in_project = if (std.fmt.bufPrint(&transcript_buf, "{s}" ++ sep ++ "{s}" ++ sep ++ "{s}.jsonl", .{ roots.projects, key, session.name })) |transcript|
-                if (std.Io.Dir.cwd().access(io, transcript, .{})) |_| true else |_| false
-            else |_|
-                false;
+            const in_project = names.has(project.name) or for (&names.bufs, names.lens) |*buf, len| {
+                if (len > 0 and exists(io, &.{ roots.projects, buf[0..len], session.name }, ".jsonl")) break true;
+            } else false;
+            if (!in_project) {
+                if (has_transcripts) continue;
+                if (exists(io, &.{ roots.projects, project.name, session.name }, ".jsonl")) continue;
+            }
 
             const mtime = stat.mtime.nanoseconds;
             const better = best_len == 0 or
@@ -123,6 +174,18 @@ pub fn resolve(io: std.Io, roots: Roots, cwd: []const u8, id: u32, out: []u8) ?[
         }
     }
     return if (best_len > 0) out[0..best_len] else null;
+}
+
+fn exists(io: std.Io, parts: []const []const u8, suffix: []const u8) bool {
+    var buf: [2048]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    for (parts, 0..) |part, i| {
+        if (i > 0) w.writeAll(sep) catch return false;
+        w.writeAll(part) catch return false;
+    }
+    w.writeAll(suffix) catch return false;
+    std.Io.Dir.cwd().access(io, w.buffered(), .{}) catch return false;
+    return true;
 }
 
 /// The size a picture of `w` by `h` shows at: never enlarged, at most `max_side` on its longest

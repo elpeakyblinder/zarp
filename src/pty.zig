@@ -11,11 +11,39 @@ pub const Pty = if (builtin.os.tag == .windows)
 else
     @import("pty_posix.zig").PosixPty;
 
-pub fn initProcessEnv(gpa: std.mem.Allocator) void {
+/// Variables that belong to the program that started Zarp, not to a new shell. With the first
+/// one a shell believes that its integration is loaded; with the rest, a new Claude Code
+/// believes that it runs inside another. Settings of the user (`CLAUDE_CODE_USE_BEDROCK` and
+/// the like) are not here: they must reach the shell.
+pub const leaked_env = [_][:0]const u8{
+    "ZARP_SHELL_INTEGRATION_LOADED",
+    "ZARP_NONCE",
+    "ZARP_ORIG_ZDOTDIR",
+    "AI_AGENT",
+    "CLAUDECODE",
+    "CLAUDE_PID",
+    "CLAUDE_EFFORT",
+    "CLAUDE_CODE_CHILD_NOTES_DIR",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_SSE_PORT",
+    "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
+};
+
+pub fn initProcessEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map) void {
     if (builtin.os.tag == .windows) {
         const win = @import("pty_windows.zig");
         win.setProcessEnv(gpa, "TERM", "xterm-256color");
         win.setProcessEnv(gpa, "COLORTERM", "truecolor");
         win.setProcessEnv(gpa, "TERM_PROGRAM", "zarp");
+        // The PowerShell integration compares it with the PATH that $PROFILE leaves.
+        if (env.get("PATH")) |path| win.setProcessEnv(gpa, "ZARP_START_PATH", path);
+        // On macOS and Linux the child does this after the fork.
+        for (leaked_env) |name| win.unsetProcessEnv(gpa, name);
     }
 }

@@ -1,7 +1,8 @@
 //! Tells the user when GitHub has a newer release, and downloads it when they ask.
 //!
 //! Nothing here installs anything. The package is downloaded to the Downloads folder, checked
-//! against the release's `SHA256SUMS.txt`, and shown to the user, who installs it.
+//! against the release's `SHA256SUMS.txt`, and shown to the user, who installs it. It has its
+//! final name only after the check: until then it is a `.part` file.
 //!
 //! The network work is done by `curl`, which Windows 10+ and macOS ship: Zarp carries no HTTP
 //! or TLS code of its own. Every call runs on a worker thread.
@@ -118,7 +119,9 @@ const worker_alloc = std.heap.page_allocator;
 
 fn curl(io: std.Io, args: []const []const u8, stdout_limit: usize) ?[]u8 {
     var argv: [24][]const u8 = undefined;
-    const fixed = [_][]const u8{ "curl", "--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--proto-redir", "=https", "--user-agent", "zarp-updater" };
+    // `--disable` works only as the first argument: the .curlrc of the user could add an output
+    // file, a proxy or headers.
+    const fixed = [_][]const u8{ "curl", "--disable", "--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--proto-redir", "=https", "--user-agent", "zarp-updater" };
     if (fixed.len + args.len > argv.len) return null;
     @memcpy(argv[0..fixed.len], &fixed);
     @memcpy(argv[fixed.len..][0..args.len], args);
@@ -161,11 +164,12 @@ fn sha256Hex(io: std.Io, path: []const u8, out: *[64]u8) bool {
 }
 
 /// Downloads the package of `state.tag` into `dir` and checks it. Sets `ready` or `failed`.
-pub fn download(io: std.Io, state: *State, dir: []const u8) void {
-    state.phase.store(if (fetch(io, state, dir)) .ready else .failed, .release);
+/// `record` is a file in Zarp's own folder that remembers the path of the package.
+pub fn download(io: std.Io, state: *State, dir: []const u8, record: []const u8) void {
+    state.phase.store(if (fetch(io, state, dir, record)) .ready else .failed, .release);
 }
 
-fn fetch(io: std.Io, state: *State, dir: []const u8) bool {
+fn fetch(io: std.Io, state: *State, dir: []const u8, record: []const u8) bool {
     const name = assetName() orelse return false;
     const tag = state.tagSlice();
     if (parseVersion(tag) == null) return false;
@@ -181,45 +185,84 @@ fn fetch(io: std.Io, state: *State, dir: []const u8) bool {
     const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse name.len;
     const path = std.fmt.bufPrint(&state.file, "{s}" ++ std.fs.path.sep_str ++ "{s}-{s}{s}", .{ dir, name[0..dot], tag, name[dot..] }) catch return false;
     state.file_len = path.len;
+    var part_buf: [part_max]u8 = undefined;
+    const part = partPath(path, &part_buf) orelse return false;
+
+    // The package of an older release that was downloaded and not installed is of no use now.
+    var old_buf: [700]u8 = undefined;
+    if (readRecord(io, record, &old_buf)) |old| {
+        if (!std.mem.eql(u8, old, path) and isPackage(std.fs.path.basename(old), name)) deletePackage(io, old);
+    }
+    // Before the download, so a Zarp that closes in the middle of it still knows the file.
+    if (record.len > 0) std.Io.Dir.cwd().writeFile(io, .{ .sub_path = record, .data = path }) catch {};
 
     var asset_buf: [256]u8 = undefined;
     const asset_url = std.fmt.bufPrint(&asset_buf, download_base ++ "{s}/{s}", .{ tag, name }) catch return false;
-    const out = curl(io, &.{ "--max-time", "900", "--output", path, asset_url }, 1024) orelse return false;
+    // Whatever fails from here, no part of the package stays on disk.
+    var done = false;
+    defer if (!done) std.Io.Dir.cwd().deleteFile(io, part) catch {};
+    const out = curl(io, &.{ "--max-time", "900", "--output", part, asset_url }, 1024) orelse return false;
     worker_alloc.free(out);
 
     var got: [64]u8 = undefined;
-    if (sha256Hex(io, path, &got) and std.mem.eql(u8, &got, &want)) return true;
-    // A file that does not match is not left where the user could open it.
-    std.Io.Dir.cwd().deleteFile(io, path) catch {};
-    return false;
+    if (!sha256Hex(io, part, &got) or !std.mem.eql(u8, &got, &want)) return false;
+    std.Io.Dir.rename(.cwd(), part, .cwd(), path, io) catch return false;
+    done = true;
+    return true;
 }
 
-/// Whether `file` is a package this updater downloaded (`<asset>-<tag><extension>`, exactly) for a
-/// release that is not newer than `current`: one the user has installed already, or passed.
-pub fn isStalePackage(file: []const u8, asset: []const u8, current: Version) bool {
-    const dot = std.mem.lastIndexOfScalar(u8, asset, '.') orelse return false;
+const part_max = 700 + ".part".len;
+
+fn partPath(path: []const u8, buf: *[part_max]u8) ?[]const u8 {
+    return std.fmt.bufPrint(buf, "{s}.part", .{path}) catch null;
+}
+
+fn deletePackage(io: std.Io, path: []const u8) void {
+    std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    var part_buf: [part_max]u8 = undefined;
+    if (partPath(path, &part_buf)) |part| std.Io.Dir.cwd().deleteFile(io, part) catch {};
+}
+
+fn readRecord(io: std.Io, record: []const u8, buf: []u8) ?[]const u8 {
+    if (record.len == 0) return null;
+    const text = std.Io.Dir.cwd().readFile(io, record, buf) catch return null;
+    const path = std.mem.trim(u8, text, "\r\n");
+    return if (std.fs.path.isAbsolute(path)) path else null;
+}
+
+/// The release of a file name that this updater gives (`<asset>-<tag><extension>`, exactly).
+fn packageVersion(file: []const u8, asset: []const u8) ?Version {
+    const dot = std.mem.lastIndexOfScalar(u8, asset, '.') orelse return null;
     const stem = asset[0..dot];
     const ext = asset[dot..];
-    if (file.len <= stem.len + 1 + ext.len) return false;
-    if (!std.mem.startsWith(u8, file, stem) or file[stem.len] != '-' or !std.mem.endsWith(u8, file, ext)) return false;
+    if (file.len <= stem.len + 1 + ext.len) return null;
+    if (!std.mem.startsWith(u8, file, stem) or file[stem.len] != '-' or !std.mem.endsWith(u8, file, ext)) return null;
     const tag = file[stem.len + 1 .. file.len - ext.len];
-    if (tag.len == 0 or tag[0] != 'v') return false;
-    const version = parseVersion(tag) orelse return false;
+    if (tag.len == 0 or tag[0] != 'v') return null;
+    return parseVersion(tag);
+}
+
+fn isPackage(file: []const u8, asset: []const u8) bool {
+    return packageVersion(file, asset) != null;
+}
+
+/// Whether `file` is a package this updater downloaded for a release that is not newer than
+/// `current`: one the user has installed already, or passed.
+pub fn isStalePackage(file: []const u8, asset: []const u8, current: Version) bool {
+    const version = packageVersion(file, asset) orelse return false;
     return !isNewer(version, current);
 }
 
-/// Deletes from `dir` the packages this updater left there for the running version or an older
-/// one, so a download does not stay on disk after it was installed. Only files with the exact
-/// name the updater gives its downloads are touched.
-pub fn cleanDownloads(io: std.Io, dir: []const u8, current: Version) void {
+/// Deletes the package that `record` names when it is of the running version or an older one, so
+/// a download does not stay on disk after it was installed. Only that path is touched: to list
+/// the Downloads folder, macOS asks the user for permission.
+pub fn cleanDownloads(io: std.Io, record: []const u8, current: Version) void {
     const asset = assetName() orelse return;
-    var folder = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return;
-    defer folder.close(io);
-    var entries = folder.iterate();
-    while (entries.next(io) catch null) |entry| {
-        if (entry.kind != .file or !isStalePackage(entry.name, asset, current)) continue;
-        folder.deleteFile(io, entry.name) catch {};
-    }
+    var buf: [700]u8 = undefined;
+    const path = readRecord(io, record, &buf) orelse return;
+    if (!isStalePackage(std.fs.path.basename(path), asset, current)) return;
+    deletePackage(io, path);
+    std.Io.Dir.cwd().deleteFile(io, record) catch {};
 }
 
 /// Shows the downloaded package to the user: the disk image opens on macOS, the folder opens

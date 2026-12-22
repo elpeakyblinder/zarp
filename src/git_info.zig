@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const sanitize = @import("sanitize.zig");
 
 pub const GitInfo = struct {
     branch: [96]u8 = undefined,
@@ -17,9 +18,9 @@ pub const GitInfo = struct {
     }
 
     pub fn setBranch(self: *GitInfo, s: []const u8) void {
-        const n = @min(s.len, self.branch.len);
-        @memcpy(self.branch[0..n], s[0..n]);
-        self.branch_len = n;
+        const cut = sanitize.truncateUtf8(s, self.branch.len);
+        @memcpy(self.branch[0..cut.len], cut);
+        self.branch_len = cut.len;
     }
 
     pub fn setRepoRoot(self: *GitInfo, s: []const u8) void {
@@ -29,7 +30,7 @@ pub const GitInfo = struct {
     }
 };
 
-pub const MAX_BRANCHES: usize = 64;
+pub const MAX_BRANCHES: usize = 256;
 
 pub const BranchEntry = struct {
     name: [96]u8 = undefined,
@@ -104,7 +105,8 @@ fn resolveGitDir(
         // Worktree / submodule: `<dir>/.git` file with `gitdir: <path>`
         var dotgit_buf: [560]u8 = undefined;
         const dotgit_path = std.fmt.bufPrint(&dotgit_buf, "{s}{c}.git", .{ dir_path, sep }) catch break;
-        if (readSmallFile(io, dotgit_path, &content_buf)) |content| {
+        var link_buf: [640]u8 = undefined;
+        if (readSmallFile(io, dotgit_path, &link_buf)) |content| {
             const trimmed = std.mem.trim(u8, content, " \t\r\n");
             const prefix = "gitdir:";
             if (std.mem.startsWith(u8, trimmed, prefix)) {
@@ -181,6 +183,12 @@ pub fn listLocalBranches(
 
     var count: usize = 0;
 
+    // The current branch goes first, so a full list always has it. It can have no ref yet: a
+    // fresh `git init` has HEAD -> refs/heads/main before the first commit.
+    if (isValidBranchName(current_branch)) {
+        addBranch(out, &count, current_branch, true);
+    }
+
     // 1. Loose branch refs under `<commondir>/refs/heads/**`
     var heads_path_buf: [700]u8 = undefined;
     if (std.fmt.bufPrint(&heads_path_buf, "{s}{c}refs{c}heads", .{ commondir, sep, sep })) |heads_path| {
@@ -194,18 +202,18 @@ pub fn listLocalBranches(
     // 2. Packed refs under `<commondir>/packed-refs`
     var packed_path_buf: [700]u8 = undefined;
     if (std.fmt.bufPrint(&packed_path_buf, "{s}{c}packed-refs", .{ commondir, sep })) |packed_path| {
-        if (std.Io.Dir.cwd().readFileAlloc(io, packed_path, gpa, .limited(256 * 1024))) |bytes| {
-            defer gpa.free(bytes);
-            parsePackedRefs(bytes, current_branch, out, &count);
+        if (std.Io.Dir.cwd().openFile(io, packed_path, .{})) |f| {
+            defer f.close(io);
+            // Read line by line: with many tags the file has many megabytes.
+            if (gpa.alloc(u8, 64 * 1024)) |buf| {
+                defer gpa.free(buf);
+                var reader = f.reader(io, buf);
+                readPackedRefs(&reader.interface, current_branch, out, &count);
+            } else |_| {}
         } else |_| {}
     } else |_| {}
 
-    // 3. Unborn current branch (e.g. fresh `git init` before first commit has HEAD -> refs/heads/main)
-    if (current_branch.len > 0 and isValidBranchName(current_branch)) {
-        appendUniqueBranch(out, &count, current_branch, true);
-    }
-
-    // 4. Sort: current first, then main/master/develop, then case-insensitive alphabetical
+    // 3. Sort: current first, then main/master/develop, then case-insensitive alphabetical
     if (count > 1) {
         std.mem.sort(BranchEntry, out[0..count], {}, branchLessThan);
     }
@@ -221,10 +229,9 @@ fn collectBranchesFromDir(
     out: []BranchEntry,
     count: *usize,
 ) void {
-    if (depth >= 6 or count.* >= out.len) return;
+    if (depth >= 6) return;
     var it = dir.iterate();
     while (it.next(io) catch null) |entry| {
-        if (count.* >= out.len) break;
         if (entry.name.len == 0 or entry.name[0] == '.') continue;
         if (std.mem.endsWith(u8, entry.name, ".lock")) continue;
 
@@ -244,7 +251,7 @@ fn collectBranchesFromDir(
             },
             .file, .sym_link => {
                 if (isValidBranchName(full_name)) {
-                    appendUniqueBranch(out, count, full_name, std.mem.eql(u8, full_name, current_branch));
+                    addBranch(out, count, full_name, std.mem.eql(u8, full_name, current_branch));
                 }
             },
             else => {},
@@ -258,34 +265,66 @@ pub fn parsePackedRefs(
     out: []BranchEntry,
     count: *usize,
 ) void {
+    var reader = std.Io.Reader.fixed(bytes);
+    readPackedRefs(&reader, current_branch, out, count);
+}
+
+fn readPackedRefs(
+    reader: *std.Io.Reader,
+    current_branch: []const u8,
+    out: []BranchEntry,
+    count: *usize,
+) void {
     const heads_prefix = "refs/heads/";
-    var lines = std.mem.splitScalar(u8, bytes, '\n');
-    while (lines.next()) |raw| {
-        if (count.* >= out.len) break;
+    var sorted = false;
+    while (true) {
+        const raw = reader.takeDelimiter('\n') catch |err| switch (err) {
+            // No ref is as long as the buffer.
+            error.StreamTooLong => {
+                _ = reader.discardDelimiterInclusive('\n') catch return;
+                continue;
+            },
+            error.ReadFailed => return,
+        } orelse return;
         const line = std.mem.trim(u8, raw, "\r \t");
-        if (line.len == 0 or line[0] == '#' or line[0] == '^') continue;
+        if (line.len == 0 or line[0] == '^') continue;
+        if (line[0] == '#') {
+            if (std.mem.indexOf(u8, line, " sorted") != null) sorted = true;
+            continue;
+        }
         const sp = std.mem.indexOfScalar(u8, line, ' ') orelse continue;
         const ref_name = std.mem.trimStart(u8, line[sp + 1 ..], " \t");
-        if (!std.mem.startsWith(u8, ref_name, heads_prefix)) continue;
+        if (!std.mem.startsWith(u8, ref_name, heads_prefix)) {
+            // The branches are together in a sorted file: remotes and tags come after them.
+            if (sorted and std.mem.order(u8, ref_name, heads_prefix) == .gt) return;
+            continue;
+        }
         const bname = ref_name[heads_prefix.len..];
         if (isValidBranchName(bname)) {
-            appendUniqueBranch(out, count, bname, std.mem.eql(u8, bname, current_branch));
+            addBranch(out, count, bname, std.mem.eql(u8, bname, current_branch));
         }
     }
 }
 
-fn appendUniqueBranch(out: []BranchEntry, count: *usize, name: []const u8, is_current: bool) void {
+/// Adds a branch once. A full list keeps the ones that come first in the order of the picker.
+fn addBranch(out: []BranchEntry, count: *usize, name: []const u8, is_current: bool) void {
     if (name.len == 0 or name.len > 96) return;
-    for (out[0..count.*]) |*existing| {
+    var last: usize = 0;
+    for (out[0..count.*], 0..) |*existing, i| {
         if (std.mem.eql(u8, existing.slice(), name)) {
             if (is_current) existing.is_current = true;
             return;
         }
+        if (branchLessThan({}, out[last], existing.*)) last = i;
     }
-    if (count.* >= out.len) return;
-    out[count.*] = .{ .is_current = is_current };
-    out[count.*].setName(name);
-    count.* += 1;
+    var entry: BranchEntry = .{ .is_current = is_current };
+    entry.setName(name);
+    if (count.* < out.len) {
+        out[count.*] = entry;
+        count.* += 1;
+    } else if (branchLessThan({}, entry, out[last])) {
+        out[last] = entry;
+    }
 }
 
 fn branchPriority(name: []const u8) u8 {
@@ -303,7 +342,8 @@ fn branchLessThan(_: void, a: BranchEntry, b: BranchEntry) bool {
     return std.ascii.orderIgnoreCase(a.slice(), b.slice()) == .lt;
 }
 
-/// Validates a Git branch name (prevents invalid git refs and shell metacharacters).
+/// Validates a Git branch name (prevents invalid git refs and shell metacharacters). The name
+/// goes into a command line of zsh or PowerShell without quotes.
 pub fn isValidBranchName(name: []const u8) bool {
     if (name.len == 0 or name.len > 96) return false;
     if (name[0] == '-' or name[0] == '.' or name[0] == '/') return false;
@@ -312,11 +352,17 @@ pub fn isValidBranchName(name: []const u8) bool {
     if (std.mem.indexOf(u8, name, "..") != null) return false;
     if (std.mem.indexOf(u8, name, "//") != null) return false;
     if (std.mem.indexOf(u8, name, "@{") != null) return false;
-    if (std.mem.eql(u8, name, "@")) return false;
-    for (name) |ch| {
-        if (ch <= 0x20 or ch >= 0x7f) return false;
-        switch (ch) {
-            '~', '^', ':', '?', '*', '[', '\\', ';', '&', '|', '$', '`', '"', '\'', '(', ')', '<', '>' => return false,
+    // At the start of a word: a comment, a zsh `=command` and a PowerShell `@splat`.
+    if (name[0] == '#' or name[0] == '=' or name[0] == '@') return false;
+    const view = std.unicode.Utf8View.init(name) catch return false;
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| {
+        switch (cp) {
+            0...0x20, 0x7f...0xa0 => return false,
+            '~', '^', ':', '?', '*', '[', '\\', ';', '&', '|', '$', '`', '"', '\'', '(', ')', '<', '>', '{', '}', '!', ',' => return false,
+            // Spaces, invisible and direction marks, and the curly quotes and long dashes that
+            // PowerShell reads as plain ones.
+            0x1680, 0x180e, 0x2000...0x206f, 0x3000, 0xfeff => return false,
             else => {},
         }
     }
@@ -370,43 +416,49 @@ pub fn osc7IsLocal(raw: []const u8, local_host: []const u8) bool {
         std.ascii.eqlIgnoreCase(hostLabel(host), hostLabel(local_host));
 }
 
-/// Normalizes a filesystem path or `file://host/path` OSC-7 URI into an OS path.
+/// Normalizes a filesystem path or `file://host/path` OSC-7 URI into an OS path. Only the URI
+/// has percent codes: `100%25` in a plain path is the name of the folder.
 pub fn normalizePath(raw: []const u8, out: []u8) usize {
     var slice = std.mem.trim(u8, raw, " \t\r\n");
+    const is_windows = builtin.os.tag == .windows;
 
     // Strip file:// URI prefix if present (from OSC 7)
-    if (std.mem.startsWith(u8, slice, "file://")) {
+    const is_uri = std.mem.startsWith(u8, slice, "file://");
+    if (is_uri) {
         slice = slice["file://".len..];
         // Skip hostname up to first '/'
         if (std.mem.indexOfScalar(u8, slice, '/')) |slash| {
             slice = slice[slash..];
         }
         // On Windows, `/C:/Users/...` -> `C:/Users/...`
-        if (builtin.os.tag == .windows and slice.len >= 3 and slice[0] == '/' and slice[2] == ':') {
+        if (is_windows and slice.len >= 3 and slice[0] == '/' and slice[2] == ':') {
             slice = slice[1..];
         }
     }
 
-    // Strip trailing slashes (keep drive root like `C:\` or `/`)
-    while (slice.len > 1 and (slice[slice.len - 1] == '/' or slice[slice.len - 1] == '\\')) {
-        if (builtin.os.tag == .windows and slice.len == 3 and slice[1] == ':') break;
+    // Strip trailing slashes (keep drive root like `C:\` or `/`). Only Windows has `\` as a
+    // separator: elsewhere it is a character of the name.
+    while (slice.len > 1 and (slice[slice.len - 1] == '/' or (is_windows and slice[slice.len - 1] == '\\'))) {
+        if (is_windows and slice.len == 3 and slice[1] == ':') break;
         slice = slice[0 .. slice.len - 1];
     }
 
-    const sep: u8 = if (builtin.os.tag == .windows) '\\' else '/';
     var i: usize = 0;
     var j: usize = 0;
     while (i < slice.len and j < out.len) {
-        if (slice[i] == '%' and i + 2 < slice.len) {
+        if (is_uri and slice[i] == '%' and i + 2 < slice.len) {
             if (decodeHexByte(slice[i + 1], slice[i + 2])) |decoded| {
-                out[j] = if (decoded == '/' or decoded == '\\') sep else decoded;
-                i += 3;
-                j += 1;
-                continue;
+                // No path has a zero byte: the code stays as text.
+                if (decoded != 0) {
+                    out[j] = if (is_windows and decoded == '/') '\\' else decoded;
+                    i += 3;
+                    j += 1;
+                    continue;
+                }
             }
         }
         const c = slice[i];
-        out[j] = if (c == '/' or c == '\\') sep else c;
+        out[j] = if (is_windows and c == '/') '\\' else c;
         i += 1;
         j += 1;
     }

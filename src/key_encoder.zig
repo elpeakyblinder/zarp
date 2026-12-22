@@ -1,7 +1,18 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+const ghostty_vt = @import("ghostty-vt");
+
 pub const sdl = @import("sdl");
+
+pub const KeyContext = struct {
+    app_cursor_keys: bool = false,
+    /// Shift+Enter as its own key. A shell at its prompt does not know it and would print it.
+    csi_enter: bool = false,
+    /// The layout makes text with Alt (Option on macOS, AltGr): that text comes through
+    /// `SDL_EVENT_TEXT_INPUT`, and an ESC + key next to it would type a second key.
+    alt_is_text: bool = false,
+};
 
 /// Encodes SDL3 key events into standard VT / xterm escape sequences.
 /// Printable characters (including Spanish accents, ñ, AltGr symbols) come through
@@ -9,15 +20,14 @@ pub const sdl = @import("sdl");
 pub fn encodeKeyDown(
     key: sdl.SDL_Keycode,
     mod: sdl.SDL_Keymod,
-    app_cursor_keys: bool,
+    ctx: KeyContext,
     buf: *[32]u8,
 ) []const u8 {
+    const app_cursor_keys = ctx.app_cursor_keys;
     const ctrl = (mod & sdl.SDL_KMOD_CTRL) != 0;
     const alt = (mod & sdl.SDL_KMOD_ALT) != 0;
     const shift = (mod & sdl.SDL_KMOD_SHIFT) != 0;
-    // Ignore AltGr on Windows (Ctrl+RAlt produces printable text via TEXT_INPUT)
-    const is_altgr = (builtin.os.tag == .windows) and ctrl and ((mod & sdl.SDL_KMOD_RALT) != 0);
-    if (is_altgr) return "";
+    if (ctx.alt_is_text and isPrintable(key)) return "";
 
     const mod_param: u8 = 1 +
         (if (shift) @as(u8, 1) else 0) +
@@ -26,7 +36,7 @@ pub fn encodeKeyDown(
 
     switch (key) {
         sdl.SDLK_RETURN, sdl.SDLK_KP_ENTER => {
-            if (shift) return "\x1b[13;2u"; // Shift+Enter (multiline in Claude Code / modern TUIs!)
+            if (shift and ctx.csi_enter) return "\x1b[13;2u"; // Shift+Enter (multiline in Claude Code / modern TUIs!)
             if (alt) return "\x1b\r";
             return "\r";
         },
@@ -123,6 +133,82 @@ pub fn encodeKeyDown(
     }
 
     return "";
+}
+
+/// True for a key that types a character: letters, digits, symbols and the space bar.
+pub fn isPrintable(key: sdl.SDL_Keycode) bool {
+    return key >= 0x20 and key != 0x7f and key <= 0x10ffff;
+}
+
+/// Encodes a key for a program that turned on the kitty keyboard protocol. Characters typed
+/// without Ctrl or Alt stay text and come through `SDL_EVENT_TEXT_INPUT`.
+pub fn encodeKitty(
+    ev: sdl.SDL_KeyboardEvent,
+    opts: ghostty_vt.input.KeyEncodeOptions,
+    alt_is_text: bool,
+    buf: *[64]u8,
+) []const u8 {
+    const ctrl = (ev.mod & sdl.SDL_KMOD_CTRL) != 0;
+    const alt = (ev.mod & sdl.SDL_KMOD_ALT) != 0;
+    const printable = isPrintable(ev.key);
+    if (ev.down and printable and !ctrl and (!alt or alt_is_text)) return "";
+
+    var w: std.Io.Writer = .fixed(buf);
+    ghostty_vt.input.encodeKey(&w, .{
+        .action = if (!ev.down) .release else if (ev.repeat) .repeat else .press,
+        .key = kittyKey(ev.key),
+        .mods = .{
+            .shift = (ev.mod & sdl.SDL_KMOD_SHIFT) != 0,
+            .ctrl = ctrl,
+            .alt = alt,
+            .super = (ev.mod & sdl.SDL_KMOD_GUI) != 0,
+            .caps_lock = (ev.mod & sdl.SDL_KMOD_CAPS) != 0,
+            .num_lock = (ev.mod & sdl.SDL_KMOD_NUM) != 0,
+        },
+        .unshifted_codepoint = if (printable) @intCast(ev.key) else 0,
+    }, opts) catch return "";
+    return w.buffered();
+}
+
+/// The keys that have a name in the protocol. The others are known by their character.
+fn kittyKey(key: sdl.SDL_Keycode) ghostty_vt.input.Key {
+    return switch (key) {
+        sdl.SDLK_RETURN, sdl.SDLK_KP_ENTER => .enter,
+        sdl.SDLK_BACKSPACE => .backspace,
+        sdl.SDLK_TAB => .tab,
+        sdl.SDLK_ESCAPE => .escape,
+        sdl.SDLK_UP => .arrow_up,
+        sdl.SDLK_DOWN => .arrow_down,
+        sdl.SDLK_RIGHT => .arrow_right,
+        sdl.SDLK_LEFT => .arrow_left,
+        sdl.SDLK_HOME => .home,
+        sdl.SDLK_END => .end,
+        sdl.SDLK_INSERT => .insert,
+        sdl.SDLK_DELETE => .delete,
+        sdl.SDLK_PAGEUP => .page_up,
+        sdl.SDLK_PAGEDOWN => .page_down,
+        sdl.SDLK_F1 => .f1,
+        sdl.SDLK_F2 => .f2,
+        sdl.SDLK_F3 => .f3,
+        sdl.SDLK_F4 => .f4,
+        sdl.SDLK_F5 => .f5,
+        sdl.SDLK_F6 => .f6,
+        sdl.SDLK_F7 => .f7,
+        sdl.SDLK_F8 => .f8,
+        sdl.SDLK_F9 => .f9,
+        sdl.SDLK_F10 => .f10,
+        sdl.SDLK_F11 => .f11,
+        sdl.SDLK_F12 => .f12,
+        sdl.SDLK_LSHIFT => .shift_left,
+        sdl.SDLK_RSHIFT => .shift_right,
+        sdl.SDLK_LCTRL => .control_left,
+        sdl.SDLK_RCTRL => .control_right,
+        sdl.SDLK_LALT => .alt_left,
+        sdl.SDLK_RALT => .alt_right,
+        sdl.SDLK_LGUI => .meta_left,
+        sdl.SDLK_RGUI => .meta_right,
+        else => .unidentified,
+    };
 }
 
 fn encodeCursor(letter: u8, mod_param: u8, app_mode: bool, buf: *[32]u8) []const u8 {

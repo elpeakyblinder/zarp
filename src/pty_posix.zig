@@ -1,9 +1,14 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const pty_queue = @import("pty_queue.zig");
+const leaked_env = @import("pty.zig").leaked_env;
 
 pub const SpawnOptions = struct {
     cols: u16,
     rows: u16,
+    /// Size of a cell in pixels. Programs that draw images ask for it.
+    cell_w_px: u32 = 0,
+    cell_h_px: u32 = 0,
     cwd: []const u8,
     shell_override: []const u8 = "",
     integration_script: []const u8 = "",
@@ -33,8 +38,12 @@ const c = struct {
     extern "c" fn dup2(oldfd: c_int, newfd: c_int) c_int;
     extern "c" fn close(fd: c_int) c_int;
     extern "c" fn chdir(path: [*:0]const u8) c_int;
+    extern "c" fn access(path: [*:0]const u8, mode: c_int) c_int;
+    extern "c" fn pipe(fds: *[2]c_int) c_int;
     extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
     extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+    extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    extern "c" fn tcgetpgrp(fd: c_int) std.posix.pid_t;
     extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
     extern "c" fn _exit(status: c_int) noreturn;
     extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
@@ -55,12 +64,16 @@ const PollFd = extern struct {
 
 const TIOCSCTTY: c_ulong = if (builtin.os.tag == .macos) 0x20007461 else 0x540E;
 const TIOCSWINSZ: c_ulong = if (builtin.os.tag == .macos) 0x80087467 else 0x5414;
+/// Sends a signal to the program in front, as the terminal line does for Ctrl+C.
+const TIOCSIG: c_ulong = if (builtin.os.tag == .macos) 0x2000745F else 0x40045436;
+const X_OK: c_int = 1;
 const F_SETFD: c_int = 2;
 const FD_CLOEXEC: c_int = 1;
 const F_GETFL: c_int = 3;
 const F_SETFL: c_int = 4;
 const O_NONBLOCK: c_int = if (builtin.os.tag == .macos) 0x0004 else 0o4000;
 const SIGHUP: c_int = 1;
+const SIGINT: c_int = 2;
 const SIGKILL: c_int = 9;
 const WNOHANG: c_int = 1;
 const POLLIN: c_short = 0x0001;
@@ -71,30 +84,52 @@ const POLLNVAL: c_short = 0x0020;
 const EINTR = 4;
 const EAGAIN = if (builtin.os.tag == .macos) 35 else 11;
 
-/// Poll period of the reader thread: how fast it notices `close()`.
-const read_poll_ms: c_int = 50;
-/// A write gives up after this long if the child never drains its input
-/// (stops a full PTY buffer from freezing the UI thread forever).
-const write_timeout_ms: i64 = 2000;
+/// The reader thread sleeps until there is output, room for input that waits, or a wake-up.
+/// The limit is a safety net only: `close()` and `write()` wake it.
+const read_poll_ms: c_int = 1000;
 
 fn lastErrno() c_int {
     return @intCast(@intFromEnum(std.posix.errno(@as(c_int, -1))));
 }
 
+fn winsize(cols: u16, rows: u16, cell_w_px: u32, cell_h_px: u32) Winsize {
+    return .{
+        .ws_row = rows,
+        .ws_col = cols,
+        .ws_xpixel = std.math.lossyCast(u16, @as(u64, cols) * cell_w_px),
+        .ws_ypixel = std.math.lossyCast(u16, @as(u64, rows) * cell_h_px),
+    };
+}
+
+/// Whether a shell can start in `dir`. A folder of a disk that is not connected is not there.
+fn canEnter(gpa: std.mem.Allocator, dir: []const u8) bool {
+    // The "/." makes a file fail too.
+    const probe = std.mem.concatWithSentinel(gpa, u8, &.{ dir, "/." }, 0) catch return true;
+    defer gpa.free(probe);
+    return c.access(probe.ptr, X_OK) == 0;
+}
+
 pub const PosixPty = struct {
     master_fd: c_int,
     child_pid: std.posix.pid_t,
-    /// Set by `close()` from any thread; the reader thread polls it.
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    /// The folder asked for is not there: the shell started in the home folder.
+    cwd_missing: bool = false,
+    /// The shell loads Zarp's integration, which marks each prompt.
+    has_integration: bool = false,
+    /// Set by `close()` from any thread; the reader thread checks it.
     closed: std.atomic.Value(bool) = .init(false),
     fd_released: bool = false,
+    /// Wakes the reader thread. The UI thread writes a byte, the reader thread reads it.
+    wake_r: c_int = -1,
+    wake_w: c_int = -1,
+    /// Input that the program did not take yet. The reader thread sends it when there is room.
+    queue: pty_queue.PendingInput = .{},
+    queue_lock: std.Io.Mutex = .init,
 
-    pub fn spawn(gpa: std.mem.Allocator, opts: SpawnOptions) !PosixPty {
-        var ws = Winsize{
-            .ws_row = opts.rows,
-            .ws_col = opts.cols,
-            .ws_xpixel = 0,
-            .ws_ypixel = 0,
-        };
+    pub fn spawn(io: std.Io, gpa: std.mem.Allocator, opts: SpawnOptions) !PosixPty {
+        var ws = winsize(opts.cols, opts.rows, opts.cell_w_px, opts.cell_h_px);
 
         var master: c_int = -1;
         var slave: c_int = -1;
@@ -108,6 +143,18 @@ pub const PosixPty = struct {
 
         _ = c.fcntl(master, F_SETFD, FD_CLOEXEC);
 
+        var wake: [2]c_int = .{ -1, -1 };
+        if (c.pipe(&wake) != 0) return error.PipeFailed;
+        errdefer {
+            _ = c.close(wake[0]);
+            _ = c.close(wake[1]);
+        }
+        for (wake) |fd| {
+            _ = c.fcntl(fd, F_SETFD, FD_CLOEXEC);
+            const wfl = c.fcntl(fd, F_GETFL);
+            if (wfl >= 0) _ = c.fcntl(fd, F_SETFL, wfl | O_NONBLOCK);
+        }
+
         const shell_path_slice = if (opts.shell_override.len > 0)
             opts.shell_override
         else if (c.getenv("SHELL")) |env_sh|
@@ -120,6 +167,8 @@ pub const PosixPty = struct {
 
         const cwd_z = if (opts.cwd.len > 0) try gpa.dupeSentinel(u8, opts.cwd, 0) else null;
         defer if (cwd_z) |z| gpa.free(z);
+        const cwd_missing = opts.cwd.len > 0 and !canEnter(gpa, opts.cwd);
+        const is_zsh = std.mem.endsWith(u8, shell_path_slice, "zsh");
 
         const script_z = if (opts.integration_script.len > 0) try gpa.dupeSentinel(u8, opts.integration_script, 0) else null;
         defer if (script_z) |z| gpa.free(z);
@@ -173,28 +222,37 @@ pub const PosixPty = struct {
                 std.posix.tcsetattr(0, .NOW, tios) catch {};
             } else |_| {}
 
-            if (cwd_z) |dir| {
-                _ = c.chdir(dir.ptr);
+            const in_cwd = if (cwd_z) |dir| c.chdir(dir.ptr) == 0 else true;
+            if (!in_cwd) {
+                // Not the folder of Zarp itself: that is "/" or the app bundle.
+                if (c.getenv("HOME")) |home| _ = c.chdir(home);
             }
+
+            for (leaked_env) |name| _ = c.unsetenv(name.ptr);
 
             _ = c.setenv("TERM", "xterm-256color", 1);
             _ = c.setenv("COLORTERM", "truecolor", 1);
             _ = c.setenv("TERM_PROGRAM", "zarp", 1);
             _ = c.setenv("LANG", "en_US.UTF-8", 0);
+            // Only zsh has an integration that takes the secret out of the environment. In
+            // another shell every program could read it.
             if (nonce_z) |nz| {
-                _ = c.setenv("ZARP_NONCE", nz.ptr, 1);
+                if (is_zsh and script_z != null) _ = c.setenv("ZARP_NONCE", nz.ptr, 1);
             }
             if (script_z) |sz| {
                 _ = c.setenv("ZARP_ZSH_INTEGRATION", sz.ptr, 1);
                 // Zero-config automatic Zsh shell integration (like Ghostty/VS Code):
                 // point ZDOTDIR to ~/.config/zarp/zsh when spawning zsh so the user never edits ~/.zshrc!
-                if (std.mem.endsWith(u8, shell_path_slice, "zsh")) {
+                if (is_zsh) {
                     if (std.mem.lastIndexOfScalar(u8, opts.integration_script, '/')) |slash| {
                         var zdir_buf: [560]u8 = undefined;
                         if (std.fmt.bufPrint(zdir_buf[0 .. zdir_buf.len - 1], "{s}/zsh", .{opts.integration_script[0..slash]})) |zdir| {
                             zdir_buf[zdir.len] = 0;
                             if (c.getenv("ZDOTDIR")) |orig_z| {
-                                _ = c.setenv("ZARP_ORIG_ZDOTDIR", orig_z, 1);
+                                // Zarp's own folder here would make its files load themselves.
+                                if (!std.mem.eql(u8, std.mem.span(orig_z), zdir)) {
+                                    _ = c.setenv("ZARP_ORIG_ZDOTDIR", orig_z, 1);
+                                }
                             }
                             _ = c.setenv("ZDOTDIR", @ptrCast(zdir_buf[0..zdir.len :0].ptr), 1);
                         } else |_| {}
@@ -211,27 +269,43 @@ pub const PosixPty = struct {
         }
 
         _ = c.close(slave);
-        // Non-blocking master: reads poll with a timeout so close() never waits on a
-        // blocked read(), and writes cannot block the UI thread forever.
+        // Non-blocking master: close() never waits on a blocked read(), and a write takes
+        // what fits and leaves the rest to the queue.
         const fl = c.fcntl(master, F_GETFL);
         if (fl >= 0) _ = c.fcntl(master, F_SETFL, fl | O_NONBLOCK);
         return .{
             .master_fd = master,
             .child_pid = pid,
+            .io = io,
+            .gpa = gpa,
+            .cwd_missing = cwd_missing,
+            .has_integration = is_zsh and script_z != null,
+            .wake_r = wake[0],
+            .wake_w = wake[1],
         };
     }
 
     /// Blocks until output is available, the child hangs up (returns 0) or `close()` is called (returns 0).
+    /// Also sends the input that waits: call it from one thread, in a loop.
     pub fn read(self: *PosixPty, buf: []u8) !usize {
         while (!self.closed.load(.acquire)) {
-            var pfd = [_]PollFd{.{ .fd = self.master_fd, .events = POLLIN, .revents = 0 }};
-            const pr = c.poll(&pfd, 1, read_poll_ms);
+            const input_waits = self.flushQueue();
+            var pfd = [_]PollFd{
+                .{ .fd = self.master_fd, .events = if (input_waits) POLLIN | POLLOUT else POLLIN, .revents = 0 },
+                .{ .fd = self.wake_r, .events = POLLIN, .revents = 0 },
+            };
+            const pr = c.poll(&pfd, pfd.len, read_poll_ms);
             if (pr < 0) {
                 if (lastErrno() == EINTR) continue;
                 return error.ReadFailed;
             }
             if (pr == 0) continue;
             if ((pfd[0].revents & POLLNVAL) != 0) return 0;
+            if ((pfd[1].revents & POLLIN) != 0) {
+                var sink: [64]u8 = undefined;
+                while (c.read(self.wake_r, &sink, sink.len) > 0) {}
+            }
+            if ((pfd[0].revents & (POLLIN | POLLHUP | POLLERR)) == 0) continue;
 
             const n = c.read(self.master_fd, buf.ptr, buf.len);
             if (n > 0) return @intCast(n);
@@ -248,44 +322,95 @@ pub const PosixPty = struct {
         return 0;
     }
 
+    /// Sends what the user typed, pasted or clicked. Never waits: what the program does not take
+    /// now goes to a queue, in order. A paste is whole: see `pty_queue`.
+    ///
+    /// Ctrl+C while input waits stops the program instead of standing in line: the input that
+    /// waits is dropped. If the program left Ctrl+C to the terminal line, its interrupt signal is
+    /// sent at once, since the full line would not take the byte.
     pub fn write(self: *PosixPty, data: []const u8) !void {
-        return self.writeWithTimeout(data, write_timeout_ms);
+        if (self.closed.load(.acquire) or data.len == 0) return;
+        const waits = blk: {
+            self.queue_lock.lockUncancelable(self.io);
+            defer self.queue_lock.unlock(self.io);
+            if (pty_queue.isInterrupt(data) and self.flushLocked()) {
+                if (data.len == 1 and self.interruptLocked()) return;
+                self.queue.cancelInput(self.gpa) catch self.queue.clear(self.gpa);
+            }
+            try self.queue.addInput(self.gpa, data);
+            break :blk self.flushLocked();
+        };
+        if (waits) self.wakeReader();
     }
 
-    /// Like `write`, but gives up after `timeout_ms` without progress. The reader thread
-    /// uses a short timeout for terminal replies: it holds the session mutex while it
-    /// writes, so a long wait there would freeze rendering.
-    pub fn writeWithTimeout(self: *PosixPty, data: []const u8, timeout_ms: i64) !void {
-        if (self.closed.load(.acquire) or data.len == 0) return;
-        var written: usize = 0;
-        var waited_ms: i64 = 0;
-        while (written < data.len) {
-            if (self.closed.load(.acquire)) return error.WriteFailed;
-            const n = c.write(self.master_fd, data.ptr + written, data.len - written);
+    /// Sends the answer of the terminal to a query. Never waits, and never lands inside a paste.
+    pub fn writeReply(self: *PosixPty, data: []const u8) void {
+        if (self.closed.load(.acquire)) return;
+        self.queue_lock.lockUncancelable(self.io);
+        defer self.queue_lock.unlock(self.io);
+        self.queue.addReply(self.gpa, data) catch return;
+        // Runs on the reader thread, which sends the rest in `read`.
+        _ = self.flushLocked();
+    }
+
+    /// Sends a mouse motion or a wheel step. While the program is busy only the last one waits.
+    pub fn writeEvent(self: *PosixPty, data: []const u8) void {
+        if (self.closed.load(.acquire)) return;
+        const waits = blk: {
+            self.queue_lock.lockUncancelable(self.io);
+            defer self.queue_lock.unlock(self.io);
+            const waited = !self.queue.isEmpty();
+            self.queue.addEvent(self.gpa, data) catch return;
+            break :blk self.flushLocked() and !waited;
+        };
+        if (waits) self.wakeReader();
+    }
+
+    fn flushQueue(self: *PosixPty) bool {
+        self.queue_lock.lockUncancelable(self.io);
+        defer self.queue_lock.unlock(self.io);
+        return self.flushLocked();
+    }
+
+    /// Sends what fits. Returns whether input still waits.
+    fn flushLocked(self: *PosixPty) bool {
+        while (!self.queue.isEmpty()) {
+            const data = self.queue.pending();
+            const n = c.write(self.master_fd, data.ptr, data.len);
             if (n > 0) {
-                written += @intCast(n);
-                waited_ms = 0;
+                self.queue.consume(self.gpa, @intCast(n));
                 continue;
             }
             const err = if (n < 0) lastErrno() else EAGAIN;
             if (err == EINTR) continue;
-            if (err != EAGAIN) return error.WriteFailed;
-            // Child is not reading its input yet: wait a little for room.
-            if (waited_ms >= timeout_ms) return error.WriteTimeout;
-            var pfd = [_]PollFd{.{ .fd = self.master_fd, .events = POLLOUT, .revents = 0 }};
-            _ = c.poll(&pfd, 1, 20);
-            waited_ms += 20;
+            if (err == EAGAIN) return true;
+            // The shell is gone: nobody will read this.
+            self.queue.clear(self.gpa);
         }
+        return false;
     }
 
-    pub fn resize(self: *PosixPty, cols: u16, rows: u16) !void {
+    /// Interrupts the program in front when the terminal line handles Ctrl+C. Returns false when
+    /// the program reads the byte itself (Claude Code, vim).
+    fn interruptLocked(self: *PosixPty) bool {
+        const tios = std.posix.tcgetattr(self.master_fd) catch return false;
+        if (!tios.lflag.ISIG or tios.cc[@intFromEnum(std.posix.V.INTR)] != 0x03) return false;
+        // The line also drops what it holds, as with a typed Ctrl+C.
+        if (c.ioctl(self.master_fd, TIOCSIG, SIGINT) != 0) {
+            const pgrp = c.tcgetpgrp(self.master_fd);
+            if (pgrp <= 0 or c.kill(-pgrp, SIGINT) != 0) return false;
+        }
+        self.queue.clear(self.gpa);
+        return true;
+    }
+
+    fn wakeReader(self: *PosixPty) void {
+        _ = c.write(self.wake_w, "w", 1);
+    }
+
+    pub fn resize(self: *PosixPty, cols: u16, rows: u16, cell_w_px: u32, cell_h_px: u32) !void {
         if (self.closed.load(.acquire)) return;
-        var ws = Winsize{
-            .ws_row = rows,
-            .ws_col = cols,
-            .ws_xpixel = 0,
-            .ws_ypixel = 0,
-        };
+        var ws = winsize(cols, rows, cell_w_px, cell_h_px);
         _ = c.ioctl(self.master_fd, TIOCSWINSZ, &ws);
     }
 
@@ -296,6 +421,7 @@ pub const PosixPty = struct {
         // setsid() made the shell a group leader: signal the group so jobs exit too.
         _ = c.kill(-self.child_pid, SIGHUP);
         _ = c.kill(self.child_pid, SIGHUP);
+        self.wakeReader();
     }
 
     /// Releases the fd and reaps the child. Call only after the reader thread exited.
@@ -304,6 +430,9 @@ pub const PosixPty = struct {
         if (self.fd_released) return;
         self.fd_released = true;
         _ = c.close(self.master_fd);
+        _ = c.close(self.wake_r);
+        _ = c.close(self.wake_w);
+        self.queue.deinit(self.gpa);
 
         var status: c_int = 0;
         var tries: usize = 0;
@@ -327,7 +456,8 @@ test "PosixPty semantic check" {
     _ = &PosixPty.spawn;
     _ = &PosixPty.read;
     _ = &PosixPty.write;
-    _ = &PosixPty.writeWithTimeout;
+    _ = &PosixPty.writeReply;
+    _ = &PosixPty.writeEvent;
     _ = &PosixPty.resize;
     _ = &PosixPty.close;
     _ = &PosixPty.finalize;

@@ -2,10 +2,14 @@ const std = @import("std");
 const builtin = @import("builtin");
 const config = @import("config.zig");
 const git_info = @import("git_info.zig");
+const history = @import("history.zig");
+const sanitize = @import("sanitize.zig");
 
 pub const CommandSource = enum {
     pinned_project,
     pinned_global,
+    /// From the `.zarp-commands` file of the repository: whoever wrote the repository chose it.
+    repo_file,
     detected_venv,
     detected_python,
     detected_node,
@@ -17,9 +21,10 @@ pub const CommandSource = enum {
         return switch (self) {
             .pinned_project => "pin",
             .pinned_global => "global",
+            .repo_file => "repo",
             .detected_venv => "venv",
             .detected_python => "py",
-            .detected_node => "pnpm",
+            .detected_node => "node",
             .detected_deno => "deno",
             .detected_zig => "zig",
             .detected_docker => "docker",
@@ -32,14 +37,14 @@ pub const CommandSource = enum {
 };
 
 pub const PinnedCommand = struct {
-    project_key: []u8, // repo/folder baseName (cross-platform Windows <-> macOS!) or "*"
-    label: []u8,       // optional short alias like "api" or "migrate"
-    cmd: []u8,
+    project_key: []const u8, // repo/folder baseName (cross-platform Windows <-> macOS!) or "*"
+    label: []const u8, // optional short alias like "api" or "migrate"
+    cmd: []const u8,
 };
 
 pub const DetectedCommand = struct {
-    label: []u8,
-    cmd: []u8,
+    label: []const u8,
+    cmd: []const u8,
     source: CommandSource,
 };
 
@@ -77,13 +82,23 @@ pub const ProjectCommandStore = struct {
     io: std.Io,
     file_path: []u8,
     tmp_path: []u8,
+    lock_path: []u8,
+    /// The texts of all rows, also of the ones that are gone: a palette can still show them.
+    pool: history.StringPool,
     pinned: std.ArrayList(PinnedCommand) = .empty,
+    /// The file as this process read or wrote it last. Another one means that another Zarp wrote.
+    seen: ?history.FileMark = null,
 
     // Cached auto-detected commands + venv info for the active project directory
     cached_dir: [512]u8 = undefined,
     cached_dir_len: usize = 0,
     cached_venv: VenvInfo = .{},
     detected: std.ArrayList(DetectedCommand) = .empty,
+    /// Goes up when `detected` or `cached_venv` changed: an open palette must query again.
+    generation: u32 = 0,
+    /// The state of the files that detection reads, and when to look at them again.
+    cached_marks: DirMarks = .{},
+    next_check_ms: i64 = 0,
 
     pub fn init(io: std.Io, gpa: std.mem.Allocator, environ: *const std.process.Environ.Map) !ProjectCommandStore {
         const cfg_dir = try config.AppConfig.configDirPath(gpa, environ);
@@ -95,12 +110,16 @@ pub const ProjectCommandStore = struct {
         errdefer gpa.free(file_path);
         const tmp_path = try std.fmt.allocPrint(gpa, "{s}{s}commands.tsv.tmp", .{ cfg_dir, sep });
         errdefer gpa.free(tmp_path);
+        const lock_path = try std.fmt.allocPrint(gpa, "{s}{s}commands.tsv.lock", .{ cfg_dir, sep });
+        errdefer gpa.free(lock_path);
 
         var store = ProjectCommandStore{
             .gpa = gpa,
             .io = io,
             .file_path = file_path,
             .tmp_path = tmp_path,
+            .lock_path = lock_path,
+            .pool = .init(gpa),
         };
         store.load();
         return store;
@@ -112,28 +131,18 @@ pub const ProjectCommandStore = struct {
             .io = io,
             .file_path = try gpa.dupe(u8, ""),
             .tmp_path = try gpa.dupe(u8, ""),
+            .lock_path = try gpa.dupe(u8, ""),
+            .pool = .init(gpa),
         };
     }
 
     pub fn deinit(self: *ProjectCommandStore) void {
-        for (self.pinned.items) |p| {
-            self.gpa.free(p.project_key);
-            self.gpa.free(p.label);
-            self.gpa.free(p.cmd);
-        }
         self.pinned.deinit(self.gpa);
-        self.clearDetected();
         self.detected.deinit(self.gpa);
+        self.pool.deinit();
         self.gpa.free(self.file_path);
         self.gpa.free(self.tmp_path);
-    }
-
-    fn clearDetected(self: *ProjectCommandStore) void {
-        for (self.detected.items) |d| {
-            self.gpa.free(d.label);
-            self.gpa.free(d.cmd);
-        }
-        self.detected.clearRetainingCapacity();
+        self.gpa.free(self.lock_path);
     }
 
     pub fn projectKeyForDir(dir: []const u8) []const u8 {
@@ -148,8 +157,13 @@ pub const ProjectCommandStore = struct {
     }
 
     fn load(self: *ProjectCommandStore) void {
-        if (self.file_path.len == 0) return;
-        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, self.file_path, self.gpa, .limited(512 * 1024)) catch return;
+        self.readPins() catch {};
+    }
+
+    /// Reads the pins from the file, in place of the ones in memory.
+    fn readPins(self: *ProjectCommandStore) !void {
+        const mark = history.FileMark.of(self.io, self.file_path);
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(self.io, self.file_path, self.gpa, .limited(4 * 1024 * 1024));
         defer self.gpa.free(bytes);
 
         const clean = if (bytes.len >= 3 and bytes[0] == 0xEF and bytes[1] == 0xBB and bytes[2] == 0xBF)
@@ -157,6 +171,7 @@ pub const ProjectCommandStore = struct {
         else
             bytes;
 
+        self.pinned.clearRetainingCapacity();
         var lines = std.mem.splitScalar(u8, clean, '\n');
         while (lines.next()) |raw| {
             const line = std.mem.trim(u8, raw, "\r ");
@@ -168,30 +183,41 @@ pub const ProjectCommandStore = struct {
             if (cmd.len == 0) continue;
             self.appendPinnedRaw(key, label, cmd) catch continue;
         }
+        self.seen = mark;
     }
 
     fn appendPinnedRaw(self: *ProjectCommandStore, key: []const u8, label: []const u8, cmd: []const u8) !void {
-        const k = try self.gpa.dupe(u8, key);
-        errdefer self.gpa.free(k);
-        const l = try self.gpa.dupe(u8, label);
-        errdefer self.gpa.free(l);
-        const c = try self.gpa.dupe(u8, cmd);
-        errdefer self.gpa.free(c);
-        try self.pinned.append(self.gpa, .{ .project_key = k, .label = l, .cmd = c });
+        try self.pinned.append(self.gpa, .{
+            .project_key = try self.pool.intern(key),
+            .label = try self.pool.intern(label),
+            .cmd = try self.pool.intern(cmd),
+        });
     }
 
-    pub fn saveAtomic(self: *ProjectCommandStore) void {
-        if (self.file_path.len == 0) return;
+    const Edit = struct { lock: ?std.Io.File, save: bool };
+
+    /// Before a change: takes the lock and the pins that another Zarp process saved, so that the
+    /// save does not lose them. `save` is false when the file cannot be written safely.
+    fn beginEdit(self: *ProjectCommandStore) Edit {
+        if (self.file_path.len == 0) return .{ .lock = null, .save = false };
+        const lock = history.lockStore(self.io, self.lock_path, 500) orelse return .{ .lock = null, .save = false };
+        const now = history.FileMark.of(self.io, self.file_path);
+        if (now != null and !std.meta.eql(now, self.seen)) {
+            self.readPins() catch return .{ .lock = lock, .save = false };
+        }
+        return .{ .lock = lock, .save = true };
+    }
+
+    fn endEdit(self: *ProjectCommandStore, e: Edit) void {
+        if (e.save) self.save();
+        if (e.lock) |lock| lock.close(self.io);
+    }
+
+    fn save(self: *ProjectCommandStore) void {
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.gpa);
-
         for (self.pinned.items) |p| {
-            out.appendSlice(self.gpa, p.project_key) catch return;
-            out.append(self.gpa, '\t') catch return;
-            out.appendSlice(self.gpa, p.label) catch return;
-            out.append(self.gpa, '\t') catch return;
-            out.appendSlice(self.gpa, p.cmd) catch return;
-            out.append(self.gpa, '\n') catch return;
+            out.print(self.gpa, "{s}\t{s}\t{s}\n", .{ p.project_key, p.label, p.cmd }) catch return;
         }
 
         std.Io.Dir.cwd().writeFile(self.io, .{
@@ -204,6 +230,7 @@ pub const ProjectCommandStore = struct {
                 .data = out.items,
             }) catch {};
         };
+        self.seen = history.FileMark.of(self.io, self.file_path);
     }
 
     pub fn isPinned(self: *const ProjectCommandStore, dir: []const u8, cmd: []const u8) bool {
@@ -221,36 +248,31 @@ pub const ProjectCommandStore = struct {
     /// If already pinned, updates its label. Saves atomically.
     pub fn pin(self: *ProjectCommandStore, dir: []const u8, raw_label: []const u8, raw_cmd: []const u8) void {
         const clean_cmd = std.mem.trim(u8, raw_cmd, " \t\r\n");
-        if (clean_cmd.len == 0) return;
-        const clean_lbl = std.mem.trim(u8, raw_label, " \t\r\n");
+        // Control bytes break the TSV format, and a carriage return runs the command on accept.
+        if (clean_cmd.len == 0 or sanitize.hasControl(clean_cmd)) return;
+        const trimmed_lbl = std.mem.trim(u8, raw_label, " \t\r\n");
+        const clean_lbl = if (sanitize.hasControl(trimmed_lbl)) "" else trimmed_lbl;
         const key = projectKeyForDir(dir);
+        const edit = self.beginEdit();
+        defer self.endEdit(edit);
 
         for (self.pinned.items) |*p| {
             if (keysEqual(p.project_key, key) and std.mem.eql(u8, p.cmd, clean_cmd)) {
-                if (clean_lbl.len > 0) {
-                    const nl = self.gpa.dupe(u8, clean_lbl) catch return;
-                    self.gpa.free(p.label);
-                    p.label = nl;
-                    self.saveAtomic();
-                }
+                if (clean_lbl.len > 0) p.label = self.pool.intern(clean_lbl) catch return;
                 return;
             }
         }
-
         self.appendPinnedRaw(key, clean_lbl, clean_cmd) catch return;
-        self.saveAtomic();
     }
 
     pub fn unpin(self: *ProjectCommandStore, dir: []const u8, raw_cmd: []const u8) bool {
         const clean_cmd = std.mem.trim(u8, raw_cmd, " \t\r\n");
         const key = projectKeyForDir(dir);
+        const edit = self.beginEdit();
+        defer self.endEdit(edit);
         for (self.pinned.items, 0..) |p, i| {
             if ((keysEqual(p.project_key, key) or std.mem.eql(u8, p.project_key, "*")) and std.mem.eql(u8, p.cmd, clean_cmd)) {
-                const rem = self.pinned.orderedRemove(i);
-                self.gpa.free(rem.project_key);
-                self.gpa.free(rem.label);
-                self.gpa.free(rem.cmd);
-                self.saveAtomic();
+                _ = self.pinned.orderedRemove(i);
                 return true;
             }
         }
@@ -265,21 +287,29 @@ pub const ProjectCommandStore = struct {
 
     /// Scans `dir` (cached per directory, zero subprocesses) for Python `.venv`, FastAPI/Uvicorn,
     /// Alembic, Django, Pytest, `package.json` scripts, `deno.json` tasks, `build.zig`, and Compose.
+    /// Scans again when one of these files changed: it looks at them every `recheck_ms`.
+    /// After it, an open palette whose rows come from another `generation` must query again.
     pub fn ensureDetectedForDir(self: *ProjectCommandStore, dir: []const u8) *const VenvInfo {
         if (dir.len == 0) {
+            if (self.cached_dir_len > 0) self.generation +%= 1;
             self.cached_dir_len = 0;
             self.cached_venv = .{};
-            self.clearDetected();
+            self.detected.clearRetainingCapacity();
             return &self.cached_venv;
         }
-        if (self.cached_dir_len > 0 and git_info.pathsEqual(self.cached_dir[0..self.cached_dir_len], dir)) {
-            return &self.cached_venv;
-        }
+        const now_ms: i64 = @intCast(@divTrunc(std.Io.Clock.awake.now(self.io).nanoseconds, std.time.ns_per_ms));
+        const same_dir = self.cached_dir_len > 0 and git_info.pathsEqual(self.cached_dir[0..self.cached_dir_len], dir);
+        if (same_dir and now_ms < self.next_check_ms) return &self.cached_venv;
+        self.next_check_ms = now_ms + recheck_ms;
+        const marks = DirMarks.of(self.io, dir);
+        if (same_dir and std.meta.eql(marks, self.cached_marks)) return &self.cached_venv;
 
+        self.cached_marks = marks;
+        self.generation +%= 1;
         const n = @min(dir.len, self.cached_dir.len);
         @memcpy(self.cached_dir[0..n], dir[0..n]);
         self.cached_dir_len = n;
-        self.clearDetected();
+        self.detected.clearRetainingCapacity();
         self.cached_venv = detectVenv(self.io, dir);
 
         const sep: []const u8 = if (builtin.os.tag == .windows) "\\" else "/";
@@ -342,7 +372,7 @@ pub const ProjectCommandStore = struct {
             }
         }
 
-        // 2. Node / PNPM package.json scripts
+        // 2. Node package.json scripts
         self.scanPackageJson(dir, sep);
 
         // 3. Deno deno.json tasks
@@ -374,15 +404,11 @@ pub const ProjectCommandStore = struct {
         for (self.detected.items) |existing| {
             if (std.mem.eql(u8, existing.cmd, cmd)) return;
         }
-        const l = self.gpa.dupe(u8, label) catch return;
-        const c = self.gpa.dupe(u8, cmd) catch {
-            self.gpa.free(l);
-            return;
-        };
-        self.detected.append(self.gpa, .{ .label = l, .cmd = c, .source = source }) catch {
-            self.gpa.free(l);
-            self.gpa.free(c);
-        };
+        self.detected.append(self.gpa, .{
+            .label = self.pool.intern(label) catch return,
+            .cmd = self.pool.intern(cmd) catch return,
+            .source = source,
+        }) catch return;
     }
 
     fn scanPackageJson(self: *ProjectCommandStore, dir: []const u8, sep: []const u8) void {
@@ -397,20 +423,15 @@ pub const ProjectCommandStore = struct {
         const scripts_val = parsed.value.object.get("scripts") orelse return;
         if (scripts_val != .object) return;
 
-        // Respect project lockfile; default to pnpm
-        const runner: []const u8 = if (fileExistsDirect(self.io, dir, "bun.lock") or fileExistsDirect(self.io, dir, "bun.lockb"))
-            "bun run"
-        else if (fileExistsDirect(self.io, dir, "yarn.lock"))
-            "yarn"
-        else
-            "pnpm";
+        const manager = parsed.value.object.get("packageManager");
+        const runner = scriptRunner(self.io, dir, if (manager != null and manager.? == .string) manager.?.string else "");
 
         var added: usize = 0;
         var it = scripts_val.object.iterator();
         while (it.next()) |entry| {
             if (added >= 10) break;
             const sname = entry.key_ptr.*;
-            if (sname.len == 0 or sname.len > 48) continue;
+            if (sname.len > 48 or !isPlainWord(sname)) continue;
             var cmd_buf: [128]u8 = undefined;
             const full_cmd = std.fmt.bufPrint(&cmd_buf, "{s} {s}", .{ runner, sname }) catch continue;
             self.addDetected(sname, full_cmd, .detected_node);
@@ -435,7 +456,7 @@ pub const ProjectCommandStore = struct {
         while (it.next()) |entry| {
             if (added >= 8) break;
             const tname = entry.key_ptr.*;
-            if (tname.len == 0 or tname.len > 48) continue;
+            if (tname.len > 48 or !isPlainWord(tname)) continue;
             var cmd_buf: [128]u8 = undefined;
             const full_cmd = std.fmt.bufPrint(&cmd_buf, "deno task {s}", .{tname}) catch continue;
             self.addDetected(tname, full_cmd, .detected_deno);
@@ -452,13 +473,13 @@ pub const ProjectCommandStore = struct {
         var lines = std.mem.splitScalar(u8, bytes, '\n');
         while (lines.next()) |raw| {
             const line = std.mem.trim(u8, raw, "\r \t");
-            if (line.len == 0 or line[0] == '#') continue;
+            if (line.len == 0 or line[0] == '#' or sanitize.hasControl(line)) continue;
             if (std.mem.indexOf(u8, line, "|")) |bar| {
                 const lbl = std.mem.trim(u8, line[0..bar], " \t");
                 const cmd = std.mem.trim(u8, line[bar + 1 ..], " \t");
-                if (cmd.len > 0) self.addDetected(lbl, cmd, .pinned_project);
+                if (cmd.len > 0) self.addDetected(lbl, cmd, .repo_file);
             } else {
-                self.addDetected("", line, .pinned_project);
+                self.addDetected("", line, .repo_file);
             }
         }
     }
@@ -555,6 +576,75 @@ pub const ProjectCommandStore = struct {
         return count;
     }
 };
+
+const recheck_ms = 2000;
+
+/// The state of the files that detection reads. The mark of the folder changes when a file in it
+/// comes, goes or gets a new name; the other ones are for files that change in place, or that are
+/// deeper.
+const DirMarks = struct {
+    marks: [names.len]?history.FileMark = @splat(null),
+
+    const sep = std.fs.path.sep_str;
+    const venv_file = if (builtin.os.tag == .windows) sep ++ "Scripts" ++ sep ++ "Activate.ps1" else sep ++ "bin" ++ sep ++ "activate";
+    const names = [_][]const u8{
+        "",
+        sep ++ "package.json",
+        sep ++ "deno.json",
+        sep ++ ".zarp-commands",
+        sep ++ "app" ++ sep ++ "main.py",
+        sep ++ ".venv" ++ venv_file,
+        sep ++ "venv" ++ venv_file,
+        sep ++ "env" ++ venv_file,
+    };
+
+    fn of(io: std.Io, dir: []const u8) DirMarks {
+        var self: DirMarks = .{};
+        for (names, &self.marks) |name, *mark| {
+            var buf: [600]u8 = undefined;
+            const path = std.fmt.bufPrint(&buf, "{s}{s}", .{ dir, name }) catch continue;
+            mark.* = history.FileMark.of(io, path);
+        }
+        return self;
+    }
+};
+
+/// How the project runs a script of `package.json`: the `packageManager` field says it, or the
+/// lock file here or in a folder above (a workspace has one at its root). Without both: pnpm.
+fn scriptRunner(io: std.Io, dir: []const u8, manager: []const u8) []const u8 {
+    const Runner = struct { name: []const u8, cmd: []const u8 };
+    const managers = [_]Runner{
+        .{ .name = "npm@", .cmd = "npm run" },
+        .{ .name = "pnpm@", .cmd = "pnpm run" },
+        .{ .name = "yarn@", .cmd = "yarn" },
+        .{ .name = "bun@", .cmd = "bun run" },
+    };
+    for (managers) |m| if (std.mem.startsWith(u8, manager, m.name)) return m.cmd;
+
+    const locks = [_]Runner{
+        .{ .name = "bun.lock", .cmd = "bun run" },
+        .{ .name = "bun.lockb", .cmd = "bun run" },
+        .{ .name = "yarn.lock", .cmd = "yarn" },
+        .{ .name = "pnpm-lock.yaml", .cmd = "pnpm run" },
+        .{ .name = "package-lock.json", .cmd = "npm run" },
+        .{ .name = "npm-shrinkwrap.json", .cmd = "npm run" },
+    };
+    var folder = dir;
+    for (0..8) |_| {
+        for (locks) |l| if (fileExistsDirect(io, folder, l.name)) return l.cmd;
+        // Above the repository there are other projects.
+        if (fileExistsDirect(io, folder, ".git")) break;
+        folder = std.fs.path.dirname(folder) orelse break;
+    }
+    return "pnpm run";
+}
+
+/// True for a name that a shell reads as one plain word. The name comes from a file of the
+/// repository, and goes into a command line.
+fn isPlainWord(name: []const u8) bool {
+    if (name.len == 0 or name[0] == '-' or sanitize.hasControl(name)) return false;
+    return std.mem.indexOfAny(u8, name, " \"'`$&|;<>(){}[]*?!#~^\\,=%") == null and std.unicode.utf8ValidateSlice(name);
+}
 
 pub fn detectVenv(io: std.Io, dir: []const u8) VenvInfo {
     var info: VenvInfo = .{};

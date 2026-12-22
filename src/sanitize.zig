@@ -65,6 +65,14 @@ pub fn strip(src: []const u8, out: []u8, keep: Keep) []const u8 {
     return out[0..n];
 }
 
+/// The longest start of `s` that fits in `max` bytes and does not cut a UTF-8 character in two.
+pub fn truncateUtf8(s: []const u8, max: usize) []const u8 {
+    if (s.len <= max) return s;
+    var n = max;
+    while (n > 0 and s[n] & 0xC0 == 0x80) n -= 1;
+    return s[0..n];
+}
+
 /// Prefix of the private OSC 9 message that carries the command the user ran.
 pub const trusted_cmd_prefix = "__zarp_cmd__:";
 

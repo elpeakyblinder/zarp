@@ -26,7 +26,7 @@ Zarp keeps the fast sidebar + split-pane UX while staying strictly native, flat,
 - **Split panes per project**: `Ctrl + Space` splits left/right and `Ctrl + Shift + Space` splits top/bottom inside the same project directory, with draggable dividers, a clean `22px` header with `×` close button when split, and automatic pane close on `exit`.
 - **Project Commands & Memory (`Ctrl + P` / `Cmd + P`)**:
   - Pin long project commands (e.g. `api :: uvicorn app.main:app --reload --port 8000`) per repository so they survive restarts, sync cleanly across Windows & macOS by project name, and rank **first** in live inline autocomplete (matching either command prefix or alias).
-  - Zero-spawn auto-detection for Python `.venv` / FastAPI / Alembic / Django / Pytest, `package.json` (`pnpm`) scripts, `deno.json` tasks, `build.zig`, Docker Compose, and repo `.zarp-commands`.
+  - Zero-spawn auto-detection for Python `.venv` / FastAPI / Alembic / Django / Pytest, `package.json` scripts (npm, pnpm, yarn or bun, as the project uses), `deno.json` tasks, `build.zig`, Docker Compose, and repo `.zarp-commands`.
   - One-click **Python `.venv` status chip** in the bottom bar + **1-click relaunch (`Ctrl + Shift + R`)** of each pane's last primary command after restarts.
 - **Three dark themes**: Obsidian (the default), Terracotta (warm, with the Claude accent) and Midnight (blue-black). `Ctrl + Shift + Y` or the theme chip at the right of the status bar switches to the next one: the sidebar, the status bar and every open terminal change at once, and the choice is saved in `workspace.json`.
 - **Native background notifications & official Claude mark**:
@@ -38,7 +38,8 @@ Zarp keeps the fast sidebar + split-pane UX while staying strictly native, flat,
   - **Fuzzy history picker (`Ctrl + R` / `Cmd + R`)**: toggle `Tab` between `This project` and `All history`, `Enter` to run, `Shift + Enter` to insert.
 - **High-density linear sidebar**:
   - Automatic project grouping with zero-spawn `.git/HEAD` branch reading (supports repos and worktrees without spawning `git`).
-  - Drag-and-drop tab reordering within or across groups, custom tags (`F3`), inline rename (`F2` / double-click), 7-color palette picker, instant filter (`Ctrl + K` / `Cmd + K`), and clamped scroll with a draggable `3px` scrollbar.
+  - Drag-and-drop tab reordering. Tabs of one project (`shop/frontend` and `shop/backend`) can share a group; tabs of two projects can not. Drag a tab above its own group header, or to an empty place below the list, to take it out of its group.
+  - Custom tags (`F3`), inline rename (`F2` / double-click), 7-color palette picker, instant filter (`Ctrl + K` / `Cmd + K`), and clamped scroll with a draggable `3px` scrollbar.
 - **Pure terminal output + fast line editing**: zero decorative block cards; full `Ctrl + A` select-all, `Ctrl + Backspace` / `Ctrl + Delete` word deletion, `Ctrl + Shift + Backspace` / `Cmd + Backspace` clear-line.
 - **First-class Claude Code & terminal image support**:
   - Smart clipboard image paste (`Ctrl + V` / `Alt + V` / `Ctrl + Shift + V` on Windows; `Cmd + V` / `Ctrl + V` on macOS) + Drag & Drop image paths.
@@ -105,7 +106,7 @@ zig build -Doptimize=ReleaseSafe
 | Rename tab | `F2` or double-click | `F2` or double-click |
 | Edit tab tag / label | `F3` or `#` on hover | `F3` or `#` |
 | Pick color (group or tab) | Click color square or right-click tab | Same |
-| Reorder tabs | Drag and drop in sidebar | Drag and drop |
+| Reorder tabs, join or leave a group | Drag and drop in sidebar | Drag and drop |
 | Next / previous tab | `Ctrl + Tab` / `Ctrl + Shift + Tab` | Same |
 | Jump to tab 1–9 | `Ctrl + 1..9` | `Cmd + 1..9` |
 | Open URL / hyperlink | `Ctrl + Click` | `Cmd + Click` |

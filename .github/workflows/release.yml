@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.3.0)"
+        description: "Existing release tag to build (e.g. v0.4.13)"
         required: true
         type: string
 
@@ -25,12 +25,31 @@ jobs:
           - name: windows-x86_64
             os: windows-latest
             zig_target: -Dtarget=x86_64-windows-gnu -Dcpu=baseline
+          # The target names the oldest macOS that runs the program: without it, the binary asks for
+          # the macOS of the runner. With it, Zig does not look for the SDK by itself.
           - name: macos-arm64
             os: macos-15
+            zig_target: -Dtarget=aarch64-macos.13.0 -Dmacos-sdk="$(xcrun --show-sdk-path)"
+            min_macos: "13.0"
+
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
     steps:
+      # A manual run starts on a branch: build the code of the tag, not of the branch.
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
+      # The tag goes into the binary, the Info.plist and the name of the release.
+      - name: Check the tag
+        shell: bash
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "Not a release tag: $RELEASE_TAG" >&2
+            exit 1
+          fi
 
       - name: Setup Zig 0.17.1
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
@@ -46,8 +65,6 @@ jobs:
       # lacks them. -Dcpu needs -Dtarget with it, or the gnu ABI that build.zig picks is lost.
       - name: Build ReleaseSafe
         shell: bash
-        env:
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: zig build -Doptimize=ReleaseSafe ${{ matrix.zig_target }} -Dversion="${RELEASE_TAG#v}"
 
       - name: Package Windows ZIP
@@ -63,10 +80,11 @@ jobs:
       - name: Package macOS Apple Silicon (Zarp.app + CLI tar.gz)
         if: runner.os == 'macOS'
         shell: bash
+        env:
+          MIN_MACOS: ${{ matrix.min_macos }}
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME:-v0.3.0}"
-          VERSION="${VERSION#v}"
+          VERSION="${RELEASE_TAG#v}"
           mkdir -p dist/Zarp.app/Contents/MacOS dist/Zarp.app/Contents/Resources
           cp zig-out/bin/zarp dist/Zarp.app/Contents/MacOS/zarp
           chmod +x dist/Zarp.app/Contents/MacOS/zarp
@@ -104,17 +122,36 @@ jobs:
             <string>zarp</string>
             <key>CFBundlePackageType</key>
             <string>APPL</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>${MIN_MACOS}</string>
             <key>NSHighResolutionCapable</key>
             <true/>
           </dict>
           </plist>
           EOF
+          plutil -lint dist/Zarp.app/Contents/Info.plist
+
+          # The Info.plist and the binary must name the same oldest macOS.
+          BINARY_MIN="$(otool -l dist/Zarp.app/Contents/MacOS/zarp | awk '$1 == "minos" { print $2; exit }')"
+          if [[ "$BINARY_MIN" != "$MIN_MACOS" ]]; then
+            echo "The binary needs macOS $BINARY_MIN and the Info.plist says $MIN_MACOS" >&2
+            exit 1
+          fi
+
+          # An ad hoc signature over the whole bundle. The linker signs only the binary, and macOS
+          # calls a downloaded app with an incomplete signature damaged.
+          codesign --force --sign - dist/Zarp.app
+          codesign --verify --strict --verbose=2 dist/Zarp.app
 
           tar -C dist -czf dist/zarp-macos-arm64.tar.gz Zarp.app
+          mkdir -p dist/tar_check
+          tar -xzf dist/zarp-macos-arm64.tar.gz -C dist/tar_check
+          codesign --verify --strict dist/tar_check/Zarp.app
 
           # Also create a native drag-to-Applications .dmg installer!
           mkdir -p dist/dmg_root
           cp -R dist/Zarp.app dist/dmg_root/Zarp.app
+          codesign --verify --strict dist/dmg_root/Zarp.app
           ln -s /Applications dist/dmg_root/Applications
           hdiutil create -volname "Zarp" -srcfolder dist/dmg_root -ov -format UDZO dist/Zarp-macos-arm64.dmg
 

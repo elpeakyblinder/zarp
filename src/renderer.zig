@@ -3,12 +3,15 @@ const ghostty_vt = @import("ghostty-vt");
 const config = @import("config.zig");
 const git_info = @import("git_info.zig");
 const session_mod = @import("session.zig");
+const url_detect = @import("url_detect.zig");
 const image_preview = @import("image_preview.zig");
 const history_mod = @import("history.zig");
 const workspace_mod = @import("workspace.zig");
 const project_commands = @import("project_commands.zig");
 const font_mod = @import("font_atlas.zig");
 const line_edit = @import("line_edit.zig");
+const text_mod = @import("text.zig");
+const sanitize = @import("sanitize.zig");
 
 pub const sdl = font_mod.sdl;
 
@@ -110,7 +113,12 @@ pub const CachedKittyTex = struct {
     generation: u64,
     width: u32,
     height: u32,
+    last_used_ms: i64 = 0,
 };
+
+/// A picture that no pane has shown for this long gives its texture back. Long enough to look at
+/// another tab and return without loading it again.
+const kitty_idle_ms = 10_000;
 
 pub const HoveredLink = struct {
     pane_idx: usize = 0,
@@ -118,7 +126,7 @@ pub const HoveredLink = struct {
     start_col: i32 = 0,
     end_row: i32 = 0,
     end_col: i32 = 0,
-    url_buf: [512]u8 = undefined,
+    url_buf: [url_detect.max_url_bytes]u8 = undefined,
     url_len: usize = 0,
 
     pub fn urlSlice(self: *const HoveredLink) []const u8 {
@@ -129,6 +137,8 @@ pub const HoveredLink = struct {
 const PaneRenderSlot = struct {
     state: ghostty_vt.RenderState = .empty,
     session_id: u64 = 0,
+    /// `state` holds a frame of this session.
+    drawn: bool = false,
 };
 
 /// How long one step of the animated tab states lasts. The main loop redraws at this pace while
@@ -155,6 +165,7 @@ pub const Renderer = struct {
     kitty_textures: std.AutoHashMapUnmanaged(u64, CachedKittyTex) = .empty,
     kitty_placements: std.ArrayList(ghostty_vt.RenderState.ImagePlacement) = .empty,
     kitty_rgba_scratch: std.ArrayList(u8) = .empty,
+    kitty_last_sweep_ms: i64 = 0,
 
     // Reused GPU batching buffers
     glyph_verts: std.ArrayList(sdl.SDL_Vertex) = .empty,
@@ -397,6 +408,7 @@ pub const Renderer = struct {
 
         // 1. Multi-pane Terminal Viewport (pure, clean raw terminal output!)
         self.renderTerminalArea(ws, m, mouse_x, mouse_y, now_ms);
+        self.sweepKittyTextures(ws, now_ms);
 
         // 2. Flat 24px Engineering Bottom Status Bar
         self.renderStatusBar(ws, m, mouse_x, mouse_y);
@@ -405,12 +417,15 @@ pub const Renderer = struct {
         if (ws.cfg.sidebar_visible) {
             self.renderSidebar(ws, m, mouse_x, mouse_y, now_ms);
         } else {
+            // A slim handle in the margin left of the text, so it never covers a cell. With split
+            // panes it sits below the pane header.
             const s = m.dpi_scale;
-            const btn = Rect{ .x = 6 * s, .y = 6 * s, .w = 22 * s, .h = 22 * s };
+            const top = if (m.pane_count > 1) @round(22.0 * s) + 4.0 * s else 6.0 * s;
+            const btn = Rect{ .x = 0, .y = top, .w = @round(10.0 * s), .h = 30 * s };
             const hovered = btn.contains(mouse_x, mouse_y);
             self.fillRect(btn, if (hovered) config.theme.hairline_strong else config.theme.sidebar_bg);
             self.drawBorder1px(btn, config.theme.hairline);
-            self.drawTextCentered(">", btn, @intFromFloat(@round(12 * s)), true, config.theme.text_secondary);
+            self.drawTextCentered(">", btn, @intFromFloat(@round(12 * s)), true, if (hovered) config.theme.text_primary else config.theme.text_secondary);
             self.pushHit(btn, .expand_sidebar_btn, 0, 0);
         }
 
@@ -521,9 +536,9 @@ pub const Renderer = struct {
                 var name_len: usize = 0;
                 {
                     pane_sess.mutex.lockUncancelable(ws.io);
-                    const dn = pane_sess.displayName();
-                    name_len = @min(dn.len, name_copy.len);
-                    @memcpy(name_copy[0..name_len], dn[0..name_len]);
+                    const dn = sanitize.truncateUtf8(pane_sess.displayName(), name_copy.len);
+                    name_len = dn.len;
+                    @memcpy(name_copy[0..name_len], dn);
                     pane_sess.mutex.unlock(ws.io);
                 }
                 const lbl = std.fmt.bufPrint(&lbl_buf, "{d}  {s}", .{ pi + 1, name_copy[0..name_len] }) catch "";
@@ -577,27 +592,34 @@ pub const Renderer = struct {
             slot.state.deinit(self.gpa);
             slot.state = .empty;
             slot.session_id = sess.id;
+            slot.drawn = false;
         }
 
         var update_ok = true;
+        // A program that draws in parts asks to keep the last frame until the new one is whole.
+        var keep_frame = false;
         self.kitty_placements.clearRetainingCapacity();
         {
             sess.mutex.lockUncancelable(io);
             defer sess.mutex.unlock(io);
-            slot.state.beginUpdate(self.gpa, &sess.terminal) catch {
+            keep_frame = slot.drawn and sess.holdsFrame();
+            if (!keep_frame) slot.state.beginUpdate(self.gpa, &sess.terminal) catch {
                 update_ok = false;
             };
             if (update_ok) {
                 var pit = slot.state.imagePlacementIterator();
                 while (pit.next()) |placement| {
                     self.kitty_placements.append(self.gpa, placement) catch break;
-                    self.ensureKittyTexture(sess, placement);
+                    self.ensureKittyTexture(sess, placement, now_ms);
                 }
             }
         }
         if (!update_ok) return;
-        slot.state.endUpdate();
-        sess.dirty.store(false, .release);
+        if (!keep_frame) {
+            slot.state.endUpdate();
+            slot.drawn = true;
+            sess.dirty.store(false, .release);
+        }
 
         if (self.kitty_placements.items.len > 1) {
             std.mem.sort(ghostty_vt.RenderState.ImagePlacement, self.kitty_placements.items, {}, struct {
@@ -610,6 +632,13 @@ pub const Renderer = struct {
         const clip = pl.rect.toClipSDL();
         _ = sdl.SDL_SetRenderClipRect(self.sdl_renderer, &clip);
         defer _ = sdl.SDL_SetRenderClipRect(self.sdl_renderer, null);
+
+        // A program can change the default colors (OSC 10/11) or swap them (DECSCNM). The pane then
+        // has that background up to its edges, and not only behind the text.
+        const def_fg = rgbToRgba(slot.state.colors.foreground);
+        const def_bg = rgbToRgba(slot.state.colors.background);
+        const own_bg = !sameColor(def_bg, config.theme.term_bg);
+        if (own_bg) self.fillRect(pl.rect, def_bg);
 
         // Very faint tint on unfocused split panes for instant focus readability
         if (is_split and !is_focused) {
@@ -627,8 +656,6 @@ pub const Renderer = struct {
         const num_rows: usize = @min(slot.state.rows, rows_slice.len);
         const num_cols: usize = slot.state.cols;
         const palette = &slot.state.colors.palette;
-        const def_fg = rgbToRgba(slot.state.colors.foreground);
-        const def_bg = rgbToRgba(slot.state.colors.background);
 
         self.glyph_verts.clearRetainingCapacity();
         self.glyph_indices.clearRetainingCapacity();
@@ -656,7 +683,7 @@ pub const Renderer = struct {
                 }
 
                 if (bg_opt) |bg| {
-                    if (bg.r != def_bg.r or bg.g != def_bg.g or bg.b != def_bg.b) {
+                    if (!sameColor(bg, def_bg)) {
                         const cell_x = pl.grid_rect.x + @as(f32, @floatFromInt(x)) * m.cell_w;
                         const span: f32 = if (raw.wide == .wide) 2.0 else 1.0;
                         self.fillRect(.{ .x = cell_x, .y = row_y, .w = m.cell_w * span + 0.5, .h = m.cell_h + 0.5 }, bg);
@@ -679,6 +706,7 @@ pub const Renderer = struct {
             }
 
             // Pass B: Batched text glyphs + gapless Unicode Block Elements
+            var joined_until: usize = 0; // cells before this one belong to an emoji already drawn
             x = 0;
             while (x < col_count) : (x += 1) {
                 const raw = raw_cells[x];
@@ -686,10 +714,14 @@ pub const Renderer = struct {
                 if (raw.content_tag != .codepoint and raw.content_tag != .codepoint_grapheme) continue;
 
                 const cp = raw.content.codepoint.data;
-                if (cp == 0 or cp == ' ') continue;
+                const has_marks = raw.content_tag == .codepoint_grapheme;
+                const blank = (cp == 0 or cp == ' ') and !has_marks;
+                if (blank and raw.style_id == 0) continue;
 
                 const style = if (raw.style_id != 0) styles[x] else ghostty_vt.Style{};
                 if (style.flags.invisible) continue;
+                // A blank cell can still have a line under or through it.
+                if (blank and style.flags.underline == .none and !style.flags.strikethrough) continue;
 
                 var fg = if (style.flags.inverse)
                     if (style.bg(&raw, palette)) |bg_rgb| rgbToRgba(bg_rgb) else def_bg
@@ -701,23 +733,38 @@ pub const Renderer = struct {
                 const cell_x = pl.grid_rect.x + @as(f32, @floatFromInt(x)) * m.cell_w;
                 const baseline_y = row_y + m.ascender + @round((m.cell_h - (m.ascender + self.term_metrics.descender)) * 0.5);
 
-                if (cp >= 0x2580 and cp <= 0x259F) {
-                    if (self.drawBlockElement(cp, cell_x, row_y, m.cell_w, m.cell_h, fg)) continue;
-                }
-
-                if (self.atlas.getCellGlyph(cp, term_px, style.flags.bold, raw.wide == .wide)) |g| {
-                    if (g.has_pixels) {
-                        self.pushGlyphQuad(@round(cell_x + g.bearing_x), @round(baseline_y - g.bearing_y), g.w, g.h, g.tu0, g.tv0, g.tu1, g.tv1, fg);
+                const cells: u8 = if (raw.wide == .wide) 2 else 1;
+                if (blank or x < joined_until) {
+                    // Only its lines, below.
+                } else if (has_marks or cp >= 0x1F1E6 or (cp >= 0x261D and cp <= 0x270D)) {
+                    // An emoji, or a hand sign that can take a skin tone, may go on in the next cells.
+                    var cps: [text_mod.max_cluster]u21 = undefined;
+                    var n = appendCell(&cps, 0, cells_slice, x);
+                    var next = x + cells;
+                    while (next < col_count and n < cps.len) {
+                        const more = raw_cells[next];
+                        if (more.content_tag != .codepoint and more.content_tag != .codepoint_grapheme) break;
+                        if (!text_mod.continuesEmoji(cps[0..n], more.content.codepoint.data)) break;
+                        n = appendCell(&cps, n, cells_slice, next);
+                        next += if (more.wide == .wide) 2 else 1;
+                        joined_until = next;
                     }
+                    const span: u8 = if (joined_until > x) 2 else cells;
+                    const shape = self.atlas.shape(cps[0..n], term_px, style.flags.bold, span);
+                    self.pushShape(shape, cell_x, baseline_y, term_px, style.flags.bold, fg);
+                } else if (cp >= 0x2580 and cp <= 0x259F and self.drawBlockElement(cp, cell_x, row_y, m.cell_w, m.cell_h, fg)) {
+                    // Drawn as rectangles, so neighbors join without gaps.
+                } else if (self.atlas.getCellGlyph(cp, term_px, style.flags.bold, cells == 2)) |g| {
+                    self.pushGlyph(g, cell_x, baseline_y, fg);
                 }
 
                 if (style.flags.underline != .none) {
-                    const span: f32 = if (raw.wide == .wide) 2.0 else 1.0;
-                    self.fillRect(.{ .x = cell_x, .y = baseline_y + 2.0 * s, .w = m.cell_w * span, .h = @max(1.0, @round(1.0 * s)) }, fg);
+                    var line_col = if (style.underlineColor(palette)) |c| rgbToRgba(c) else fg;
+                    line_col.a = fg.a;
+                    self.pushUnderline(style.flags.underline, cell_x, baseline_y, row_y + m.cell_h, cells, m, line_col);
                 }
                 if (style.flags.strikethrough) {
-                    const span: f32 = if (raw.wide == .wide) 2.0 else 1.0;
-                    self.fillRect(.{ .x = cell_x, .y = row_y + m.cell_h * 0.5, .w = m.cell_w * span, .h = @max(1.0, @round(1.0 * s)) }, fg);
+                    self.pushSolid(.{ .x = cell_x, .y = @round(row_y + m.cell_h * 0.5), .w = m.cell_w * @as(f32, @floatFromInt(cells)), .h = @max(1.0, @round(1.0 * s)) }, fg);
                 }
             }
         }
@@ -753,16 +800,22 @@ pub const Renderer = struct {
 
         // Cursor (solid/blinking in focused pane, hollow dim outline in unfocused split pane)
         const cursor = slot.state.cursor;
+        // With the view scrolled up, the cursor's row is not where its text is: no suggestions there.
+        const at_bottom = if (cursor.viewport) |vp| vp.y == cursor.active.y else false;
+        if (is_focused) {
+            if (!cursor.visible) clearSuggestions(ws) else if (!at_bottom) ws.ac_count = 0;
+        }
         if (cursor.visible) {
             if (cursor.viewport) |vp| {
                 const cx = pl.grid_rect.x + @as(f32, @floatFromInt(vp.x)) * m.cell_w;
                 const cy = pl.grid_rect.y + @as(f32, @floatFromInt(vp.y)) * m.cell_h;
-                const cur_col = if (slot.state.colors.cursor) |c| rgbToRgba(c) else config.theme.cursor_bg;
+                // On a background of the program's own, the theme's cursor color may not show.
+                const cur_col = if (slot.state.colors.cursor) |c| rgbToRgba(c) else if (own_bg) def_fg else config.theme.cursor_bg;
                 if (!is_focused) {
                     self.drawBorder1px(.{ .x = cx, .y = cy, .w = m.cell_w, .h = m.cell_h }, cur_col.withAlpha(90));
                 } else {
                     // Warp-style inline ghost text completion right at the prompt cursor!
-                    self.updateAndDrawInlineAutocomplete(ws, slot, sess, pl, m, vp.x, vp.y, cx, cy);
+                    if (at_bottom) self.updateAndDrawInlineAutocomplete(ws, slot, sess, pl, m, vp.x, vp.y, cx, cy);
 
                     const blink_on = !cursor.blinking or !self.window_focused or (@mod(@divTrunc(now_ms, 530), 2) == 0);
                     if (blink_on) {
@@ -774,10 +827,24 @@ pub const Renderer = struct {
                     }
                 }
             }
-        } else if (is_focused) {
-            ws.ac_count = 0;
-            ws.ac_prefix_len = 0;
         }
+    }
+
+    /// Adds the characters of cell `x` to `cps` after the first `n`, as many as fit.
+    fn appendCell(cps: *[text_mod.max_cluster]u21, n: usize, cells: anytype, x: usize) usize {
+        if (n >= cps.len) return n;
+        const raw = cells.items(.raw)[x];
+        cps[n] = if (raw.content.codepoint.data == 0) ' ' else raw.content.codepoint.data;
+        if (raw.content_tag != .codepoint_grapheme) return n + 1;
+        const marks = cells.items(.grapheme)[x];
+        const fit = @min(marks.len, cps.len - n - 1);
+        @memcpy(cps[n + 1 ..][0..fit], marks[0..fit]);
+        return n + 1 + fit;
+    }
+
+    fn clearSuggestions(ws: *workspace_mod.Workspace) void {
+        ws.ac_count = 0;
+        ws.ac_prefix_len = 0;
     }
 
     /// Reads the live typed input on the active shell prompt row directly from Ghostty's RenderState
@@ -795,8 +862,7 @@ pub const Renderer = struct {
         cursor_px_y: f32,
     ) void {
         if (slot.state.screen != .primary or ws.history_palette_open or ws.cmd_palette_open) {
-            ws.ac_count = 0;
-            ws.ac_prefix_len = 0;
+            clearSuggestions(ws);
             return;
         }
 
@@ -812,99 +878,21 @@ pub const Renderer = struct {
         }
 
         if (!at_prompt) {
-            ws.ac_count = 0;
-            ws.ac_prefix_len = 0;
+            clearSuggestions(ws);
             return;
         }
 
-        const rows_slice = slot.state.row_data.slice();
-        if (cur_y >= rows_slice.len) {
-            ws.ac_count = 0;
-            ws.ac_prefix_len = 0;
-            return;
-        }
-
-        const cells_slice = rows_slice.items(.cells)[cur_y].slice();
-        const raw_cells = cells_slice.items(.raw);
-
-        // Extract characters marked as `.input` (after OSC 133;B) on the cursor row up to cursor.
         var input_buf: [256]u8 = undefined;
-        var input_len: usize = 0;
-        var seen_input = false;
-        var any_non_space_after_cursor = false;
-
-        for (raw_cells, 0..) |raw, col| {
-            if (raw.semantic_content != .input) continue;
-            seen_input = true;
-            const cp: u21 = if (raw.content_tag == .codepoint or raw.content_tag == .codepoint_grapheme)
-                raw.content.codepoint.data
-            else
-                ' ';
-            const ch: u21 = if (cp == 0) ' ' else cp;
-            if (col >= cur_x) {
-                if (ch != ' ') any_non_space_after_cursor = true;
-                continue;
-            }
-            var utf8_tmp: [4]u8 = undefined;
-            const ulen = std.unicode.utf8Encode(ch, &utf8_tmp) catch 0;
-            if (input_len + ulen <= input_buf.len) {
-                @memcpy(input_buf[input_len .. input_len + ulen], utf8_tmp[0..ulen]);
-                input_len += ulen;
-            }
-        }
-
-        // Fallback for Windows ConPTY when PSReadLine repaints cells without semantic_content tags:
-        // scan row up to cursor for standard prompt delimiter (`> `, `$ `, `% `) ONLY while at_prompt.
-        if (!seen_input) {
-            var line_buf: [512]u8 = undefined;
-            var line_len: usize = 0;
-            for (raw_cells, 0..) |raw, col| {
-                const cp: u21 = if (raw.content_tag == .codepoint or raw.content_tag == .codepoint_grapheme)
-                    raw.content.codepoint.data
-                else
-                    ' ';
-                const ch: u21 = if (cp == 0) ' ' else cp;
-                if (col >= cur_x) {
-                    if (ch != ' ') any_non_space_after_cursor = true;
-                    continue;
-                }
-                var utf8_tmp: [4]u8 = undefined;
-                const ulen = std.unicode.utf8Encode(ch, &utf8_tmp) catch 0;
-                if (line_len + ulen <= line_buf.len) {
-                    @memcpy(line_buf[line_len .. line_len + ulen], utf8_tmp[0..ulen]);
-                    line_len += ulen;
-                }
-            }
-            const before_cur = line_buf[0..line_len];
-            var prompt_end: ?usize = null;
-            if (std.mem.lastIndexOf(u8, before_cur, "> ")) |pos| {
-                prompt_end = pos + 2;
-            } else if (std.mem.lastIndexOf(u8, before_cur, "$ ")) |pos| {
-                prompt_end = pos + 2;
-            } else if (std.mem.lastIndexOf(u8, before_cur, "% ")) |pos| {
-                prompt_end = pos + 2;
-            }
-            if (prompt_end) |pe| {
-                const slice = before_cur[pe..];
-                const n = @min(slice.len, input_buf.len);
-                @memcpy(input_buf[0..n], slice[0..n]);
-                input_len = n;
-                seen_input = true;
-            }
-        }
-
-        if (!seen_input) {
-            ws.ac_count = 0;
-            ws.ac_prefix_len = 0;
+        const typed = text_mod.typedCommand(&slot.state, cur_x, cur_y, &input_buf) orelse {
+            clearSuggestions(ws);
             return;
-        }
+        };
 
         // Preserve exact prefix up to cursor (including a typed trailing space like `git `),
         // but ignore empty or whitespace-only prompts.
-        const raw_prefix = std.mem.trimStart(u8, input_buf[0..input_len], " \t");
+        const raw_prefix = std.mem.trimStart(u8, typed.text, " \t");
         if (std.mem.trim(u8, raw_prefix, " \t").len == 0) {
-            ws.ac_count = 0;
-            ws.ac_prefix_len = 0;
+            clearSuggestions(ws);
             ws.ac_dismissed = false;
             return;
         }
@@ -918,7 +906,7 @@ pub const Renderer = struct {
 
         @memcpy(ws.ac_prefix[0..raw_prefix.len], raw_prefix);
         ws.ac_prefix_len = raw_prefix.len;
-        ws.ac_cursor_at_end = !any_non_space_after_cursor;
+        ws.ac_cursor_at_end = typed.at_end;
 
         // Merge pinned/detected project commands FIRST, then history suggestions!
         var pin_buf: [5]project_commands.PaletteItem = undefined;
@@ -931,7 +919,7 @@ pub const Renderer = struct {
             if (out_n >= ws.ac_suggestions.len) break;
             ws.ac_suggestions[out_n] = .{
                 .cmd = pin_buf[pi].cmd,
-                .cwd = cwd_buf[0..cwd_len],
+                .cwd = "", // not shown, and a slice of the local buffer would outlive it
                 .score = pin_buf[pi].score,
                 .from_same_project = true,
                 .count = 1,
@@ -973,17 +961,14 @@ pub const Renderer = struct {
                 var i: usize = 0;
                 self.glyph_verts.clearRetainingCapacity();
                 self.glyph_indices.clearRetainingCapacity();
-                while (i < suffix.len and gx + m.cell_w <= pl.grid_rect.x + pl.grid_rect.w) {
-                    const clen = std.unicode.utf8ByteSequenceLength(suffix[i]) catch 1;
-                    const end = @min(i + clen, suffix.len);
-                    const cp = std.unicode.utf8Decode(suffix[i..end]) catch '?';
-                    if (self.atlas.getGlyph(cp, self.cached_term_px, false)) |g| {
-                        if (g.has_pixels) {
-                            self.pushGlyphQuad(@round(gx + g.bearing_x), @round(baseline_y - g.bearing_y), g.w, g.h, g.tu0, g.tv0, g.tu1, g.tv1, ghost_col);
-                        }
-                    }
-                    gx += m.cell_w;
-                    i = end;
+                while (i < suffix.len) {
+                    const cluster = text_mod.nextCluster(suffix, i);
+                    const cluster_w = m.cell_w * @as(f32, @floatFromInt(cluster.cells));
+                    if (gx + cluster_w > pl.grid_rect.x + pl.grid_rect.w) break;
+                    const shape = self.atlas.shape(cluster.codepoints(), self.cached_term_px, false, cluster.cells);
+                    self.pushShape(shape, gx, baseline_y, self.cached_term_px, false, ghost_col);
+                    gx += cluster_w;
+                    i = cluster.end;
                 }
                 self.flushGlyphBatch();
             }
@@ -1080,15 +1065,18 @@ pub const Renderer = struct {
         var active_row_top_content: ?f32 = null;
         var active_row_bot_content: ?f32 = null;
 
-        // A tab dropped on a tab row goes next to that tab, and joins its group if it is another one.
-        // A tab dropped on another group's header moves the tab's whole group there.
-        var dragged_tab_gid: u32 = 0;
-        if (ws.dragging_tab_id != 0) {
-            ws.drag_drop_target_tab_id = 0;
-            if (ws.findTab(ws.dragging_tab_id)) |dt| dragged_tab_gid = dt.group_id;
-        }
-        if (ws.dragging_group_id != 0 or ws.dragging_tab_id != 0) ws.drag_drop_target_group_id = 0;
+        // A tab dropped on a tab row goes next to that tab, and joins its group if both are of one
+        // project. Dropped anywhere else (another project, a group header, above or below the
+        // list) it goes there on its own, out of the group that it was in.
+        const dragged_tab: ?*workspace_mod.Tab = if (ws.dragging_tab_id != 0) ws.findTab(ws.dragging_tab_id) else null;
+        const dragged_tab_gid: u32 = if (dragged_tab) |dt| dt.group_id else 0;
+        const leaves_group = dragged_tab != null and ws.groupTabCount(dragged_tab_gid) > 1;
+        ws.drag_drop_target_tab_id = 0;
+        ws.drag_drop_target_group_id = 0;
+        ws.drag_drop_effect = null;
         const drag_gid: u32 = if (ws.dragging_group_id != 0) ws.dragging_group_id else dragged_tab_gid;
+        var first_gid: u32 = 0;
+        var last_gid: u32 = 0;
 
         for (ws.groups.items) |group| {
             var match_count: usize = 0;
@@ -1099,6 +1087,9 @@ pub const Renderer = struct {
 
             const gpal = group.color.palette();
             const group_top_y = cur_y;
+            if (first_gid == 0) first_gid = group.id;
+            last_gid = group.id;
+            const takes_dragged = if (dragged_tab) |dt| ws.canJoin(dt, group.id) else false;
 
             // Linear Group Header Bar (`■ ~\projects\my-app\...  +`)
             const hdr_h = 20.0 * s;
@@ -1125,6 +1116,15 @@ pub const Renderer = struct {
             self.drawPathTruncated(short_path, label_x, hdr_rect.y + 3 * s, label_w, xs_px, config.theme.text_path);
             self.pushClippedHit(.{ .x = label_x, .y = hdr_rect.y, .w = label_w, .h = hdr_h }, list_clip, .group_header, group.id, 0);
             self.pushClippedHit(grp_plus, list_clip, .group_new_tab, group.id, 0);
+
+            // The top of its own header is the way out for a tab of the first group.
+            if (leaves_group and group.id == dragged_tab_gid and list_clip.contains(mouse_x, mouse_y) and
+                mouse_y >= cur_y and mouse_y < cur_y + hdr_h * 0.5)
+            {
+                ws.drag_drop_target_group_id = group.id;
+                ws.drag_drop_after = false;
+                drop_indicator_y = group_top_y - 2.0;
+            }
 
             cur_y += hdr_h + 2 * s;
 
@@ -1159,11 +1159,12 @@ pub const Renderer = struct {
                 const is_hovered = list_clip.contains(mouse_x, mouse_y) and row_rect.contains(mouse_x, mouse_y);
                 if (is_hovered) new_hovered_tab_id = tab.id;
 
-                if (ws.dragging_tab_id != 0 and is_hovered and !is_dragged) {
+                if (takes_dragged and is_hovered and !is_dragged) {
                     const mid_y = row_rect.y + row_rect.h * 0.5;
                     ws.drag_drop_target_tab_id = tab.id;
                     ws.drag_drop_after = (mouse_y >= mid_y);
                     drop_indicator_y = if (ws.drag_drop_after) row_rect.y + row_rect.h else row_rect.y;
+                    if (group.id != dragged_tab_gid) ws.drag_drop_effect = .join;
                 }
 
                 const row_bg = if (is_active)
@@ -1197,7 +1198,7 @@ pub const Renderer = struct {
                     p.mutex.lockUncancelable(ws.io);
                     if (pi == tab.active_pane_idx) {
                         const br = p.git.branchSlice();
-                        branch_len = @min(br.len, branch_buf.len);
+                        branch_len = sanitize.truncateUtf8(br, branch_buf.len).len;
                         @memcpy(branch_buf[0..branch_len], br[0..branch_len]);
                     }
                     if (p.is_claude) is_claude = true;
@@ -1208,6 +1209,8 @@ pub const Renderer = struct {
                         status = .done;
                     } else if (p.status == .running and status == .idle) {
                         status = .running;
+                    } else if (p.status == .exited and tab.panes.items.len == 1) {
+                        status = .exited;
                     }
                     p.mutex.unlock(ws.io);
                 }
@@ -1295,7 +1298,8 @@ pub const Renderer = struct {
                     .running => "working",
                     .done => "done",
                     .waiting_input => "needs you",
-                    .exited, .idle => null,
+                    .exited => "exited",
+                    .idle => null,
                 };
                 var line2_x = text_x;
                 if (status_word) |word| {
@@ -1310,7 +1314,7 @@ pub const Renderer = struct {
                         self.drawTextTruncated(br_str, line2_x, line2_y, rest_w, xs_px, false, config.theme.text_muted);
                     }
                 } else if (status_word == null) {
-                    const status_hint = if (status == .exited) "exited" else if (tab.panes.items.len > 1) "split" else "shell";
+                    const status_hint = if (tab.panes.items.len > 1) "split" else "shell";
                     self.drawTextTruncated(status_hint, text_x, line2_y, line2_w, xs_px, false, config.theme.text_muted);
                 }
 
@@ -1348,6 +1352,18 @@ pub const Renderer = struct {
             cur_y += group_box_h + 9 * s;
             self.markGroupDropTarget(ws, drag_gid, group.id, group_top_y, cur_y, list_clip, mouse_x, mouse_y, &drop_indicator_y);
         }
+
+        // Above the first group or below the last one.
+        if (drag_gid != 0 and drop_indicator_y == null and first_gid != 0 and mouse_x >= 0 and mouse_x < sb.w) {
+            const above = mouse_y < list_top;
+            const edge_gid = if (above) first_gid else last_gid;
+            if ((above or mouse_y >= cur_y) and (edge_gid != drag_gid or leaves_group)) {
+                ws.drag_drop_target_group_id = edge_gid;
+                ws.drag_drop_after = !above;
+                drop_indicator_y = if (above) list_top else cur_y - 4.0;
+            }
+        }
+        if (ws.drag_drop_target_group_id != 0 and leaves_group) ws.drag_drop_effect = .take_out;
 
         if (drop_indicator_y) |iy| {
             self.fillRect(.{ .x = pad, .y = iy - 1.0 * s, .w = inner_w, .h = @max(2.0, @round(2.0 * s)) }, config.theme.drag_insert_line);
@@ -1413,7 +1429,7 @@ pub const Renderer = struct {
         // Place below cursor if space, otherwise flip cleanly above cursor
         const min_x = self.ac_pane_rect.x + 8 * s;
         const max_x = @max(min_x, self.ac_pane_rect.x + self.ac_pane_rect.w - box_w - 8 * s);
-        const bx = std.math.clamp(self.ac_anchor_x - 24 * s, min_x, max_x);
+        const bx = clampInside(self.ac_anchor_x - 24 * s, min_x, max_x);
         const by = if (self.ac_anchor_y + box_h + 6 * s <= m.term_rect.h)
             self.ac_anchor_y + 3 * s
         else
@@ -1929,8 +1945,8 @@ pub const Renderer = struct {
         const pop_w = pad * 2.0 + @as(f32, @floatFromInt(count)) * sw_sz + @as(f32, @floatFromInt(count - 1)) * gap;
         const pop_h = sw_sz + pad * 2.0;
 
-        const px = std.math.clamp(ws.color_picker_anchor_x, 8 * s, m.fb_w - pop_w - 8 * s);
-        const py = std.math.clamp(ws.color_picker_anchor_y, 8 * s, m.fb_h - pop_h - 8 * s);
+        const px = clampInside(ws.color_picker_anchor_x, 8 * s, m.fb_w - pop_w - 8 * s);
+        const py = clampInside(ws.color_picker_anchor_y, 8 * s, m.fb_h - pop_h - 8 * s);
         const box = Rect{ .x = px, .y = py, .w = pop_w, .h = pop_h };
 
         self.fillRect(.{ .x = box.x + 2 * s, .y = box.y + 3 * s, .w = box.w, .h = box.h }, .{ .r = 0, .g = 0, .b = 0, .a = 140 });
@@ -1938,19 +1954,24 @@ pub const Renderer = struct {
         self.drawBorder1px(box, config.theme.popover_border);
 
         var sx = box.x + pad;
-        for (config.GroupColor.all) |col| {
+        for (config.GroupColor.all, 0..) |col, ci| {
             const sr = Rect{ .x = sx, .y = box.y + pad, .w = sw_sz, .h = sw_sz };
-            const hov = sr.contains(mouse_x, mouse_y);
+            // The swatches share the whole popover, so a click between two of them picks the
+            // nearest and does not reach what is behind.
+            const left = if (ci == 0) box.x else sr.x - gap * 0.5;
+            const right = if (ci + 1 == count) box.x + box.w else sr.x + sr.w + gap * 0.5;
+            const target = Rect{ .x = left, .y = box.y, .w = right - left, .h = box.h };
+            const hov = target.contains(mouse_x, mouse_y);
             self.drawRoundedRect(sr, 2 * s, col.palette().accent);
             if (hov) self.drawBorder1px(sr, config.theme.text_primary);
-            self.pushHit(sr, .color_swatch_pick, ws.color_picker_id, @intFromEnum(col));
+            self.pushHit(target, .color_swatch_pick, ws.color_picker_id, @intFromEnum(col));
             sx += sw_sz + gap;
         }
     }
 
     /// While group `drag_gid` is dragged, by its header or by one of its tabs, makes another
-    /// hovered group block (header + rows) the drop target. A dragged tab that is over a tab
-    /// row already has that row as its target, so the group is not one.
+    /// hovered group block (header + rows) the drop target. A dragged tab that is over a row that
+    /// takes it already has that row as its target, so the group is not one.
     fn markGroupDropTarget(
         self: *Renderer,
         ws: *workspace_mod.Workspace,
@@ -1998,13 +2019,25 @@ pub const Renderer = struct {
         const gh = 32.0 * s;
         const ghost = Rect{
             .x = 10 * s,
-            .y = std.math.clamp(mouse_y - gh * 0.5, 36 * s, m.fb_h - gh - 6 * s),
+            .y = clampInside(mouse_y - gh * 0.5, 36 * s, m.fb_h - gh - 6 * s),
             .w = m.sidebar_rect.w - 20 * s,
             .h = gh,
         };
         self.fillRect(ghost, pal.row_active.withAlpha(220));
         self.drawBorder1px(ghost, pal.border_active);
-        self.drawTextTruncated(name, ghost.x + 10 * s, ghost.y + 9 * s, ghost.w - 20 * s, sm_px, true, config.theme.text_primary);
+        // In words, because the line alone does not tell a new place from a new group.
+        const effect: ?[]const u8 = if (ws.drag_drop_effect) |e| switch (e) {
+            .join => "join group",
+            .take_out => "take out",
+        } else null;
+        var name_w = ghost.w - 20 * s;
+        if (effect) |txt| {
+            const xs_px: u16 = @intFromFloat(@round((ws.cfg.ui_font_size - 2.0) * s));
+            const tw = self.atlas.measureTextWidth(txt, xs_px, true);
+            self.drawTextTruncated(txt, ghost.x + ghost.w - 10 * s - tw, ghost.y + 10 * s, tw + 1, xs_px, true, pal.accent);
+            name_w = @max(20.0, name_w - tw - 8 * s);
+        }
+        self.drawTextTruncated(name, ghost.x + 10 * s, ghost.y + 9 * s, name_w, sm_px, true, config.theme.text_primary);
     }
 
     fn renderLinkPreviewPill(self: *Renderer, ws: *workspace_mod.Workspace, m: LayoutMetrics, url: []const u8) void {
@@ -2036,7 +2069,7 @@ pub const Renderer = struct {
         const bw = tw + 14 * s;
         const bh = 22 * s;
         const bx = m.sidebar_rect.w + 6 * s;
-        const by = std.math.clamp(self.hover_hint_y, 6 * s, m.fb_h - bh - 6 * s);
+        const by = clampInside(self.hover_hint_y, 6 * s, m.fb_h - bh - 6 * s);
         const box = Rect{ .x = bx, .y = by, .w = bw, .h = bh };
         self.fillRect(.{ .x = box.x + 2 * s, .y = box.y + 2 * s, .w = box.w, .h = box.h }, .{ .r = 0, .g = 0, .b = 0, .a = 130 });
         self.fillRect(box, config.theme.popover_bg);
@@ -2069,10 +2102,10 @@ pub const Renderer = struct {
                 tab.customNameSlice()
             else
                 sess.displayName();
-            title_len = @min(msg.len, title_buf.len);
+            title_len = sanitize.truncateUtf8(msg, title_buf.len).len;
             @memcpy(title_buf[0..title_len], msg[0..title_len]);
             const br = sess.git.branchSlice();
-            branch_len = @min(br.len, branch_buf.len);
+            branch_len = sanitize.truncateUtf8(br, branch_buf.len).len;
             @memcpy(branch_buf[0..branch_len], br[0..branch_len]);
             is_claude = sess.is_claude;
             status = sess.status;
@@ -2082,7 +2115,7 @@ pub const Renderer = struct {
         const tip_w = 264.0 * s;
         const tip_h = (if (is_claude) @as(f32, 102.0) else 84.0) * s;
         const tip_x = m.sidebar_rect.w + 6.0 * s;
-        const tip_y = std.math.clamp(mouse_y - 20.0 * s, 10.0 * s, m.fb_h - tip_h - 10.0 * s);
+        const tip_y = clampInside(mouse_y - 20.0 * s, 10.0 * s, m.fb_h - tip_h - 10.0 * s);
         const card = Rect{ .x = tip_x, .y = tip_y, .w = tip_w, .h = tip_h };
 
         self.fillRect(.{ .x = card.x + 2 * s, .y = card.y + 3 * s, .w = card.w, .h = card.h }, .{ .r = 0, .g = 0, .b = 0, .a = 135 });
@@ -2176,13 +2209,13 @@ pub const Renderer = struct {
             cwd_len = active.cwd_len;
             @memcpy(cwd_buf[0..cwd_len], active.cwd[0..cwd_len]);
             const br = active.git.branchSlice();
-            branch_len = @min(br.len, branch_buf.len);
+            branch_len = sanitize.truncateUtf8(br, branch_buf.len).len;
             @memcpy(branch_buf[0..branch_len], br[0..branch_len]);
             const av = active.activeVenvSlice();
-            active_venv_len = @min(av.len, active_venv_buf.len);
+            active_venv_len = sanitize.truncateUtf8(av, active_venv_buf.len).len;
             @memcpy(active_venv_buf[0..active_venv_len], av[0..active_venv_len]);
-            const rc = active.relaunchSlice();
-            relaunch_len = @min(rc.len, relaunch_buf.len);
+            const rc = if (active.cwd_held) "" else active.relaunchSlice();
+            relaunch_len = sanitize.truncateUtf8(rc, relaunch_buf.len).len;
             @memcpy(relaunch_buf[0..relaunch_len], rc[0..relaunch_len]);
             has_run_in_session = active.has_run_in_session;
             exit_code = active.last_exit_code;
@@ -2260,7 +2293,7 @@ pub const Renderer = struct {
         if (!has_run_in_session and relaunch_len > 0) {
             self.fillRect(.{ .x = cx - 5 * s, .y = bar.y + 5 * s, .w = 1, .h = bar.h - 10 * s }, config.theme.hairline);
             var rb: [80]u8 = undefined;
-            const preview = relaunch_buf[0..@min(relaunch_len, 28)];
+            const preview = sanitize.truncateUtf8(relaunch_buf[0..relaunch_len], 28);
             const rs = std.fmt.bufPrint(&rb, "> {s}", .{preview}) catch "> run";
             const rw = @min(190 * s, self.atlas.measureTextWidth(rs, xs_px, true) + 12 * s);
             const rr = Rect{ .x = cx, .y = bar.y + 4 * s, .w = rw, .h = bar.h - 8 * s };
@@ -2336,9 +2369,11 @@ pub const Renderer = struct {
         self: *Renderer,
         active: *session_mod.Session,
         p: ghostty_vt.RenderState.ImagePlacement,
+        now_ms: i64,
     ) void {
         const cache_key = (active.id << 32) | @as(u64, p.image_id);
-        if (self.kitty_textures.get(cache_key)) |existing| {
+        if (self.kitty_textures.getPtr(cache_key)) |existing| {
+            existing.last_used_ms = now_ms;
             if (existing.generation == p.image_generation) return;
         }
 
@@ -2410,11 +2445,39 @@ pub const Renderer = struct {
             .generation = p.image_generation,
             .width = img.width,
             .height = img.height,
+            .last_used_ms = now_ms,
         })) |old_opt| {
             if (old_opt) |old| sdl.SDL_DestroyTexture(old.value.texture);
         } else |_| {
             sdl.SDL_DestroyTexture(tex);
         }
+    }
+
+    /// Frees the textures of closed sessions, and those that no pane shows any more: the program
+    /// deleted the picture, it scrolled out of the history, or its tab is hidden. A picture that
+    /// comes back is loaded again from the terminal, which keeps the pixels.
+    fn sweepKittyTextures(self: *Renderer, ws: *workspace_mod.Workspace, now_ms: i64) void {
+        // One large picture must not keep its conversion buffer for good.
+        if (self.kitty_rgba_scratch.capacity > 4 * 1024 * 1024) self.kitty_rgba_scratch.clearAndFree(self.gpa);
+        if (self.kitty_textures.count() == 0 or @abs(now_ms - self.kitty_last_sweep_ms) < 1000) return;
+        self.kitty_last_sweep_ms = now_ms;
+
+        while (true) {
+            var it = self.kitty_textures.iterator();
+            const stale = while (it.next()) |entry| {
+                const idle = now_ms - entry.value_ptr.last_used_ms > kitty_idle_ms;
+                if (idle or !sessionExists(ws, entry.key_ptr.* >> 32)) break entry.key_ptr.*;
+            } else break;
+            // Removing an entry ends the iterator, so look again from the start.
+            if (self.kitty_textures.fetchRemove(stale)) |old| sdl.SDL_DestroyTexture(old.value.texture);
+        }
+    }
+
+    fn sessionExists(ws: *workspace_mod.Workspace, id: u64) bool {
+        for (ws.tabs.items) |tab| {
+            for (tab.panes.items) |p| if (p.id == id) return true;
+        }
+        return false;
     }
 
     fn drawKittyLayer(
@@ -2691,6 +2754,69 @@ pub const Renderer = struct {
         }) catch {};
     }
 
+    /// Adds a glyph with its pen at `x`. A color picture keeps its colors and only takes the alpha.
+    fn pushGlyph(self: *Renderer, g: font_mod.Glyph, x: f32, baseline: f32, col: config.RGBA) void {
+        if (!g.has_pixels) return;
+        const tint = if (g.color) config.RGBA{ .r = 255, .g = 255, .b = 255, .a = col.a } else col;
+        self.pushGlyphQuad(@round(x + g.bearing_x), @round(baseline - g.bearing_y), g.w, g.h, g.tu0, g.tv0, g.tu1, g.tv1, tint);
+    }
+
+    fn pushShape(self: *Renderer, shape: font_mod.Shape, x: f32, baseline: f32, px_size: u16, bold: bool, col: config.RGBA) void {
+        if (shape.base) |g| self.pushGlyph(g, x, baseline, col);
+        for (shape.marks) |cp| {
+            if (text_mod.isInvisible(cp)) continue;
+            const g = self.atlas.getGlyph(cp, px_size, bold) orelse continue;
+            if (text_mod.isRegionalIndicator(cp)) {
+                self.pushGlyph(g, x + shape.advance * 0.5, baseline, col);
+            } else if (!g.missing) {
+                // A font draws an accent left of the pen, which stands after the letter. A mark from
+                // a system font comes centered in a cell of its own.
+                self.pushGlyph(g, if (g.advance < 1.0) x + shape.advance else x, baseline, col);
+            }
+        }
+    }
+
+    /// Adds a filled rectangle to the glyph batch: it samples the white corner of the atlas.
+    fn pushSolid(self: *Renderer, r: Rect, col: config.RGBA) void {
+        const uv = 1.0 / @as(f32, @floatFromInt(self.atlas.size));
+        self.pushGlyphQuad(r.x, r.y, r.w, r.h, uv, uv, uv, uv, col);
+    }
+
+    fn pushUnderline(
+        self: *Renderer,
+        kind: @FieldType(@FieldType(ghostty_vt.Style, "flags"), "underline"),
+        x: f32,
+        baseline: f32,
+        cell_bottom: f32,
+        cells: u8,
+        m: LayoutMetrics,
+        col: config.RGBA,
+    ) void {
+        const line = @max(1.0, @round(m.dpi_scale));
+        const y = @round(@min(baseline + 2.0 * m.dpi_scale, cell_bottom - line));
+        const w = m.cell_w * @as(f32, @floatFromInt(cells));
+        const sprite: font_mod.SpriteKind = switch (kind) {
+            .none => return,
+            .single => return self.pushSolid(.{ .x = x, .y = y, .w = w, .h = line }, col),
+            .double => {
+                const top = @min(y, @round(cell_bottom - line * 3.0));
+                self.pushSolid(.{ .x = x, .y = top, .w = w, .h = line }, col);
+                self.pushSolid(.{ .x = x, .y = top + line * 2.0, .w = w, .h = line }, col);
+                return;
+            },
+            .curly => .curly,
+            .dotted => .dotted,
+            .dashed => .dashed,
+        };
+        // The wave takes what is left of the cell, as long as it still looks like a line.
+        const h = if (sprite == .curly) @round(std.math.clamp(cell_bottom - baseline - line, line * 3.0, line * 4.0)) else line;
+        const top = if (sprite == .curly) @round(@min(baseline + line, cell_bottom - h)) else y;
+        for (0..cells) |i| {
+            const g = self.atlas.getSprite(sprite, @intFromFloat(@round(m.cell_w)), @intFromFloat(h), @intFromFloat(line)) orelse return;
+            self.pushGlyphQuad(@round(x + m.cell_w * @as(f32, @floatFromInt(i))), top, g.w, g.h, g.tu0, g.tv0, g.tu1, g.tv1, col);
+        }
+    }
+
     fn flushGlyphBatch(self: *Renderer) void {
         if (self.glyph_indices.items.len == 0) return;
         _ = sdl.SDL_RenderGeometry(
@@ -2792,32 +2918,23 @@ pub const Renderer = struct {
         const limit = x + max_w + 0.5;
         var i: usize = 0;
         while (i < text.len) {
-            const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
-            const end = @min(i + len, text.len);
-            const cp = std.unicode.utf8Decode(text[i..end]) catch '?';
-            const g = self.atlas.getGlyph(cp, px_size, bold) orelse {
-                i = end;
-                continue;
-            };
+            const cluster = text_mod.nextCluster(text, i);
+            const shape = self.atlas.shape(cluster.codepoints(), px_size, bold, cluster.cells);
 
-            if (needs_ellipsis and end < text.len and pen_x + g.advance + ellipsis_w > limit) {
+            if (needs_ellipsis and cluster.end < text.len and pen_x + shape.advance + ellipsis_w > limit) {
                 for ("...") |dot| {
                     if (self.atlas.getGlyph(dot, px_size, bold)) |dg| {
-                        if (dg.has_pixels) {
-                            self.pushGlyphQuad(@round(pen_x + dg.bearing_x), @round(baseline - dg.bearing_y), dg.w, dg.h, dg.tu0, dg.tv0, dg.tu1, dg.tv1, col);
-                        }
+                        self.pushGlyph(dg, pen_x, baseline, col);
                         pen_x += dg.advance;
                     }
                 }
                 break;
             }
-            if (pen_x + g.advance > limit) break;
+            if (pen_x + shape.advance > limit) break;
 
-            if (g.has_pixels) {
-                self.pushGlyphQuad(@round(pen_x + g.bearing_x), @round(baseline - g.bearing_y), g.w, g.h, g.tu0, g.tv0, g.tu1, g.tv1, col);
-            }
-            pen_x += g.advance;
-            i = end;
+            self.pushShape(shape, pen_x, baseline, px_size, bold, col);
+            pen_x += shape.advance;
+            i = cluster.end;
         }
         self.flushGlyphBatch();
     }
@@ -2831,7 +2948,9 @@ pub const Renderer = struct {
         px_size: u16,
         col: config.RGBA,
     ) void {
-        if (self.atlas.measureTextWidth(path, px_size, false) <= max_w) {
+        // What is left of the path from `start` on
+        var rest_w = self.atlas.measureTextWidth(path, px_size, false);
+        if (rest_w <= max_w) {
             self.drawTextTruncated(path, x, y, max_w, px_size, false, col);
             return;
         }
@@ -2842,16 +2961,11 @@ pub const Renderer = struct {
             self.drawTextTruncated(path, x, y, max_w, px_size, false, col);
             return;
         }
-        var start: usize = path.len;
-        var acc_w: f32 = 0;
-        while (start > 0) {
-            var prev = start - 1;
-            while (prev > 0 and (path[prev] & 0xC0) == 0x80) prev -= 1;
-            const cp = std.unicode.utf8Decode(path[prev..start]) catch '?';
-            const cw = if (self.atlas.getGlyph(cp, px_size, false)) |g| g.advance else @as(f32, @floatFromInt(px_size)) * 0.6;
-            if (acc_w + cw > budget) break;
-            acc_w += cw;
-            start = prev;
+        var start: usize = 0;
+        while (start < path.len and rest_w > budget) {
+            const cluster = text_mod.nextCluster(path, start);
+            rest_w -= self.atlas.shape(cluster.codepoints(), px_size, false, cluster.cells).advance;
+            start = cluster.end;
         }
         var buf: [520]u8 = undefined;
         const formatted = std.fmt.bufPrint(&buf, "...{s}", .{path[start..]}) catch path;
@@ -2873,6 +2987,16 @@ pub const Renderer = struct {
         self.drawTextTruncated(text, tx, ty, r.w, px_size, bold, col);
     }
 };
+
+/// `v` between `lo` and `hi`. In a window too small for both, `lo` wins; std.math.clamp would stop
+/// the program.
+fn clampInside(v: f32, lo: f32, hi: f32) f32 {
+    return @max(lo, @min(v, hi));
+}
+
+fn sameColor(a: config.RGBA, b: config.RGBA) bool {
+    return a.r == b.r and a.g == b.g and a.b == b.b;
+}
 
 fn rgbToRgba(rgb: ghostty_vt.color.RGB) config.RGBA {
     return .{ .r = rgb.r, .g = rgb.g, .b = rgb.b, .a = 255 };
