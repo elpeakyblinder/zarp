@@ -149,9 +149,14 @@ const MouseTrackState = struct {
     last_autoscroll_ms: i64 = 0,
     dragging_divider: ?usize = null,
     dragging_scrollbar: bool = false,
+    dragging_sidebar_edge: bool = false,
+    /// Distance from the edge of the sidebar to the pointer when the drag began.
+    sidebar_grab_dx: f32 = 0,
     cursor_default: ?*sdl.SDL_Cursor = null,
     cursor_pointer: ?*sdl.SDL_Cursor = null,
+    cursor_resize: ?*sdl.SDL_Cursor = null,
     cursor_is_pointer: bool = false,
+    cursor_is_resize: bool = false,
     /// Wheel travel not yet turned into a whole step: in the terminal, and in lists and zoom.
     wheel_term: f32 = 0,
     wheel_list: f32 = 0,
@@ -487,10 +492,12 @@ pub fn main(init: std.process.Init) !void {
     var mouse_track: MouseTrackState = .{
         .cursor_default = sdl.SDL_CreateSystemCursor(sdl.SDL_SYSTEM_CURSOR_DEFAULT),
         .cursor_pointer = sdl.SDL_CreateSystemCursor(sdl.SDL_SYSTEM_CURSOR_POINTER),
+        .cursor_resize = sdl.SDL_CreateSystemCursor(sdl.SDL_SYSTEM_CURSOR_EW_RESIZE),
     };
     defer {
         if (mouse_track.cursor_default) |c| sdl.SDL_DestroyCursor(c);
         if (mouse_track.cursor_pointer) |c| sdl.SDL_DestroyCursor(c);
+        if (mouse_track.cursor_resize) |c| sdl.SDL_DestroyCursor(c);
     }
     var last_click_ms: i64 = 0;
     var last_click_tab_id: u64 = 0;
@@ -1479,7 +1486,14 @@ fn handleEvent(
 
             // 0. Live Sidebar Scrollbar Drag
             if (mouse_track.dragging_scrollbar) {
-                updateSidebarScrollFromMouse(ws, rend, mouse_y.*, dpi_scale.*);
+                updateSidebarScrollFromMouse(ws, rend, mouse_y.*, dpi_scale.* * ws.cfg.sidebar_zoom);
+                return true;
+            }
+
+            // 0b. Live Sidebar Width Drag
+            if (mouse_track.dragging_sidebar_edge) {
+                const m = rend.layout;
+                ws.cfg.sidebar_width = config.clampSidebarWidth((mouse_x.* - mouse_track.sidebar_grab_dx) / m.dpi_scale, m.fb_w / m.dpi_scale);
                 return true;
             }
 
@@ -1551,6 +1565,7 @@ fn handleEvent(
 
             // 4. Ctrl+Hover (Cmd+Hover on macOS) URL highlight + pointer cursor
             _ = updateHoveredLink(ws, rend, mouse_x.*, mouse_y.*, mouse_track);
+            updateResizeCursor(rend, mouse_x.*, mouse_y.*, mouse_track);
 
             // 5. VT Mouse Hover / Drag forwarding (required for Claude Code fullscreen & image-preview!)
             if ((mouse_track.held_btn != null or rend.layout.term_rect.contains(mouse_x.*, mouse_y.*)) and ws.color_picker_target == .none) {
@@ -1735,7 +1750,20 @@ fn handleEvent(
                     .sidebar_scrollbar => {
                         if (btn == sdl.SDL_BUTTON_LEFT) {
                             mouse_track.dragging_scrollbar = true;
-                            updateSidebarScrollFromMouse(ws, rend, mouse_y.*, dpi_scale.*);
+                            updateSidebarScrollFromMouse(ws, rend, mouse_y.*, dpi_scale.* * ws.cfg.sidebar_zoom);
+                        }
+                        return true;
+                    },
+                    .sidebar_edge => {
+                        if (btn == sdl.SDL_BUTTON_LEFT) {
+                            if (ev.button.clicks == 2) {
+                                ws.cfg.sidebar_width = config.default_sidebar_width;
+                                ws.cfg.sidebar_zoom = 1.0;
+                                ws.state_dirty = true;
+                            } else {
+                                mouse_track.dragging_sidebar_edge = true;
+                                mouse_track.sidebar_grab_dx = mouse_x.* - rend.layout.sidebar_rect.w;
+                            }
                         }
                         return true;
                     },
@@ -1994,6 +2022,12 @@ fn handleEvent(
                     return true;
                 }
 
+                if (mouse_track.dragging_sidebar_edge) {
+                    mouse_track.dragging_sidebar_edge = false;
+                    ws.saveStateAtomic();
+                    return true;
+                }
+
                 if (mouse_track.dragging_divider != null) {
                     mouse_track.dragging_divider = null;
                     ws.saveStateAtomic();
@@ -2084,6 +2118,12 @@ fn handleEvent(
                 const zoom_steps = image_preview.wheelSteps(&mouse_track.wheel_list, dy, 1.0);
                 if (zoom_steps == 0) return true;
                 const step: f32 = if (zoom_steps > 0) 1.0 else -1.0;
+                // Over the sidebar it changes the size of the sidebar only.
+                if (ws.cfg.sidebar_visible and rend.layout.sidebar_rect.contains(mouse_x.*, mouse_y.*)) {
+                    ws.cfg.sidebar_zoom = config.clampSidebarZoom(ws.cfg.sidebar_zoom + step * 0.1);
+                    ws.state_dirty = true;
+                    return true;
+                }
                 const next_sz = std.math.clamp(ws.cfg.term_font_size + step, 10.0, 28.0);
                 if (next_sz != ws.cfg.term_font_size) {
                     ws.cfg.term_font_size = next_sz;
@@ -2442,6 +2482,20 @@ fn updateHoveredLink(
         mouse_track.cursor_is_pointer = false;
     }
     return had_link;
+}
+
+/// Shows the resize pointer over the edge of the sidebar.
+fn updateResizeCursor(rend: *const renderer_mod.Renderer, mx: f32, my: f32, mouse_track: *MouseTrackState) void {
+    const on_edge = if (rend.hitTest(mx, my)) |hit| hit.kind == .sidebar_edge else false;
+    if (on_edge == mouse_track.cursor_is_resize) return;
+    mouse_track.cursor_is_resize = on_edge;
+    const next = if (on_edge)
+        mouse_track.cursor_resize
+    else if (mouse_track.cursor_is_pointer)
+        mouse_track.cursor_pointer
+    else
+        mouse_track.cursor_default;
+    if (next) |c| _ = sdl.SDL_SetCursor(c);
 }
 
 /// Writes text that the user did not type (suggestion, saved command, clipboard, file name)

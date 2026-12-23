@@ -102,6 +102,8 @@ zig build -Doptimize=ReleaseSafe
 | Prefix / per-project history | `↑` / `↓` at prompt (`Tab` menu) | `↑` / `↓` at prompt |
 | Search tabs | `Ctrl + Shift + F` / `Ctrl + K` | `Cmd + K` |
 | Toggle sidebar | `Ctrl + Shift + B` | `Cmd + B` |
+| Sidebar width | Drag its right edge (double-click resets width and size) | Same |
+| Sidebar text size | `Ctrl + Mouse Wheel` over the sidebar | `Cmd + Wheel` over the sidebar |
 | Next theme | `Ctrl + Shift + Y` or status bar chip | `Cmd + Y` or chip |
 | Rename tab | `F2` or double-click | `F2` or double-click |
 | Edit tab tag / label | `F3` or `#` on hover | `F3` or `#` |

@@ -54,6 +54,7 @@ pub const HitKind = enum {
     tab_close,
     color_swatch_pick,
     split_divider,
+    sidebar_edge,
     pane_close,
     sidebar_scrollbar,
     ac_item,
@@ -274,7 +275,7 @@ pub const Renderer = struct {
         }
 
         const sidebar_w: f32 = if (ws.cfg.sidebar_visible)
-            @min(@round(ws.cfg.sidebar_width * s), w * 0.40)
+            @min(@round(ws.cfg.sidebar_width * s), w * config.max_sidebar_share)
         else
             0.0;
         const status_h: f32 = @round(24.0 * s);
@@ -983,12 +984,20 @@ pub const Renderer = struct {
         mouse_y: f32,
         now_ms: i64,
     ) void {
-        const s = m.dpi_scale;
+        const s = m.dpi_scale * ws.cfg.sidebar_zoom;
         const sb = m.sidebar_rect;
         const pad = 8.0 * s;
 
         self.fillRect(sb, config.theme.sidebar_bg);
-        self.fillRect(.{ .x = sb.x + sb.w - 1, .y = sb.y, .w = 1, .h = sb.h }, config.theme.hairline);
+        // The edge resizes the sidebar. It is next to the scrollbar, and ends in the margin left of
+        // the terminal text.
+        const edge = Rect{ .x = sb.x + sb.w - 1.0 * m.dpi_scale, .y = sb.y, .w = 5.0 * m.dpi_scale, .h = sb.h };
+        if (edge.contains(mouse_x, mouse_y)) {
+            self.fillRect(.{ .x = sb.x + sb.w - 1, .y = sb.y, .w = @max(2.0, @round(2.0 * m.dpi_scale)), .h = sb.h }, config.theme.pane_focus_bar);
+        } else {
+            self.fillRect(.{ .x = sb.x + sb.w - 1, .y = sb.y, .w = 1, .h = sb.h }, config.theme.hairline);
+        }
+        self.pushHit(edge, .sidebar_edge, 0, 0);
 
         const ui_px: u16 = @intFromFloat(@round(ws.cfg.ui_font_size * s));
         const sm_px: u16 = @intFromFloat(@round((ws.cfg.ui_font_size - 1.5) * s));

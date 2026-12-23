@@ -456,8 +456,26 @@ pub fn restrictToOwner(path: []const u8, mode: c_uint) void {
 /// kilobytes. 1 MiB is the size Windows gives a thread by default.
 pub const worker_stack_size = 1024 * 1024;
 
+pub const default_sidebar_width: f32 = 248.0;
+pub const min_sidebar_width: f32 = 160.0;
+/// The sidebar takes at most this part of the window.
+pub const max_sidebar_share: f32 = 0.40;
+
+/// A width that the sidebar can have in a window of `window_w`, both before the display scale.
+pub fn clampSidebarWidth(width: f32, window_w: f32) f32 {
+    return @max(min_sidebar_width, @min(width, window_w * max_sidebar_share));
+}
+
+/// The nearest step of a tenth, so ten steps up and ten down give the same size.
+pub fn clampSidebarZoom(zoom: f32) f32 {
+    return @round(std.math.clamp(zoom, 0.7, 1.5) * 10.0) / 10.0;
+}
+
 pub const AppConfig = struct {
-    sidebar_width: f32 = 248.0,
+    /// Before the display scale. The user drags the right edge of the sidebar to change it.
+    sidebar_width: f32 = default_sidebar_width,
+    /// Size of the text and rows of the sidebar. The terminal has its own font size.
+    sidebar_zoom: f32 = 1.0,
     sidebar_visible: bool = true,
     term_font_size: f32 = 14.0,
     ui_font_size: f32 = 12.5,

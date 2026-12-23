@@ -742,6 +742,22 @@ test "themes cycle in order and an unknown or missing name gives Obsidian" {
     try std.testing.expectEqual(config.ThemeId.obsidian, config.ThemeId.fromString(""));
 }
 
+test "the sidebar keeps a usable width and its size steps come back to where they began" {
+    try std.testing.expectEqual(@as(f32, 300), config.clampSidebarWidth(300, 1500));
+    try std.testing.expectEqual(@as(f32, 600), config.clampSidebarWidth(900, 1500));
+    try std.testing.expectEqual(config.min_sidebar_width, config.clampSidebarWidth(-20, 1500));
+    // A window too narrow for both limits: the lower one wins, and the layout still caps it.
+    try std.testing.expectEqual(config.min_sidebar_width, config.clampSidebarWidth(300, 200));
+
+    var zoom: f32 = 1.0;
+    for (0..3) |_| zoom = config.clampSidebarZoom(zoom - 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.7), zoom, 0.001);
+    zoom = config.clampSidebarZoom(zoom - 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.7), zoom, 0.001);
+    for (0..3) |_| zoom = config.clampSidebarZoom(zoom + 0.1);
+    try std.testing.expectEqual(@as(f32, 1.0), zoom);
+}
+
 test "a theme switch changes the surfaces and the color of groups without their own" {
     defer config.setTheme(.obsidian);
     config.setTheme(.terracotta);

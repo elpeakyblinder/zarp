@@ -1401,6 +1401,8 @@ pub const Workspace = struct {
     const SavedWorkspace = struct {
         version: u32 = 1,
         sidebar_visible: bool = true,
+        sidebar_width: f32 = config.default_sidebar_width,
+        sidebar_zoom: f32 = 1.0,
         term_font_size: f32 = 14.0,
         theme: []const u8 = "",
         active_tab_index: usize = 0,
@@ -1429,8 +1431,8 @@ pub const Workspace = struct {
 
         const header = std.fmt.allocPrint(
             self.gpa,
-            "{{\n  \"version\": 2,\n  \"sidebar_visible\": {s},\n  \"term_font_size\": {d:.1},\n  \"theme\": \"{s}\",\n  \"active_tab_index\": {d},\n  \"groups\": [\n",
-            .{ if (self.cfg.sidebar_visible) "true" else "false", self.cfg.term_font_size, @tagName(config.theme_id), active_idx },
+            "{{\n  \"version\": 2,\n  \"sidebar_visible\": {s},\n  \"sidebar_width\": {d:.1},\n  \"sidebar_zoom\": {d:.1},\n  \"term_font_size\": {d:.1},\n  \"theme\": \"{s}\",\n  \"active_tab_index\": {d},\n  \"groups\": [\n",
+            .{ if (self.cfg.sidebar_visible) "true" else "false", self.cfg.sidebar_width, self.cfg.sidebar_zoom, self.cfg.term_font_size, @tagName(config.theme_id), active_idx },
         ) catch return;
         defer self.gpa.free(header);
         out.appendSlice(self.gpa, header) catch return;
@@ -1569,6 +1571,9 @@ pub const Workspace = struct {
             defer parsed.deinit();
             const sv = parsed.value;
             self.cfg.sidebar_visible = sv.sidebar_visible;
+            // The window can be smaller now than at the save: the layout limits the width again.
+            self.cfg.sidebar_width = std.math.clamp(sv.sidebar_width, config.min_sidebar_width, 4096.0);
+            self.cfg.sidebar_zoom = config.clampSidebarZoom(sv.sidebar_zoom);
             self.cfg.term_font_size = std.math.clamp(sv.term_font_size, 10.0, 28.0);
             // Before any session exists: each new terminal takes the theme's colors.
             config.setTheme(.fromString(sv.theme));
