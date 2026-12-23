@@ -2,6 +2,11 @@
 
 All notable changes to **Zarp** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **The sidebar can be resized.** Drag its right edge to change the width, and use `Ctrl` + mouse wheel (`Cmd` on macOS) over it to change the size of its text and rows. A double click on the edge resets both. The sizes are saved with the tabs.
+
 ## [0.4.14] - 2026-12-22
 
 ### Added
