@@ -66,6 +66,9 @@ const TIOCSCTTY: c_ulong = if (builtin.os.tag == .macos) 0x20007461 else 0x540E;
 const TIOCSWINSZ: c_ulong = if (builtin.os.tag == .macos) 0x80087467 else 0x5414;
 /// Sends a signal to the program in front, as the terminal line does for Ctrl+C.
 const TIOCSIG: c_ulong = if (builtin.os.tag == .macos) 0x2000745F else 0x40045436;
+/// On macOS the terminal side of a pty tells with it what the program did not read yet. On Linux
+/// it tells what the program wrote.
+const FIONREAD: c_ulong = 0x4004667F;
 const X_OK: c_int = 1;
 const F_SETFD: c_int = 2;
 const FD_CLOEXEC: c_int = 1;
@@ -364,6 +367,17 @@ pub const PosixPty = struct {
             break :blk self.flushLocked() and !waited;
         };
         if (waits) self.wakeReader();
+    }
+
+    /// Whether the program left something unread. Null where the system does not tell.
+    pub fn hasUnread(self: *PosixPty) ?bool {
+        if (builtin.os.tag != .macos or self.closed.load(.acquire)) return null;
+        self.queue_lock.lockUncancelable(self.io);
+        defer self.queue_lock.unlock(self.io);
+        if (!self.queue.isEmpty()) return true;
+        var unread: c_int = 0;
+        if (c.ioctl(self.master_fd, FIONREAD, &unread) != 0) return null;
+        return unread > 0;
     }
 
     fn flushQueue(self: *PosixPty) bool {

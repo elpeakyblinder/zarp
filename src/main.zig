@@ -12,6 +12,7 @@ const renderer_mod = @import("renderer.zig");
 const notify_mod = @import("notify.zig");
 const sanitize = @import("sanitize.zig");
 const image_preview = @import("image_preview.zig");
+const mouse = @import("mouse.zig");
 const updater = @import("updater.zig");
 const zarp_build = @import("zarp_build");
 
@@ -133,14 +134,15 @@ var g_cmd_w_ms: i64 = -1000;
 var g_drop_key_text = false;
 
 const MouseTrackState = struct {
-    last_col: i32 = -1,
-    last_row: i32 = -1,
+    /// The place last sent to a program, and its pane.
+    last: mouse.Pos = .{},
     last_pane_idx: usize = 0,
     held_btn: ?u8 = null,
     /// The pane that got the press. Its program gets the rest of the drag and the release,
     /// also when another tab shows by then.
     held_session_id: u64 = 0,
-    /// The pointer moved since the button went down in a program that reads the mouse.
+    /// The pointer went to another cell since the button went down in a program that reads the
+    /// mouse.
     drag_started: bool = false,
     /// This drag made Claude Code stop following new output (see `holdViewForDrag`).
     view_held: bool = false,
@@ -480,6 +482,7 @@ pub fn main(init: std.process.Init) !void {
     var mouse_y: f32 = -1;
     var dragging_selection = false;
     var sel_repair_pending = false;
+    var mouse_waits = false;
     var status_anim = false;
     var was_hidden = false;
     var idle_ticks: u32 = 0;
@@ -502,7 +505,7 @@ pub fn main(init: std.process.Init) !void {
 
         const wait_ms: i32 = if (needs_redraw)
             0
-        else if (sel_repair_pending or (dragging_selection and mouse_track.sel_autoscroll != .none))
+        else if (sel_repair_pending or mouse_waits or (dragging_selection and mouse_track.sel_autoscroll != .none))
             16
         else if (ws.hovered_tab_id != 0 or ws.dragging_tab_id != 0 or ws.dragging_group_id != 0)
             32
@@ -540,8 +543,10 @@ pub fn main(init: std.process.Init) !void {
         if (!running) break;
 
         // Flush any pending OSC 52 / Kitty clipboard writes emitted by TUIs (e.g. Claude Code)
-        // Also finish selection repairs that wait for a TUI redraw to end.
+        // Also finish selection repairs that wait for a TUI redraw to end, and send the mouse
+        // events that wait for the end of a scroll.
         sel_repair_pending = false;
+        mouse_waits = false;
         for (ws.tabs.items) |tab| {
             for (tab.panes.items) |p| {
                 if (p.takePendingClipboard()) |clip_txt| {
@@ -554,6 +559,7 @@ pub fn main(init: std.process.Init) !void {
                     }
                 }
                 if (p.tickSelectionRepair()) sel_repair_pending = true;
+                if (p.tickMouse()) mouse_waits = true;
                 p.tickDraftRestore();
             }
         }
@@ -1570,17 +1576,15 @@ fn handleEvent(
                                 const want_motion = m_modes.any_event or (m_modes.button_event and mouse_track.held_btn != null);
                                 if (want_motion and !over_image) {
                                     const cell = pixelToCell(rend.layout.panes[pidx], rend.layout, mouse_x.*, mouse_y.*);
-                                    if (cell.col != mouse_track.last_col or cell.row != mouse_track.last_row or pidx != mouse_track.last_pane_idx) {
-                                        mouse_track.last_col = cell.col;
-                                        mouse_track.last_row = cell.row;
+                                    if (cell.movedFrom(mouse_track.last, m_modes.format) or pidx != mouse_track.last_pane_idx) {
+                                        const same_cell = cell.sameCell(mouse_track.last);
+                                        mouse_track.last = cell;
                                         mouse_track.last_pane_idx = pidx;
                                         const btn_code: u8 = mouse_track.held_btn orelse 3;
-                                        var seq_buf: [32]u8 = undefined;
-                                        const seq = key_encoder.encodeMouse(.motion, btn_code, cell.col, cell.row, mod, m_modes.sgr, &seq_buf);
-                                        if (seq.len > 0) sess.pty.writeEvent(seq);
-                                        if (btn_code == 0 and !mouse_track.drag_started) {
+                                        sess.sendMouse(key_encoder.mouseEvent(.motion, btn_code, cell, mod));
+                                        if (btn_code == 0 and !same_cell and !mouse_track.drag_started) {
                                             mouse_track.drag_started = true;
-                                            holdViewForDrag(sess, mouse_track, m_modes);
+                                            holdViewForDrag(sess, mouse_track);
                                         }
                                     }
                                 }
@@ -1925,17 +1929,14 @@ fn handleEvent(
                                 active.clearSelection();
                                 const btn_code = buttonCode(btn);
                                 const cell = pixelToCell(rend.layout.panes[pidx], rend.layout, mouse_x.*, mouse_y.*);
-                                mouse_track.last_col = cell.col;
-                                mouse_track.last_row = cell.row;
+                                mouse_track.last = cell;
                                 mouse_track.last_pane_idx = pidx;
                                 mouse_track.held_btn = btn_code;
                                 mouse_track.held_session_id = active.id;
                                 mouse_track.drag_started = false;
                                 mouse_track.view_held = false;
                                 _ = sdl.SDL_CaptureMouse(true);
-                                var seq_buf: [32]u8 = undefined;
-                                const seq = key_encoder.encodeMouse(.press, btn_code, cell.col, cell.row, mod, m_modes.sgr, &seq_buf);
-                                if (seq.len > 0) active.pty.write(seq) catch {};
+                                active.sendMouse(key_encoder.mouseEvent(.press, btn_code, cell, mod));
                                 return true;
                             }
                         }
@@ -2051,19 +2052,14 @@ fn handleEvent(
                     const m_modes = queryMouseModes(sess, io);
                     if (m_modes.enabled and !m_modes.x10_only) {
                         const mod = sdl.SDL_GetModState();
-                        var col = mouse_track.last_col;
-                        var row = mouse_track.last_row;
+                        var cell = mouse_track.last;
                         if (shown_pidx) |pidx| {
                             if (pidx < rend.layout.pane_count) {
-                                const cell = pixelToCell(rend.layout.panes[pidx], rend.layout, mouse_x.*, mouse_y.*);
-                                col = cell.col;
-                                row = cell.row;
+                                cell = pixelToCell(rend.layout.panes[pidx], rend.layout, mouse_x.*, mouse_y.*);
                             }
                         }
-                        var seq_buf: [32]u8 = undefined;
-                        const seq = key_encoder.encodeMouse(.release, held, col, row, mod, m_modes.sgr, &seq_buf);
-                        if (seq.len > 0) sess.pty.write(seq) catch {};
-                        if (mouse_track.view_held) sendWheelNotch(sess, mouse_track, m_modes, .wheel_down);
+                        sess.sendMouse(key_encoder.mouseEvent(.release, held, cell, mod));
+                        if (mouse_track.view_held) sendWheelNotch(sess, mouse_track, .wheel_down);
                     }
                 }
             }
@@ -2162,10 +2158,7 @@ fn handleEvent(
                             if (notches == 0) return true;
                             const cell = pixelToCell(rend.layout.panes[pidx], rend.layout, mouse_x.*, mouse_y.*);
                             const kind: key_encoder.MouseEventKind = if (notches > 0) .wheel_up else .wheel_down;
-                            var seq_buf: [32]u8 = undefined;
-                            const seq = key_encoder.encodeMouse(kind, 0, cell.col, cell.row, mod, m_modes.sgr, &seq_buf);
-                            var sent: u32 = 0;
-                            while (seq.len > 0 and sent < @min(@abs(notches), 8)) : (sent += 1) sess.pty.writeEvent(seq);
+                            sess.sendWheel(key_encoder.mouseEvent(kind, 0, cell, mod), @min(@abs(notches), 8));
                             return true;
                         }
                         // Three lines a notch of travel.
@@ -2216,7 +2209,7 @@ const MouseModes = struct {
     x10_only: bool = false,
     button_event: bool = false,
     any_event: bool = false,
-    sgr: bool = false,
+    format: mouse.Format = .x10,
     /// The wheel sends arrow keys: alternate screen with mode 1007, on by default.
     wheel_keys: bool = false,
     app_cursor: bool = false,
@@ -2246,13 +2239,12 @@ fn queryMouseModes(sess: *session_mod.Session, io: std.Io) MouseModes {
     const normal = sess.terminal.modes.get(.mouse_event_normal);
     const btn = sess.terminal.modes.get(.mouse_event_button);
     const any = sess.terminal.modes.get(.mouse_event_any);
-    const sgr = sess.terminal.modes.get(.mouse_format_sgr);
     return .{
-        .enabled = x10 or normal or btn or any,
+        .enabled = mouse.isRead(&sess.terminal),
         .x10_only = x10 and !normal and !btn and !any,
         .button_event = btn,
         .any_event = any,
-        .sgr = sgr,
+        .format = mouse.format(&sess.terminal),
         .wheel_keys = sess.terminal.screens.active_key == .alternate and sess.terminal.modes.get(.mouse_alternate_scroll),
         .app_cursor = sess.terminal.modes.get(.cursor_keys),
     };
@@ -2261,16 +2253,14 @@ fn queryMouseModes(sess: *session_mod.Session, io: std.Io) MouseModes {
 /// While Claude Code works, its fullscreen view follows new output: the text moves up under a
 /// drag, and the selection grows to the top of the screen. One notch up makes the view stay, and
 /// the start of the selection stays on its text. The release sends the notch back.
-fn holdViewForDrag(sess: *session_mod.Session, mouse_track: *MouseTrackState, m_modes: MouseModes) void {
+fn holdViewForDrag(sess: *session_mod.Session, mouse_track: *MouseTrackState) void {
     if (!sess.claudeIsWorking()) return;
     mouse_track.view_held = true;
-    sendWheelNotch(sess, mouse_track, m_modes, .wheel_up);
+    sendWheelNotch(sess, mouse_track, .wheel_up);
 }
 
-fn sendWheelNotch(sess: *session_mod.Session, mouse_track: *const MouseTrackState, m_modes: MouseModes, kind: key_encoder.MouseEventKind) void {
-    var seq_buf: [32]u8 = undefined;
-    const seq = key_encoder.encodeMouse(kind, 0, mouse_track.last_col, mouse_track.last_row, 0, m_modes.sgr, &seq_buf);
-    if (seq.len > 0) sess.pty.write(seq) catch {};
+fn sendWheelNotch(sess: *session_mod.Session, mouse_track: *const MouseTrackState, kind: key_encoder.MouseEventKind) void {
+    sess.sendMouse(key_encoder.mouseEvent(kind, 0, mouse_track.last, 0));
 }
 
 fn pasteClipboard(ws: *workspace_mod.Workspace, io: std.Io) void {
@@ -2353,13 +2343,8 @@ fn startEdit(ws: *workspace_mod.Workspace, tab: *workspace_mod.Tab, mode: worksp
     ws.color_picker_target = .none;
 }
 
-fn pixelToCell(pl: renderer_mod.PaneLayout, m: renderer_mod.LayoutMetrics, px: f32, py: f32) struct { col: i32, row: i32 } {
-    const c_raw: i32 = @intFromFloat(@floor((px - pl.grid_rect.x) / m.cell_w));
-    const r_raw: i32 = @intFromFloat(@floor((py - pl.grid_rect.y) / m.cell_h));
-    return .{
-        .col = std.math.clamp(c_raw, 0, @as(i32, pl.cols) - 1),
-        .row = std.math.clamp(r_raw, 0, @as(i32, pl.rows) - 1),
-    };
+fn pixelToCell(pl: renderer_mod.PaneLayout, m: renderer_mod.LayoutMetrics, px: f32, py: f32) mouse.Pos {
+    return .at(px - pl.grid_rect.x, py - pl.grid_rect.y, m.cell_w, m.cell_h, pl.cols, pl.rows);
 }
 
 fn selectionGridPos(

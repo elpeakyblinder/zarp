@@ -506,6 +506,11 @@ pub const WindowsPty = struct {
         self.wakeWriter();
     }
 
+    /// Whether the program left something unread. The pseudoconsole does not tell.
+    pub fn hasUnread(_: *WindowsPty) ?bool {
+        return null;
+    }
+
     fn wakeWriter(self: *WindowsPty) void {
         if (self.queue_event) |e| _ = SetEvent(e);
         if (self.writer != null) return;

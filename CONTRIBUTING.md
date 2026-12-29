@@ -54,7 +54,9 @@ zig build -Doptimize=ReleaseSafe
 | `src/history.zig` | Persistent per-project & global command history (`history.tsv`) + frecency ranking |
 | `src/pty.zig` | Cross-platform PTY facade (`src/pty_windows.zig` ConPTY, `src/pty_posix.zig` POSIX `openpty`) |
 | `src/pty_queue.zig` | Input that waits for a busy program, in order and in whole units |
-| `src/key_encoder.zig` | VT and kitty key encoding, fast editing chords, SGR 1006 / X10 mouse event encoding |
+| `src/key_encoder.zig` | VT and kitty key encoding, fast editing chords, SGR 1006 / 1016 / X10 mouse event encoding |
+| `src/mouse.zig` | Place of the pointer for a program that reads the mouse, in cells or in pixels |
+| `src/mouse_gate.zig` | Holds a press back while the view of Claude Code scrolls, so a selection starts on its text |
 | `src/font_atlas.zig` | FreeType + SDL3 `2048x2048` RGBA32 shelf-packed glyph atlas with Nerd Font fallback |
 | `src/color_emoji.zig` | Color emoji on macOS (CoreText) |
 | `src/text.zig` | UTF-8 decoding, character clusters and emoji rules |
