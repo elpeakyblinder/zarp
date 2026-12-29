@@ -2,6 +2,12 @@
 
 All notable changes to **Zarp** are documented in this file.
 
+## [0.4.15] - 2026-12-28
+
+### Fixed
+- **Selecting text in Claude Code near an `[Image #N]` no longer copies everything from the top of the view.** The `image-preview` plugin makes Claude Code ask for the pointer in pixels there (mode 1016). Zarp said that it could do that and still sent rows and columns, so every press landed at the top left. It now sends pixels.
+- **A selection that starts right after a scroll no longer takes in all the text that went by.** Claude Code draws a scroll over several frames, and a press in the middle went away with its text. Zarp now holds the press until the view stands still: usually for less than a fifth of a second, and never for more than three seconds after the last step of the wheel. On Windows and Linux it waits 0.4 seconds after the last movement.
+
 ## [0.4.14] - 2026-12-22
 
 ### Added
