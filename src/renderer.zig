@@ -2273,6 +2273,20 @@ pub const Renderer = struct {
             cx += bw + 10 * s;
         }
 
+        // A newer release: offer it, then show its download and its installation. It comes before the
+        // other chips, so a narrow window cuts those and not this one.
+        const update_max_w = bar.x + bar.w - 10 * s - cx;
+        if (self.update_label_len > 0 and update_max_w > 40 * s) {
+            const us = self.update_label_buf[0..self.update_label_len];
+            const uw = @min(update_max_w, self.atlas.measureTextWidth(us, xs_px, true) + 12 * s);
+            const ur = Rect{ .x = cx, .y = bar.y + 4 * s, .w = uw, .h = bar.h - 8 * s };
+            const u_hov = self.update_clickable and ur.contains(mouse_x, mouse_y);
+            self.drawRoundedRect(ur, 2 * s, if (u_hov) config.theme.status_done_fg else config.theme.status_done_bg);
+            self.drawTextTruncated(us, ur.x + 6 * s, ty, uw - 10 * s, xs_px, true, if (u_hov) config.theme.app_bg else config.theme.status_done_fg);
+            if (self.update_clickable) self.pushHit(ur, .status_update_btn, 0, 0);
+            cx += uw + 10 * s;
+        }
+
         // Python .venv indicator & 1-click activator chip
         const venv_info = &ws.commands.cached_venv;
         const venv_dir_matches = ws.commands.cached_dir_len > 0 and git_info.pathsEqual(ws.commands.cached_dir[0..ws.commands.cached_dir_len], cwd_buf[0..cwd_len]);
@@ -2311,18 +2325,6 @@ pub const Renderer = struct {
             self.drawTextTruncated(rs, rr.x + 6 * s, ty, rw - 10 * s, xs_px, true, if (r_hov) config.theme.app_bg else config.theme.text_primary);
             self.pushHit(rr, .status_relaunch_btn, 0, 0);
             cx += rw + 10 * s;
-        }
-
-        // A newer release: offer it, then show its download and where it landed.
-        if (self.update_label_len > 0) {
-            const us = self.update_label_buf[0..self.update_label_len];
-            const uw = self.atlas.measureTextWidth(us, xs_px, true) + 12 * s;
-            const ur = Rect{ .x = cx, .y = bar.y + 4 * s, .w = uw, .h = bar.h - 8 * s };
-            const u_hov = self.update_clickable and ur.contains(mouse_x, mouse_y);
-            self.drawRoundedRect(ur, 2 * s, if (u_hov) config.theme.status_done_fg else config.theme.status_done_bg);
-            self.drawTextCentered(us, ur, xs_px, true, if (u_hov) config.theme.app_bg else config.theme.status_done_fg);
-            if (self.update_clickable) self.pushHit(ur, .status_update_btn, 0, 0);
-            cx += uw + 10 * s;
         }
 
         // Exit status (subtle flat text, no pill clutter)

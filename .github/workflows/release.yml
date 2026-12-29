@@ -183,10 +183,13 @@ jobs:
         working-directory: artifacts
         run: sha256sum * > SHA256SUMS.txt
 
+      # A draft: nobody sees it until scripts/publish-release.sh signs it on the computer of the
+      # maintainer. Zarp installs only a signed release, and the key is not on GitHub.
       - name: Create GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
+          draft: true
           generate_release_notes: true
           files: artifacts/*
 

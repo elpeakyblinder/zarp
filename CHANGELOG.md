@@ -7,6 +7,28 @@ All notable changes to **Zarp** are documented in this file.
 ### Added
 - **The sidebar can be resized.** Drag its right edge to change the width, and use `Ctrl` + mouse wheel (`Cmd` on macOS) over it to change the size of its text and rows. A double click on the edge resets both. The sizes are saved with the tabs.
 
+## [0.4.16] - 2026-12-28
+
+From this version on, Zarp installs its updates by itself. This one still has to be installed by hand.
+
+### Added
+- **Updates install from the status bar, on Windows and macOS.** `Update vX.Y.Z` downloads and checks the new version while you work. `Install vX.Y.Z and restart` puts it in place, closes Zarp and opens it again with your tabs in their folders. There is no package to unpack or to drag. Programs that run in the tabs end, so you choose when.
+- Zarp installs only a release that is signed with the key of the project, and that key is not on GitHub. When anything fails, the installed version stays. When Zarp may not write in the folder where it is installed, it leaves the checked package in Downloads.
+- `zarp --version` prints the version.
+
+### Changed
+- The notice of a new version appears while Zarp is open. Zarp asks GitHub at start and then every hour, not once a day.
+- The update button comes right after the branch in the status bar, so a narrow window no longer hides it.
+
+### Fixed
+- **A Zarp opened from PowerShell 7 no longer shows an error in its tabs.** They got the module folders of PowerShell 7, which Windows PowerShell cannot load: `Get-ExecutionPolicy` failed, and with the `Restricted` policy of Windows `npm` and `pnpm` stayed blocked. The same happened when the installer ran in PowerShell 7, because it opens Zarp.
+
+## [0.4.15] - 2026-12-28
+
+### Fixed
+- **Selecting text in Claude Code near an `[Image #N]` no longer copies everything from the top of the view.** The `image-preview` plugin makes Claude Code ask for the pointer in pixels there (mode 1016). Zarp said that it could do that and still sent rows and columns, so every press landed at the top left. It now sends pixels.
+- **A selection that starts right after a scroll no longer takes in all the text that went by.** Claude Code draws a scroll over several frames, and a press in the middle went away with its text. Zarp now holds the press until the view stands still: usually for less than a fifth of a second, and never for more than three seconds after the last step of the wheel. On Windows and Linux it waits 0.4 seconds after the last movement.
+
 ## [0.4.14] - 2026-12-22
 
 ### Added

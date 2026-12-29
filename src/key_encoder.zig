@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 const ghostty_vt = @import("ghostty-vt");
+const mouse = @import("mouse.zig");
 
 pub const sdl = @import("sdl");
 
@@ -246,45 +247,34 @@ pub const MouseEventKind = enum {
     wheel_down,
 };
 
-/// Encodes VT mouse events (SGR 1006 preferred, X10 fallback).
+/// A mouse event for a program that reads the mouse, with the modifier keys that are held.
 /// Enables hover previews (`1003` any-event motion), clicks, and scroll in fullscreen TUIs
 /// like Claude Code + `image-preview@better-claude`.
-pub fn encodeMouse(
+pub fn mouseEvent(
     kind: MouseEventKind,
     button_code: u8, // 0=left, 1=middle, 2=right, 3=none(motion)
-    col_zero_based: i32,
-    row_zero_based: i32,
+    pos: mouse.Pos,
     mod: sdl.SDL_Keymod,
-    sgr_mode: bool,
-    buf: *[32]u8,
-) []const u8 {
-    var cb: u8 = switch (kind) {
-        .press => button_code,
-        .release => if (sgr_mode) button_code else 3,
+) mouse.Event {
+    var code: u8 = switch (kind) {
+        .press, .release => button_code,
         .motion => button_code + 32,
         .wheel_up => 64,
         .wheel_down => 65,
     };
 
-    if ((mod & sdl.SDL_KMOD_SHIFT) != 0) cb |= 4;
-    if ((mod & sdl.SDL_KMOD_ALT) != 0) cb |= 8;
-    if ((mod & sdl.SDL_KMOD_CTRL) != 0) cb |= 16;
+    if ((mod & sdl.SDL_KMOD_SHIFT) != 0) code |= 4;
+    if ((mod & sdl.SDL_KMOD_ALT) != 0) code |= 8;
+    if ((mod & sdl.SDL_KMOD_CTRL) != 0) code |= 16;
 
-    const cx: u32 = @intCast(@max(@as(i32, 0), col_zero_based) + 1);
-    const cy: u32 = @intCast(@max(@as(i32, 0), row_zero_based) + 1);
-
-    if (sgr_mode) {
-        const suffix: u8 = if (kind == .release) 'm' else 'M';
-        return std.fmt.bufPrint(buf, "\x1b[<{d};{d};{d}{c}", .{ cb, cx, cy, suffix }) catch "";
-    }
-
-    // Legacy X10 encoding (clamped to 223)
-    if (cx > 223 or cy > 223) return "";
-    buf[0] = 0x1b;
-    buf[1] = '[';
-    buf[2] = 'M';
-    buf[3] = cb + 32;
-    buf[4] = @intCast(cx + 32);
-    buf[5] = @intCast(cy + 32);
-    return buf[0..6];
+    return .{
+        .kind = switch (kind) {
+            .press => .press,
+            .release => .release,
+            .motion => .motion,
+            .wheel_up, .wheel_down => .wheel,
+        },
+        .code = code,
+        .pos = pos,
+    };
 }

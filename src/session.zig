@@ -8,6 +8,8 @@ const url_detect = @import("url_detect.zig");
 const image_preview = @import("image_preview.zig");
 const sanitize = @import("sanitize.zig");
 const claude_prompt = @import("claude_prompt.zig");
+const mouse = @import("mouse.zig");
+const mouse_gate = @import("mouse_gate.zig");
 
 /// The longest command that history and "relaunch" keep. A longer one is not kept at all: a cut
 /// command can do something else than the one the user ran.
@@ -158,6 +160,9 @@ pub const Session = struct {
     // Last bytes of the previous PTY chunk: a clear sequence can be split across two reads.
     clear_tail: [3]u8 = undefined,
     clear_tail_len: usize = 0,
+
+    // Keeps a press back while the view of Claude Code scrolls
+    gate: mouse_gate.MouseGate = .{},
 
     // Secret shared with the shell integration only. The integration sends it with each
     // command, so a "command started" mark printed by any other program is not believed.
@@ -343,6 +348,10 @@ pub const Session = struct {
             self.mutex.lockUncancelable(self.io);
             self.feedOutput(chunk);
             self.last_output_ms = now;
+            if (self.gate.watches(now) and !self.terminal.modes.get(.synchronized_output)) {
+                var rows: [mouse_gate.max_rows]u64 = undefined;
+                self.gate.frame(self.rowTexts(&rows), now);
+            }
             // A chunk that ends one frame and starts the next leaves the old time in place, so a
             // program that draws without a pause still shows after `max_hold_ms`.
             if (!self.terminal.modes.get(.synchronized_output)) {
@@ -439,8 +448,86 @@ pub const Session = struct {
         self.sel_repair = null;
         self.terminal.screens.active.clearSelection();
         self.terminal.scrollViewport(.bottom);
+        self.flushMouse();
         self.mutex.unlock(self.io);
         self.pty.write(data) catch {};
+    }
+
+    /// Sends a mouse event to the program. A press right after a scroll in Claude Code waits a
+    /// moment, with what follows it: see `mouse_gate`.
+    pub fn sendMouse(self: *Session, ev: mouse.Event) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.gate.isFull()) self.flushMouse();
+        self.gate.add(ev, nowMs(self.io));
+        _ = self.sendDueMouse();
+    }
+
+    /// Sends steps of the wheel to the program.
+    pub fn sendWheel(self: *Session, ev: mouse.Event, steps: u32) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        // A press stops the scroll. Some wheels run on by themselves.
+        if (self.gate.dragWaits()) return;
+        self.flushMouse();
+        if (self.is_claude) {
+            var rows: [mouse_gate.max_rows]u64 = undefined;
+            self.gate.wheel(self.rowTexts(&rows), nowMs(self.io));
+        }
+        var buf: [32]u8 = undefined;
+        const seq = self.encodeMouse(ev, &buf);
+        for (0..steps) |_| self.pty.writeEvent(seq);
+    }
+
+    /// Sends the mouse events that waited long enough. Returns whether some still wait.
+    pub fn tickMouse(self: *Session) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.sendDueMouse();
+    }
+
+    fn sendDueMouse(self: *Session) bool {
+        const now = nowMs(self.io);
+        if (self.gate.held(now)) |press| {
+            // Only a program that wants to know each place of the pointer can be asked.
+            const unread = if (self.terminal.modes.get(.mouse_event_any)) self.pty.hasUnread() else null;
+            switch (self.gate.step(unread, now)) {
+                .wait => return true,
+                .ask => {
+                    var buf: [32]u8 = undefined;
+                    self.pty.writeEvent(self.encodeMouse(.{ .kind = .motion, .code = 35, .pos = press.pos }, &buf));
+                    return true;
+                },
+                .send => {},
+            }
+        }
+        self.flushMouse();
+        return false;
+    }
+
+    fn flushMouse(self: *Session) void {
+        while (self.gate.next(self.cell_h_px)) |ev| {
+            var buf: [32]u8 = undefined;
+            const seq = self.encodeMouse(ev, &buf);
+            // A busy program needs only the last motion. The rest must arrive.
+            if (ev.kind == .motion) self.pty.writeEvent(seq) else self.pty.write(seq) catch {};
+        }
+    }
+
+    /// The bytes of a mouse event. None when the program does not read the mouse: what waited can
+    /// come after the program ended, and the shell would get it as text.
+    fn encodeMouse(self: *Session, ev: mouse.Event, buf: *[32]u8) []const u8 {
+        if (!mouse.isRead(&self.terminal)) return "";
+        return ev.encode(mouse.format(&self.terminal), buf);
+    }
+
+    /// What the rows on screen say, for `gate`.
+    fn rowTexts(self: *Session, buf: *[mouse_gate.max_rows]u64) []const u64 {
+        const screen = self.terminal.screens.active;
+        const n = @min(self.rows, buf.len);
+        const top = ((screenBottomY(screen) orelse return buf[0..0]) + 1) -| self.rows;
+        for (buf[0..n], top..) |*text, y| text.* = rowHash(screen, @intCast(y)) orelse 0;
+        return buf[0..n];
     }
 
     /// True while Claude Code works on a turn, so its view follows new output.

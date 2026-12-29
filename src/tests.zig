@@ -7,11 +7,14 @@ const url_detect = @import("url_detect.zig");
 const sanitize = @import("sanitize.zig");
 const image_preview = @import("image_preview.zig");
 const updater = @import("updater.zig");
+const self_install = @import("self_install.zig");
 const project_commands = @import("project_commands.zig");
 const claude_prompt = @import("claude_prompt.zig");
 const session_mod = @import("session.zig");
 const project_path = @import("project_path.zig");
 const notify = @import("notify.zig");
+const mouse = @import("mouse.zig");
+const mouse_gate = @import("mouse_gate.zig");
 
 test "git_info normalizes OSC 7 file:// URIs" {
     var buf: [256]u8 = undefined;
@@ -659,6 +662,257 @@ test "a trackpad and a mouse scroll the same distance for the same travel" {
     try std.testing.expectEqual(@as(i32, -1), image_preview.wheelSteps(&accum, -1.0, 1.0));
 }
 
+test "a program gets the mouse in the format that it asked for last" {
+    const alloc = std.testing.allocator;
+    var term = try ghostty_vt.Terminal.init(std.testing.io, alloc, .{ .cols = 80, .rows = 24 });
+    defer term.deinit(alloc);
+    var stream = term.vtStream();
+    defer stream.deinit();
+    const Step = struct { sent: []const u8, want: mouse.Format };
+    for ([_]Step{
+        .{ .sent = "\x1b[?1000h", .want = .x10 },
+        .{ .sent = "\x1b[?1002h\x1b[?1003h\x1b[?1006h", .want = .sgr },
+        // Claude Code, while an [Image #N] that a plugin watches is on its screen or near it.
+        .{ .sent = "\x1b[?1016h", .want = .sgr_pixels },
+        // It does not ask for cells again: they were on all the time.
+        .{ .sent = "\x1b[?1016l", .want = .sgr },
+        .{ .sent = "\x1b[?1016h\x1b[?1006h", .want = .sgr },
+        .{ .sent = "\x1b[?1016l\x1b[?1006l", .want = .x10 },
+    }) |step| {
+        stream.nextSlice(step.sent);
+        try std.testing.expectEqual(step.want, mouse.format(&term));
+    }
+}
+
+test "a press sent in pixels is in the cell under the pointer" {
+    // A cell drawn 8.4 pixels wide and 20.6 high: the program is told 8 by 21, and divides by that.
+    var off: f32 = -40;
+    while (off < 300) : (off += 0.25) {
+        const pos = mouse.Pos.at(off, off, 8.4, 20.6, 30, 10);
+        try std.testing.expectEqual(pos.col, @divFloor(pos.x, 8));
+        try std.testing.expectEqual(pos.row, @divFloor(pos.y, 21));
+        try std.testing.expect(pos.col >= 0 and pos.col < 30 and pos.row >= 0 and pos.row < 10);
+    }
+
+    const press = mouse.Pos.at(100.5, 49, 8, 20, 171, 49);
+    try std.testing.expectEqual(mouse.Pos{ .col = 12, .row = 2, .x = 100, .y = 49 }, press);
+    const cells = press.report(.sgr);
+    try std.testing.expectEqual([2]u32{ 13, 3 }, .{ cells.x, cells.y });
+    const pixels = press.report(.sgr_pixels);
+    try std.testing.expectEqual([2]u32{ 100, 49 }, .{ pixels.x, pixels.y });
+
+    // A move inside the cell is news only for a program that asked for pixels.
+    const near = mouse.Pos.at(102.5, 49, 8, 20, 171, 49);
+    try std.testing.expect(near.sameCell(press));
+    try std.testing.expect(!near.movedFrom(press, .sgr));
+    try std.testing.expect(near.movedFrom(press, .sgr_pixels));
+    try std.testing.expect(!press.movedFrom(press, .sgr_pixels));
+}
+
+test "a mouse event has the bytes of the format of the program" {
+    var buf: [32]u8 = undefined;
+    const pos: mouse.Pos = .{ .col = 12, .row = 2, .x = 100, .y = 49 };
+    const press: mouse.Event = .{ .kind = .press, .code = 0, .pos = pos };
+    try std.testing.expectEqualStrings("\x1b[<0;13;3M", press.encode(.sgr, &buf));
+    try std.testing.expectEqualStrings("\x1b[<0;100;49M", press.encode(.sgr_pixels, &buf));
+    try std.testing.expectEqualStrings("\x1b[M -#", press.encode(.x10, &buf));
+    // The old format says that a button went up, not which one. The keys that are held stay.
+    const release: mouse.Event = .{ .kind = .release, .code = 1 | 4, .pos = pos };
+    try std.testing.expectEqualStrings("\x1b[<5;13;3m", release.encode(.sgr, &buf));
+    try std.testing.expectEqualStrings("\x1b[M'-#", release.encode(.x10, &buf));
+    const far: mouse.Event = .{ .kind = .press, .code = 0, .pos = .{ .col = 223, .row = 2 } };
+    try std.testing.expectEqualStrings("", far.encode(.x10, &buf));
+}
+
+/// The screen of Claude Code as `MouseGate` gets it: rows 2 to 33 are a conversation from its row
+/// `top` on, between a header and the prompt. Every fifth row is empty.
+fn conversation(top: u64) [40]u64 {
+    var rows: [40]u64 = @splat(0);
+    for (&rows, 0..) |*row, y| {
+        const line = top + y;
+        row.* = if (y < 2 or y > 34) 1 + y else if (y == 34 or line % 5 == 0) 0 else 1000 + line;
+    }
+    return rows;
+}
+
+fn mouseOn(kind: mouse.Event.Kind, row: i32) mouse.Event {
+    return .{ .kind = kind, .code = 0, .pos = .{ .col = 5, .row = row, .x = 43, .y = row * 20 + 7 } };
+}
+
+/// A drag to another column of `row`.
+fn dragTo(kind: mouse.Event.Kind, row: i32) mouse.Event {
+    var ev = mouseOn(kind, row);
+    ev.pos.col = 60;
+    return ev;
+}
+
+fn expectNext(gate: *mouse_gate.MouseGate, kind: mouse.Event.Kind, row: i32) !void {
+    const ev = gate.next(20).?;
+    try std.testing.expectEqual(kind, ev.kind);
+    try std.testing.expectEqual(row, ev.pos.row);
+    try std.testing.expectEqual(row * 20 + 7, ev.pos.y);
+}
+
+/// The steps of a program that reads all that it gets at once, looked at each 16 ms.
+fn expectSteps(gate: *mouse_gate.MouseGate, start: i64, steps: []const mouse_gate.MouseGate.Step) !void {
+    var now = start;
+    for (steps) |want| {
+        try std.testing.expectEqual(want, gate.step(false, now));
+        now += 16;
+    }
+}
+
+test "a press waits only after the wheel turned" {
+    var gate: mouse_gate.MouseGate = .{};
+    gate.add(mouseOn(.press, 10), 0);
+    try std.testing.expectEqual(null, gate.held(0));
+    try expectNext(&gate, .press, 10);
+    gate.add(mouseOn(.release, 10), 50);
+    try expectNext(&gate, .release, 10);
+
+    gate.wheel(&conversation(500), 1000);
+    gate.add(mouseOn(.motion, 12), 1001);
+    try std.testing.expectEqual(null, gate.held(1001));
+    try expectNext(&gate, .motion, 12);
+    gate.add(mouseOn(.press, 10), 1002);
+    try std.testing.expectEqual(mouseOn(.press, 10), gate.held(1002).?);
+    gate.frame(&conversation(499), 1006);
+    try expectSteps(&gate, 1010, &.{ .ask, .ask, .ask, .send });
+    try expectNext(&gate, .press, 11);
+    try std.testing.expect(gate.isEmpty());
+
+    // The release is in the cell of the press, so the program sees a click.
+    gate.add(mouseOn(.release, 10), 1090);
+    try std.testing.expectEqual(null, gate.held(1090));
+    try expectNext(&gate, .release, 11);
+    gate.add(mouseOn(.motion, 10), 1100);
+    try expectNext(&gate, .motion, 10);
+
+    // Each press asks anew, up to three seconds after the wheel.
+    gate.add(mouseOn(.press, 10), 3990);
+    try expectSteps(&gate, 3990, &.{.ask});
+    try std.testing.expect(gate.held(3999) != null);
+    try std.testing.expectEqual(null, gate.held(4000));
+}
+
+test "a press waits until the program read three times in time after the last long move" {
+    var gate: mouse_gate.MouseGate = .{};
+    gate.wheel(&conversation(500), 1000);
+    gate.add(mouseOn(.press, 10), 1010);
+    gate.add(dragTo(.motion, 11), 1015);
+    gate.add(dragTo(.motion, 12), 1020);
+    gate.add(dragTo(.release, 12), 1025);
+    // It did not read the wheel yet.
+    try std.testing.expectEqual(.wait, gate.step(true, 1010));
+    try expectSteps(&gate, 1026, &.{ .ask, .ask, .ask });
+    // A look right after the last one tells nothing.
+    try std.testing.expectEqual(.wait, gate.step(false, 1062));
+    // The program prepares the next frame. It reads nothing for half a second.
+    try std.testing.expectEqual(.wait, gate.step(true, 1074));
+    try std.testing.expectEqual(.wait, gate.step(true, 1560));
+    try expectSteps(&gate, 1576, &.{ .ask, .ask, .ask });
+    gate.frame(&conversation(486), 1620);
+    try expectSteps(&gate, 1624, &.{ .ask, .ask });
+    // The last moves are short. A spinner and an empty screen are no moves at all.
+    gate.frame(&conversation(484), 1650);
+    gate.frame(&conversation(487), 1651);
+    gate.frame(&conversation(487), 1652);
+    gate.frame(&@as([40]u64, @splat(0)), 1653);
+    try expectSteps(&gate, 1656, &.{ .ask, .send });
+    try expectNext(&gate, .press, 23);
+    try expectNext(&gate, .motion, 25);
+    try expectNext(&gate, .release, 25);
+    try std.testing.expect(gate.isEmpty());
+}
+
+test "where nobody can tell what the program read, a press waits longer" {
+    var gate: mouse_gate.MouseGate = .{};
+    gate.wheel(&conversation(500), 1000);
+    gate.add(mouseOn(.press, 10), 1100);
+    try std.testing.expectEqual(.wait, gate.step(null, 1399));
+    try std.testing.expectEqual(.send, gate.step(null, 1400));
+    gate.frame(&conversation(490), 1390);
+    gate.frame(&conversation(489), 1500);
+    try std.testing.expectEqual(.wait, gate.step(null, 1789));
+    try std.testing.expectEqual(.send, gate.step(null, 1790));
+}
+
+test "a drag that waited goes whole to its text or stays under the pointer" {
+    const Case = struct { after: [40]u64, last: i32 = 13, want: i32 };
+    // Row 13 is a row further away from row 11 than before: a tool wrote something in between.
+    var split = conversation(490);
+    std.mem.copyBackwards(u64, split[23..34], split[22..33]);
+    split[22] = 77;
+    // Row 11 shows twice. The rows around it tell which one it is.
+    var twice = conversation(490);
+    twice[14] = twice[21];
+    // Only an equal row of another part shows.
+    var other = conversation(900);
+    other[20] = twice[21];
+    for ([_]Case{
+        .{ .after = conversation(490), .want = 10 },
+        .{ .after = conversation(505), .want = -5 },
+        .{ .after = conversation(480), .want = 20 },
+        .{ .after = conversation(900), .want = 0 },
+        .{ .after = split, .want = 0 },
+        .{ .after = twice, .last = 11, .want = 10 },
+        .{ .after = other, .last = 11, .want = 0 },
+        // The end of the drag is not on screen any more.
+        .{ .after = conversation(490), .last = 24, .want = 0 },
+    }) |case| {
+        var gate: mouse_gate.MouseGate = .{};
+        gate.wheel(&conversation(500), 1000);
+        gate.add(mouseOn(.press, 11), 1010);
+        gate.add(dragTo(.motion, case.last), 1020);
+        gate.add(dragTo(.release, case.last), 1030);
+        gate.frame(&case.after, 1040);
+        try expectNext(&gate, .press, 11 + case.want);
+        try expectNext(&gate, .motion, case.last + case.want);
+        try expectNext(&gate, .release, case.last + case.want);
+    }
+}
+
+test "a press with its button down follows its text for a short way only" {
+    for ([_]u64{ 498, 497, 496, 480 }, [_]i32{ 12, 13, 10, 10 }) |top, row| {
+        var gate: mouse_gate.MouseGate = .{};
+        gate.wheel(&conversation(500), 1000);
+        gate.add(mouseOn(.press, 10), 1010);
+        gate.add(dragTo(.motion, 11), 1020);
+        gate.frame(&conversation(top), 1040);
+        try expectNext(&gate, .press, row);
+        // The user sees where the text is by now.
+        try expectNext(&gate, .motion, 11);
+        gate.add(dragTo(.release, 14), 1100);
+        try expectNext(&gate, .release, 14);
+    }
+}
+
+test "of the way of the pointer only the end waits, and each click stays" {
+    var gate: mouse_gate.MouseGate = .{};
+    gate.wheel(&conversation(500), 1000);
+    for (0..2) |_| {
+        gate.add(mouseOn(.press, 10), 1010);
+        try std.testing.expect(gate.dragWaits());
+        gate.add(mouseOn(.release, 10), 1020);
+        try std.testing.expect(!gate.dragWaits());
+    }
+    gate.add(mouseOn(.press, 10), 1030);
+    for (0..30) |n| gate.add(dragTo(.motion, @intCast(n)), 1031);
+    // The notch that holds the view of a Claude Code that works.
+    gate.add(mouseOn(.wheel, 14), 1032);
+    gate.add(dragTo(.motion, 14), 1033);
+    try std.testing.expect(!gate.isFull());
+    for (0..2) |_| {
+        try expectNext(&gate, .press, 10);
+        try expectNext(&gate, .release, 10);
+    }
+    try expectNext(&gate, .press, 10);
+    try expectNext(&gate, .motion, 29);
+    try expectNext(&gate, .wheel, 14);
+    try expectNext(&gate, .motion, 14);
+    try std.testing.expectEqual(@as(?mouse.Event, null), gate.next(20));
+}
+
 test "only a newer release is offered" {
     const current = updater.parseVersion("0.4.9").?;
     try std.testing.expect(updater.isNewer(updater.parseVersion("v0.4.10").?, current));
@@ -1047,6 +1301,108 @@ test "a paste to a busy program never blocks and arrives whole" {
     try tab.waitFor("e   n   d 033   [   2   0   1   ~");
 }
 
+const wheel_step: mouse.Event = .{ .kind = .wheel, .code = 64, .pos = .{ .col = 5, .row = 3 } };
+
+/// Waits until the mouse events that wait in the tab are sent.
+fn waitForMouse(s: *session_mod.Session) !void {
+    const io = std.testing.io;
+    const start = session_mod.nowMs(io);
+    while (s.tickMouse()) {
+        if (session_mod.nowMs(io) - start > 5_000) return error.MouseEventStillWaits;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+}
+
+test "a click right after a step of the wheel reaches Claude Code on its text" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // Reads the step, is busy for a while, moves the text down by a row, and then shows what it
+    // reads.
+    var tab = try ScriptTab.open(
+        \\stty raw -echo
+        \\printf '\033[?1003h\033[?1006h'
+        \\for i in 1 2 3 4 5 6 7 8; do printf 'text %s\r\n' $i; done
+        \\printf 'ready'
+        \\dd bs=1 count=10 >/dev/null 2>&1
+        \\sleep 0.2
+        \\printf '\033[H\033M'
+        \\cat -uv
+    , "/", 400);
+    defer tab.close();
+    try tab.waitFor("ready");
+    tab.s.is_claude = true;
+    tab.s.sendWheel(wheel_step, 1);
+    tab.s.sendMouse(mouseOn(.press, 3));
+    // The press stops a wheel that runs on by itself.
+    tab.s.sendWheel(wheel_step, 5);
+    tab.s.sendMouse(mouseOn(.release, 3));
+    try std.testing.expect(tab.s.tickMouse());
+    try waitForMouse(tab.s);
+    try tab.waitFor("^[[<0;6;5M^[[<0;6;5m");
+    // It got the place of the pointer while the press waited.
+    if (builtin.os.tag == .macos) try tab.waitFor("^[[<35;6;4M");
+
+    // A key does not overtake a press.
+    tab.s.sendWheel(wheel_step, 1);
+    tab.s.sendMouse(mouseOn(.press, 3));
+    tab.s.writeInput("x");
+    try tab.waitFor("^[[<0;6;4Mx");
+    try std.testing.expect(!tab.s.tickMouse());
+
+    // Other programs get each event at once.
+    tab.s.is_claude = false;
+    tab.s.gate = .{};
+    tab.s.sendWheel(wheel_step, 1);
+    tab.s.sendMouse(mouseOn(.press, 7));
+    try std.testing.expect(!tab.s.tickMouse());
+    try tab.waitFor("^[[<64;6;4M^[[<0;6;8M");
+}
+
+test "a program that does not follow the pointer gets its clicks and nothing else" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tab = try ScriptTab.open(
+        \\stty raw -echo
+        \\printf '\033[?1002h\033[?1006hready'
+        \\cat -uv
+    , "/", 400);
+    defer tab.close();
+    try tab.waitFor("ready");
+    tab.s.is_claude = true;
+    tab.s.sendWheel(wheel_step, 1);
+    // More events than can wait at once.
+    for (0..9) |_| {
+        tab.s.sendMouse(mouseOn(.press, 3));
+        tab.s.sendMouse(mouseOn(.release, 3));
+    }
+    try std.testing.expect(tab.s.tickMouse());
+    try waitForMouse(tab.s);
+    const click = "^[[<0;6;4M^[[<0;6;4m";
+    const three = click ++ click ++ click;
+    try tab.waitFor("ready^[[<64;6;4M" ++ three ++ three ++ three);
+}
+
+test "a click that waited when Claude Code ended does not reach the shell" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tab = try ScriptTab.open(
+        \\stty raw -echo
+        \\printf '\033[?1003h\033[?1006hready'
+        \\dd bs=1 count=10 >/dev/null 2>&1
+        \\sleep 0.2
+        \\printf '\033[?1003lshell'
+        \\cat -uv
+    , "/", 400);
+    defer tab.close();
+    try tab.waitFor("ready");
+    tab.s.is_claude = true;
+    tab.s.sendWheel(wheel_step, 1);
+    tab.s.sendMouse(mouseOn(.press, 3));
+    try std.testing.expect(tab.s.tickMouse());
+    try waitForMouse(tab.s);
+    try tab.waitFor("shell");
+    tab.s.writeInput("q");
+    // It can get the place of the pointer, but not the press.
+    try tab.waitFor(if (builtin.os.tag == .macos) "shell^[[<35;6;4Mq" else "shellq");
+}
+
 test "Ctrl+C stops a program that does not read its input" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = std.testing.allocator;
@@ -1390,6 +1746,20 @@ test "the image preview never takes the picture of another project" {
 
 // ---- Shell integration files, history, project commands, git, updater ----
 
+test "a tab does not get the module folders of PowerShell 7" {
+    const isOfPowerShell7 = @import("pty.zig").isOfPowerShell7;
+    const windows_powershell = "C:\\Users\\ana\\Documents\\WindowsPowerShell\\Modules;C:\\Program Files\\WindowsPowerShell\\Modules;" ++
+        "C:\\WINDOWS\\system32\\WindowsPowerShell\\v1.0\\Modules";
+    try std.testing.expect(isOfPowerShell7("C:\\Users\\ana\\Documents\\PowerShell\\Modules;C:\\Program Files\\PowerShell\\Modules;" ++
+        "c:\\program files\\powershell\\7\\Modules;" ++ windows_powershell));
+    // From the Store, with the folder of the user in another place.
+    try std.testing.expect(isOfPowerShell7("D:\\ps;C:\\Program Files\\PowerShell\\Modules;" ++
+        "c:\\program files\\windowsapps\\microsoft.powershell_7.5.4.0_x64__8wekyb3d8bbwe\\Modules;" ++ windows_powershell));
+    // What Windows PowerShell or the user wrote stays.
+    try std.testing.expect(!isOfPowerShell7(windows_powershell ++ ";D:\\modules"));
+    try std.testing.expect(!isOfPowerShell7(""));
+}
+
 /// A folder on disk for one test, with its full path.
 const TestFolder = struct {
     tmp: std.testing.TmpDir,
@@ -1417,6 +1787,13 @@ const TestFolder = struct {
     fn has(self: *TestFolder, name: []const u8) bool {
         self.tmp.dir.access(std.testing.io, name, .{}) catch return false;
         return true;
+    }
+
+    /// Whether the file is there and holds `data`.
+    fn is(self: *TestFolder, name: []const u8, data: []const u8) bool {
+        var buf: [256]u8 = undefined;
+        const text = self.tmp.dir.readFile(std.testing.io, name, &buf) catch return false;
+        return std.mem.eql(u8, text, data);
     }
 
     /// An environment whose home and configuration are in this folder.
@@ -1729,4 +2106,269 @@ test "the updater deletes the package it remembers and no other file" {
     }
     try std.testing.expect(!dir.has(old) and !dir.has(part) and !dir.has("record.txt"));
     try std.testing.expect(dir.has(other) and dir.has(next));
+}
+
+test "a release counts only with the signature of its own sums, tag and key" {
+    // Made with a key that was deleted: ssh-keygen -Y sign -f key -n zarp-release-v0.5.0 SHA256SUMS.txt
+    const key = updater.publicKey("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICG7eA0T/QDaoXBnHSauKuuG0tFZb0ZFtQfVfARSAnzZ test\n").?;
+    const other = updater.publicKey("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMwYznpnWqCVymmb0cxOGXHskn7j+wWCdkrmnbeLrK73 other").?;
+    const signature =
+        \\-----BEGIN SSH SIGNATURE-----
+        \\U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgIbt4DRP9ANqhcGcdJq4q64bS0V
+        \\lvRkW1B9V8BFICfNkAAAATemFycC1yZWxlYXNlLXYwLjUuMAAAAAAAAAAGc2hhNTEyAAAA
+        \\UwAAAAtzc2gtZWQyNTUxOQAAAECqXmbw9UJBolG6BkRfNpvYczKT6thXX3W3t6ot9SuzUo
+        \\2ICykpnbyA8LMcztFMGCDgSN0giemR0+ProZBltfEJ
+        \\-----END SSH SIGNATURE-----
+    ;
+    const text = comptime blk: {
+        var out: []const u8 = "";
+        for ([_][]const u8{ "a1", "b2" }, [_][]const u8{ "zarp-windows-x86_64.zip", "Zarp-macos-arm64.dmg" }) |byte, name| {
+            for (0..32) |_| out = out ++ byte;
+            out = out ++ "  " ++ name ++ "\n";
+        }
+        break :blk out;
+    };
+    try std.testing.expect(updater.isSigned(text, signature, "v0.5.0", key));
+
+    try std.testing.expect(!updater.isSigned(text, signature, "v0.5.1", key));
+    try std.testing.expect(!updater.isSigned(text, signature, "v0.5.0", other));
+    try std.testing.expect(!updater.isSigned(text[0 .. text.len - 1], signature, "v0.5.0", key));
+    try std.testing.expect(!updater.isSigned("", signature, "v0.5.0", key));
+    // A file that is cut, empty or something else.
+    try std.testing.expect(!updater.isSigned(text, "", "v0.5.0", key));
+    try std.testing.expect(!updater.isSigned(text, "Not Found", "v0.5.0", key));
+    try std.testing.expect(!updater.isSigned(text, signature[0 .. signature.len - 40], "v0.5.0", key));
+    try std.testing.expect(!updater.isSigned(text, "-----BEGIN SSH SIGNATURE-----\nU1NI\n-----END SSH SIGNATURE-----", "v0.5.0", key));
+    try std.testing.expect(!updater.isSigned(text, "-----END SSH SIGNATURE----------BEGIN SSH SIGNATURE-----", "v0.5.0", key));
+}
+
+test "Zarp has the key of its releases" {
+    try std.testing.expect(updater.publicKey(@embedFile("release_key.pub")) != null);
+    try std.testing.expect(updater.publicKey("") == null);
+    try std.testing.expect(updater.publicKey("ssh-rsa AAAAB3NzaC1yc2E= x") == null);
+    try std.testing.expect(updater.publicKey("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA x") == null);
+}
+
+test "the notice follows the latest release of GitHub while Zarp is open" {
+    const current = updater.parseVersion("0.4.9").?;
+    const answer = struct {
+        fn answer(comptime tag: []const u8) []const u8 {
+            return "{\"tag_name\":\"" ++ tag ++ "\",\"assets\":[{\"name\":\"SHA256SUMS.txt.sig\"}]}";
+        }
+    }.answer;
+    const next = updater.nextStatus;
+    const v5 = updater.parseVersion("0.5.0").?;
+    const v6 = updater.parseVersion("0.6.0").?;
+
+    try std.testing.expectEqual(updater.Status{ .version = v5, .phase = .available }, next(.{}, answer("v0.5.0"), current).?);
+    try std.testing.expectEqual(.idle, next(.{}, answer("v0.4.9"), current).?.phase);
+    // The same release again: what the user did with it stays.
+    for ([_]updater.Phase{ .available, .ready, .manual, .failed }) |phase| {
+        try std.testing.expect(next(.{ .version = v5, .phase = phase }, answer("v0.5.0"), current) == null);
+        // A newer one takes its place, and one that was withdrawn goes away.
+        try std.testing.expectEqual(updater.Status{ .version = v6, .phase = .available }, next(.{ .version = v5, .phase = phase }, answer("v0.6.0"), current).?);
+        try std.testing.expectEqual(.idle, next(.{ .version = v5, .phase = phase }, answer("v0.4.9"), current).?.phase);
+    }
+    for ([_]updater.Phase{ .downloading, .installing, .installed }) |phase| {
+        try std.testing.expect(next(.{ .version = v5, .phase = phase }, answer("v0.6.0"), current) == null);
+    }
+    // Not signed yet, or no answer.
+    try std.testing.expect(next(.{}, "{\"tag_name\":\"v0.5.0\",\"assets\":[{\"name\":\"SHA256SUMS.txt\"}]}", current) == null);
+    try std.testing.expect(next(.{ .version = v5, .phase = .ready }, "", current) == null);
+}
+
+test "a version gives the tag of its release" {
+    var buf: [24]u8 = undefined;
+    for ([_][]const u8{ "v0.4.9", "v10.0.123", "v999999.999999.999999" }) |tag| {
+        try std.testing.expectEqualStrings(tag, updater.parseVersion(tag).?.tag(&buf));
+    }
+}
+
+/// The program of a Zarp that is installed in the folder `app`.
+const installed_program = if (builtin.os.tag == .windows) "app/zarp.exe" else "app/Zarp.app/Contents/MacOS/zarp";
+
+test "a new version takes the place of the installed one, or changes nothing" {
+    if (builtin.os.tag != .windows and builtin.os.tag != .macos) return;
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var dir: TestFolder = undefined;
+    try dir.init();
+    defer dir.deinit();
+    const program = installed_program;
+    try dir.put(program, "old");
+    const exe = try std.fs.path.join(alloc, &.{ dir.path(), "app", program["app/".len..] });
+    defer alloc.free(exe);
+    const place = self_install.Place.of(exe).?;
+
+    // Nothing waits to be installed.
+    try std.testing.expect(!place.swap(io));
+    try std.testing.expect(dir.is(program, "old"));
+
+    const waits = try std.mem.concat(alloc, u8, &.{ "app/.zarp-update/", program["app/".len..] });
+    defer alloc.free(waits);
+    try dir.put(waits, "new");
+    try std.testing.expect(place.swap(io));
+    try std.testing.expect(dir.is(program, "new"));
+
+    // The next start removes the old one and nothing else.
+    try dir.put("app/notes.txt", "mine");
+    place.clean(io);
+    try std.testing.expect(!dir.has("app/.zarp-update"));
+    try std.testing.expect(dir.is(program, "new") and dir.is("app/notes.txt", "mine"));
+    var folder = try dir.tmp.dir.openDir(io, "app", .{ .iterate = true });
+    defer folder.close(io);
+    var files = folder.iterate();
+    var count: usize = 0;
+    while (try files.next(io)) |_| count += 1;
+    try std.testing.expectEqual(@as(usize, 2), count);
+}
+
+test "Windows gives another name to a program that runs, and a new one takes its place" {
+    if (builtin.os.tag != .windows) return;
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var dir: TestFolder = undefined;
+    try dir.init();
+    defer dir.deinit();
+    try dir.put("app/.zarp-update/zarp.exe", "new");
+    const cmd = try std.Io.Dir.cwd().readFileAlloc(io, "C:\\Windows\\System32\\cmd.exe", alloc, .limited(16 * 1024 * 1024));
+    defer alloc.free(cmd);
+    try dir.put("app/zarp.exe", cmd);
+    const exe = try std.fs.path.join(alloc, &.{ dir.path(), "app", "zarp.exe" });
+    defer alloc.free(exe);
+    var child = try std.process.spawn(io, .{ .argv = &.{exe}, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore, .create_no_window = true });
+
+    const place = self_install.Place.of(exe).?;
+    const swapped = place.swap(io);
+    const new_there = dir.is("app/zarp.exe", "new");
+    child.kill(io);
+    try std.testing.expect(swapped and new_there);
+    place.clean(io);
+    var folder = try dir.tmp.dir.openDir(io, "app", .{ .iterate = true });
+    defer folder.close(io);
+    var files = folder.iterate();
+    while (try files.next(io)) |file| try std.testing.expectEqualStrings("zarp.exe", file.name);
+}
+
+test "a package is installed only when what is in it runs and says its version" {
+    if (builtin.os.tag != .macos) return;
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var dir: TestFolder = undefined;
+    try dir.init();
+    defer dir.deinit();
+    const program = installed_program;
+    try dir.put(program, "old");
+    const exe = try std.fs.path.join(alloc, &.{ dir.path(), program });
+    defer alloc.free(exe);
+    const place = self_install.Place.of(exe).?;
+
+    try dir.tmp.dir.createDirPath(io, "next/Zarp.app/Contents/MacOS");
+    try dir.tmp.dir.writeFile(io, .{
+        .sub_path = "next/Zarp.app/Contents/MacOS/zarp",
+        .data = "#!/bin/sh\necho \"zarp 0.5.0\"\n",
+        .flags = .{ .permissions = .executable_file },
+    });
+    const next = try std.fs.path.join(alloc, &.{ dir.path(), "next" });
+    defer alloc.free(next);
+
+    const cases = [_]struct { version: []const u8, whole: bool, good: bool }{
+        .{ .version = "0.5.0", .whole = false, .good = false },
+        .{ .version = "0.5.1", .whole = true, .good = false },
+        .{ .version = "0.5.0", .whole = true, .good = true },
+    };
+    for (cases) |case| {
+        const package = place.prepare(io).?;
+        if (case.whole) {
+            const made = try std.process.run(alloc, io, .{ .argv = &.{ "/usr/bin/tar", "-czf", package.slice(), "-C", next, "Zarp.app" } });
+            alloc.free(made.stdout);
+            alloc.free(made.stderr);
+        } else {
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = package.slice(), .data = "not an archive" });
+        }
+        try std.testing.expectEqual(case.good, place.unpack(io, package.slice(), case.version));
+        try std.testing.expectEqual(case.good, place.swap(io));
+        try std.testing.expectEqual(!case.good, dir.is(program, "old"));
+    }
+}
+
+test "a Zarp that is not in an app cannot replace itself on macOS" {
+    if (builtin.os.tag != .macos) return;
+    const Place = self_install.Place;
+    try std.testing.expectEqualStrings("/Applications/Zarp.app", Place.of("/Applications/Zarp.app/Contents/MacOS/zarp").?.installed.slice());
+    try std.testing.expectEqualStrings("/Applications/.zarp-update", Place.of("/Applications/Zarp.app/Contents/MacOS/zarp").?.stage.slice());
+    for ([_][]const u8{ "/usr/local/bin/zarp", "/dev/zarp/zig-out/bin/zarp", "/dev/Zarp.app/zarp", "/Contents/MacOS/zarp" }) |exe| {
+        try std.testing.expect(Place.of(exe) == null);
+    }
+}
+
+test "only the versions that an update replaced are removed" {
+    const exe = if (builtin.os.tag == .windows) "C:\\Zarp\\zarp.exe" else "/zarp/zarp.exe";
+    for ([_][]const u8{ "zarp.old-1766966400000.exe", "zarp.old-638712345678901234.exe", "ZARP.old-1.EXE" }) |name| {
+        try std.testing.expect(self_install.isReplaced(name, exe));
+    }
+    for ([_][]const u8{ "zarp.exe", "zarp.old-.exe", "zarp.old-1", "zarp.old-1.exe.bak", "zarp.old-notes.exe", "my zarp.old-1.exe", "zarp2.old-1.exe", "zarp.old-1.txt" }) |name| {
+        try std.testing.expect(!self_install.isReplaced(name, exe));
+    }
+}
+
+/// A `.zip` with files that are stored as they are.
+fn storedZip(alloc: std.mem.Allocator, files: []const [2][]const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    var central: std.Io.Writer.Allocating = .init(alloc);
+    defer central.deinit();
+    const w = &out.writer;
+    const c = &central.writer;
+    for (files) |f| {
+        const at: u32 = @intCast(out.written().len);
+        const size: u32 = @intCast(f[1].len);
+        const crc = std.hash.Crc32.hash(f[1]);
+        try w.writeAll(&std.zip.local_file_header_sig);
+        try c.writeAll(&std.zip.central_file_header_sig);
+        try c.writeInt(u16, 20, .little);
+        for ([_]*std.Io.Writer{ w, c }) |both| {
+            // Version, flags, method, time and date.
+            for ([_]u16{ 20, 0, 0, 0, 0 }) |v| try both.writeInt(u16, v, .little);
+            for ([_]u32{ crc, size, size }) |v| try both.writeInt(u32, v, .little);
+            try both.writeInt(u16, @intCast(f[0].len), .little);
+            try both.writeInt(u16, 0, .little);
+        }
+        // Comment, disk and attributes.
+        for ([_]u16{ 0, 0, 0, 0, 0 }) |v| try c.writeInt(u16, v, .little);
+        try c.writeInt(u32, at, .little);
+        try w.writeAll(f[0]);
+        try w.writeAll(f[1]);
+        try c.writeAll(f[0]);
+    }
+    const start: u32 = @intCast(out.written().len);
+    try w.writeAll(central.written());
+    try w.writeAll(&std.zip.end_record_sig);
+    for ([_]u16{ 0, 0, @intCast(files.len), @intCast(files.len) }) |v| try w.writeInt(u16, v, .little);
+    for ([_]u32{ @intCast(central.written().len), start }) |v| try w.writeInt(u32, v, .little);
+    try w.writeInt(u16, 0, .little);
+    return out.toOwnedSlice();
+}
+
+test "the Windows package is unpacked without another program" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var dir: TestFolder = undefined;
+    try dir.init();
+    defer dir.deinit();
+    const zip = try storedZip(alloc, &.{ .{ "LICENSE", "MIT" }, .{ "zarp.exe", "program" } });
+    defer alloc.free(zip);
+    try dir.put("package.zip", zip);
+    try dir.put("cut.zip", zip[0 .. zip.len / 2]);
+    try dir.tmp.dir.createDirPath(io, "into");
+    const into = try std.fs.path.join(alloc, &.{ dir.path(), "into" });
+    defer alloc.free(into);
+    const whole = try std.fs.path.join(alloc, &.{ dir.path(), "package.zip" });
+    defer alloc.free(whole);
+    const cut = try std.fs.path.join(alloc, &.{ dir.path(), "cut.zip" });
+    defer alloc.free(cut);
+
+    try std.testing.expect(!self_install.unzip(io, cut, into));
+    try std.testing.expect(self_install.unzip(io, whole, into));
+    try std.testing.expect(dir.is("into/zarp.exe", "program") and dir.is("into/LICENSE", "MIT"));
 }
