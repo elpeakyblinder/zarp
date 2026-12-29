@@ -45,5 +45,16 @@ pub fn initProcessEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Ma
         if (env.get("PATH")) |path| win.setProcessEnv(gpa, "ZARP_START_PATH", path);
         // On macOS and Linux the child does this after the fork.
         for (leaked_env) |name| win.unsetProcessEnv(gpa, name);
+        // Without the variable, Windows PowerShell makes its own list from the settings of the user.
+        if (env.get("PSModulePath")) |folders| {
+            if (isOfPowerShell7(folders)) win.unsetProcessEnv(gpa, "PSModulePath");
+        }
     }
+}
+
+/// Whether PowerShell 7 wrote this `PSModulePath`. It puts the folders of its own modules first,
+/// and a Zarp that it starts gets them too. The Windows PowerShell of a tab finds those modules
+/// before its own and cannot load them: `Get-ExecutionPolicy` and others fail.
+pub fn isOfPowerShell7(module_path: []const u8) bool {
+    return std.ascii.findIgnoreCase(module_path, "\\PowerShell\\Modules") != null;
 }

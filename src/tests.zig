@@ -1729,6 +1729,20 @@ test "the image preview never takes the picture of another project" {
 
 // ---- Shell integration files, history, project commands, git, updater ----
 
+test "a tab does not get the module folders of PowerShell 7" {
+    const isOfPowerShell7 = @import("pty.zig").isOfPowerShell7;
+    const windows_powershell = "C:\\Users\\ana\\Documents\\WindowsPowerShell\\Modules;C:\\Program Files\\WindowsPowerShell\\Modules;" ++
+        "C:\\WINDOWS\\system32\\WindowsPowerShell\\v1.0\\Modules";
+    try std.testing.expect(isOfPowerShell7("C:\\Users\\ana\\Documents\\PowerShell\\Modules;C:\\Program Files\\PowerShell\\Modules;" ++
+        "c:\\program files\\powershell\\7\\Modules;" ++ windows_powershell));
+    // From the Store, with the folder of the user in another place.
+    try std.testing.expect(isOfPowerShell7("D:\\ps;C:\\Program Files\\PowerShell\\Modules;" ++
+        "c:\\program files\\windowsapps\\microsoft.powershell_7.5.4.0_x64__8wekyb3d8bbwe\\Modules;" ++ windows_powershell));
+    // What Windows PowerShell or the user wrote stays.
+    try std.testing.expect(!isOfPowerShell7(windows_powershell ++ ";D:\\modules"));
+    try std.testing.expect(!isOfPowerShell7(""));
+}
+
 /// A folder on disk for one test, with its full path.
 const TestFolder = struct {
     tmp: std.testing.TmpDir,
