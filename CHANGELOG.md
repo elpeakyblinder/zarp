@@ -2,6 +2,22 @@
 
 All notable changes to **Zarp** are documented in this file.
 
+## [0.4.16] - 2026-12-28
+
+From this version on, Zarp installs its updates by itself. This one still has to be installed by hand.
+
+### Added
+- **Updates install from the status bar, on Windows and macOS.** `Update vX.Y.Z` downloads and checks the new version while you work. `Install vX.Y.Z and restart` puts it in place, closes Zarp and opens it again with your tabs in their folders. There is no package to unpack or to drag. Programs that run in the tabs end, so you choose when.
+- Zarp installs only a release that is signed with the key of the project, and that key is not on GitHub. When anything fails, the installed version stays. When Zarp may not write in the folder where it is installed, it leaves the checked package in Downloads.
+- `zarp --version` prints the version.
+
+### Changed
+- The notice of a new version appears while Zarp is open. Zarp asks GitHub at start and then every hour, not once a day.
+- The update button comes right after the branch in the status bar, so a narrow window no longer hides it.
+
+### Fixed
+- **A Zarp opened from PowerShell 7 no longer shows an error in its tabs.** They got the module folders of PowerShell 7, which Windows PowerShell cannot load: `Get-ExecutionPolicy` failed, and with the `Restricted` policy of Windows `npm` and `pnpm` stayed blocked. The same happened when the installer ran in PowerShell 7, because it opens Zarp.
+
 ## [0.4.15] - 2026-12-28
 
 ### Fixed
