@@ -7,6 +7,7 @@ const url_detect = @import("url_detect.zig");
 const sanitize = @import("sanitize.zig");
 const image_preview = @import("image_preview.zig");
 const updater = @import("updater.zig");
+const self_install = @import("self_install.zig");
 const project_commands = @import("project_commands.zig");
 const claude_prompt = @import("claude_prompt.zig");
 const session_mod = @import("session.zig");
@@ -1772,6 +1773,13 @@ const TestFolder = struct {
         return true;
     }
 
+    /// Whether the file is there and holds `data`.
+    fn is(self: *TestFolder, name: []const u8, data: []const u8) bool {
+        var buf: [256]u8 = undefined;
+        const text = self.tmp.dir.readFile(std.testing.io, name, &buf) catch return false;
+        return std.mem.eql(u8, text, data);
+    }
+
     /// An environment whose home and configuration are in this folder.
     fn environ(self: *const TestFolder) !std.process.Environ.Map {
         var map: std.process.Environ.Map = .init(std.testing.allocator);
@@ -2082,4 +2090,269 @@ test "the updater deletes the package it remembers and no other file" {
     }
     try std.testing.expect(!dir.has(old) and !dir.has(part) and !dir.has("record.txt"));
     try std.testing.expect(dir.has(other) and dir.has(next));
+}
+
+test "a release counts only with the signature of its own sums, tag and key" {
+    // Made with a key that was deleted: ssh-keygen -Y sign -f key -n zarp-release-v0.5.0 SHA256SUMS.txt
+    const key = updater.publicKey("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICG7eA0T/QDaoXBnHSauKuuG0tFZb0ZFtQfVfARSAnzZ test\n").?;
+    const other = updater.publicKey("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMwYznpnWqCVymmb0cxOGXHskn7j+wWCdkrmnbeLrK73 other").?;
+    const signature =
+        \\-----BEGIN SSH SIGNATURE-----
+        \\U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgIbt4DRP9ANqhcGcdJq4q64bS0V
+        \\lvRkW1B9V8BFICfNkAAAATemFycC1yZWxlYXNlLXYwLjUuMAAAAAAAAAAGc2hhNTEyAAAA
+        \\UwAAAAtzc2gtZWQyNTUxOQAAAECqXmbw9UJBolG6BkRfNpvYczKT6thXX3W3t6ot9SuzUo
+        \\2ICykpnbyA8LMcztFMGCDgSN0giemR0+ProZBltfEJ
+        \\-----END SSH SIGNATURE-----
+    ;
+    const text = comptime blk: {
+        var out: []const u8 = "";
+        for ([_][]const u8{ "a1", "b2" }, [_][]const u8{ "zarp-windows-x86_64.zip", "Zarp-macos-arm64.dmg" }) |byte, name| {
+            for (0..32) |_| out = out ++ byte;
+            out = out ++ "  " ++ name ++ "\n";
+        }
+        break :blk out;
+    };
+    try std.testing.expect(updater.isSigned(text, signature, "v0.5.0", key));
+
+    try std.testing.expect(!updater.isSigned(text, signature, "v0.5.1", key));
+    try std.testing.expect(!updater.isSigned(text, signature, "v0.5.0", other));
+    try std.testing.expect(!updater.isSigned(text[0 .. text.len - 1], signature, "v0.5.0", key));
+    try std.testing.expect(!updater.isSigned("", signature, "v0.5.0", key));
+    // A file that is cut, empty or something else.
+    try std.testing.expect(!updater.isSigned(text, "", "v0.5.0", key));
+    try std.testing.expect(!updater.isSigned(text, "Not Found", "v0.5.0", key));
+    try std.testing.expect(!updater.isSigned(text, signature[0 .. signature.len - 40], "v0.5.0", key));
+    try std.testing.expect(!updater.isSigned(text, "-----BEGIN SSH SIGNATURE-----\nU1NI\n-----END SSH SIGNATURE-----", "v0.5.0", key));
+    try std.testing.expect(!updater.isSigned(text, "-----END SSH SIGNATURE----------BEGIN SSH SIGNATURE-----", "v0.5.0", key));
+}
+
+test "Zarp has the key of its releases" {
+    try std.testing.expect(updater.publicKey(@embedFile("release_key.pub")) != null);
+    try std.testing.expect(updater.publicKey("") == null);
+    try std.testing.expect(updater.publicKey("ssh-rsa AAAAB3NzaC1yc2E= x") == null);
+    try std.testing.expect(updater.publicKey("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA x") == null);
+}
+
+test "the notice follows the latest release of GitHub while Zarp is open" {
+    const current = updater.parseVersion("0.4.9").?;
+    const answer = struct {
+        fn answer(comptime tag: []const u8) []const u8 {
+            return "{\"tag_name\":\"" ++ tag ++ "\",\"assets\":[{\"name\":\"SHA256SUMS.txt.sig\"}]}";
+        }
+    }.answer;
+    const next = updater.nextStatus;
+    const v5 = updater.parseVersion("0.5.0").?;
+    const v6 = updater.parseVersion("0.6.0").?;
+
+    try std.testing.expectEqual(updater.Status{ .version = v5, .phase = .available }, next(.{}, answer("v0.5.0"), current).?);
+    try std.testing.expectEqual(.idle, next(.{}, answer("v0.4.9"), current).?.phase);
+    // The same release again: what the user did with it stays.
+    for ([_]updater.Phase{ .available, .ready, .manual, .failed }) |phase| {
+        try std.testing.expect(next(.{ .version = v5, .phase = phase }, answer("v0.5.0"), current) == null);
+        // A newer one takes its place, and one that was withdrawn goes away.
+        try std.testing.expectEqual(updater.Status{ .version = v6, .phase = .available }, next(.{ .version = v5, .phase = phase }, answer("v0.6.0"), current).?);
+        try std.testing.expectEqual(.idle, next(.{ .version = v5, .phase = phase }, answer("v0.4.9"), current).?.phase);
+    }
+    for ([_]updater.Phase{ .downloading, .installing, .installed }) |phase| {
+        try std.testing.expect(next(.{ .version = v5, .phase = phase }, answer("v0.6.0"), current) == null);
+    }
+    // Not signed yet, or no answer.
+    try std.testing.expect(next(.{}, "{\"tag_name\":\"v0.5.0\",\"assets\":[{\"name\":\"SHA256SUMS.txt\"}]}", current) == null);
+    try std.testing.expect(next(.{ .version = v5, .phase = .ready }, "", current) == null);
+}
+
+test "a version gives the tag of its release" {
+    var buf: [24]u8 = undefined;
+    for ([_][]const u8{ "v0.4.9", "v10.0.123", "v999999.999999.999999" }) |tag| {
+        try std.testing.expectEqualStrings(tag, updater.parseVersion(tag).?.tag(&buf));
+    }
+}
+
+/// The program of a Zarp that is installed in the folder `app`.
+const installed_program = if (builtin.os.tag == .windows) "app/zarp.exe" else "app/Zarp.app/Contents/MacOS/zarp";
+
+test "a new version takes the place of the installed one, or changes nothing" {
+    if (builtin.os.tag != .windows and builtin.os.tag != .macos) return;
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var dir: TestFolder = undefined;
+    try dir.init();
+    defer dir.deinit();
+    const program = installed_program;
+    try dir.put(program, "old");
+    const exe = try std.fs.path.join(alloc, &.{ dir.path(), "app", program["app/".len..] });
+    defer alloc.free(exe);
+    const place = self_install.Place.of(exe).?;
+
+    // Nothing waits to be installed.
+    try std.testing.expect(!place.swap(io));
+    try std.testing.expect(dir.is(program, "old"));
+
+    const waits = try std.mem.concat(alloc, u8, &.{ "app/.zarp-update/", program["app/".len..] });
+    defer alloc.free(waits);
+    try dir.put(waits, "new");
+    try std.testing.expect(place.swap(io));
+    try std.testing.expect(dir.is(program, "new"));
+
+    // The next start removes the old one and nothing else.
+    try dir.put("app/notes.txt", "mine");
+    place.clean(io);
+    try std.testing.expect(!dir.has("app/.zarp-update"));
+    try std.testing.expect(dir.is(program, "new") and dir.is("app/notes.txt", "mine"));
+    var folder = try dir.tmp.dir.openDir(io, "app", .{ .iterate = true });
+    defer folder.close(io);
+    var files = folder.iterate();
+    var count: usize = 0;
+    while (try files.next(io)) |_| count += 1;
+    try std.testing.expectEqual(@as(usize, 2), count);
+}
+
+test "Windows gives another name to a program that runs, and a new one takes its place" {
+    if (builtin.os.tag != .windows) return;
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var dir: TestFolder = undefined;
+    try dir.init();
+    defer dir.deinit();
+    try dir.put("app/.zarp-update/zarp.exe", "new");
+    const cmd = try std.Io.Dir.cwd().readFileAlloc(io, "C:\\Windows\\System32\\cmd.exe", alloc, .limited(16 * 1024 * 1024));
+    defer alloc.free(cmd);
+    try dir.put("app/zarp.exe", cmd);
+    const exe = try std.fs.path.join(alloc, &.{ dir.path(), "app", "zarp.exe" });
+    defer alloc.free(exe);
+    var child = try std.process.spawn(io, .{ .argv = &.{exe}, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore, .create_no_window = true });
+
+    const place = self_install.Place.of(exe).?;
+    const swapped = place.swap(io);
+    const new_there = dir.is("app/zarp.exe", "new");
+    child.kill(io);
+    try std.testing.expect(swapped and new_there);
+    place.clean(io);
+    var folder = try dir.tmp.dir.openDir(io, "app", .{ .iterate = true });
+    defer folder.close(io);
+    var files = folder.iterate();
+    while (try files.next(io)) |file| try std.testing.expectEqualStrings("zarp.exe", file.name);
+}
+
+test "a package is installed only when what is in it runs and says its version" {
+    if (builtin.os.tag != .macos) return;
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var dir: TestFolder = undefined;
+    try dir.init();
+    defer dir.deinit();
+    const program = installed_program;
+    try dir.put(program, "old");
+    const exe = try std.fs.path.join(alloc, &.{ dir.path(), program });
+    defer alloc.free(exe);
+    const place = self_install.Place.of(exe).?;
+
+    try dir.tmp.dir.createDirPath(io, "next/Zarp.app/Contents/MacOS");
+    try dir.tmp.dir.writeFile(io, .{
+        .sub_path = "next/Zarp.app/Contents/MacOS/zarp",
+        .data = "#!/bin/sh\necho \"zarp 0.5.0\"\n",
+        .flags = .{ .permissions = .executable_file },
+    });
+    const next = try std.fs.path.join(alloc, &.{ dir.path(), "next" });
+    defer alloc.free(next);
+
+    const cases = [_]struct { version: []const u8, whole: bool, good: bool }{
+        .{ .version = "0.5.0", .whole = false, .good = false },
+        .{ .version = "0.5.1", .whole = true, .good = false },
+        .{ .version = "0.5.0", .whole = true, .good = true },
+    };
+    for (cases) |case| {
+        const package = place.prepare(io).?;
+        if (case.whole) {
+            const made = try std.process.run(alloc, io, .{ .argv = &.{ "/usr/bin/tar", "-czf", package.slice(), "-C", next, "Zarp.app" } });
+            alloc.free(made.stdout);
+            alloc.free(made.stderr);
+        } else {
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = package.slice(), .data = "not an archive" });
+        }
+        try std.testing.expectEqual(case.good, place.unpack(io, package.slice(), case.version));
+        try std.testing.expectEqual(case.good, place.swap(io));
+        try std.testing.expectEqual(!case.good, dir.is(program, "old"));
+    }
+}
+
+test "a Zarp that is not in an app cannot replace itself on macOS" {
+    if (builtin.os.tag != .macos) return;
+    const Place = self_install.Place;
+    try std.testing.expectEqualStrings("/Applications/Zarp.app", Place.of("/Applications/Zarp.app/Contents/MacOS/zarp").?.installed.slice());
+    try std.testing.expectEqualStrings("/Applications/.zarp-update", Place.of("/Applications/Zarp.app/Contents/MacOS/zarp").?.stage.slice());
+    for ([_][]const u8{ "/usr/local/bin/zarp", "/dev/zarp/zig-out/bin/zarp", "/dev/Zarp.app/zarp", "/Contents/MacOS/zarp" }) |exe| {
+        try std.testing.expect(Place.of(exe) == null);
+    }
+}
+
+test "only the versions that an update replaced are removed" {
+    const exe = if (builtin.os.tag == .windows) "C:\\Zarp\\zarp.exe" else "/zarp/zarp.exe";
+    for ([_][]const u8{ "zarp.old-1766966400000.exe", "zarp.old-638712345678901234.exe", "ZARP.old-1.EXE" }) |name| {
+        try std.testing.expect(self_install.isReplaced(name, exe));
+    }
+    for ([_][]const u8{ "zarp.exe", "zarp.old-.exe", "zarp.old-1", "zarp.old-1.exe.bak", "zarp.old-notes.exe", "my zarp.old-1.exe", "zarp2.old-1.exe", "zarp.old-1.txt" }) |name| {
+        try std.testing.expect(!self_install.isReplaced(name, exe));
+    }
+}
+
+/// A `.zip` with files that are stored as they are.
+fn storedZip(alloc: std.mem.Allocator, files: []const [2][]const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    var central: std.Io.Writer.Allocating = .init(alloc);
+    defer central.deinit();
+    const w = &out.writer;
+    const c = &central.writer;
+    for (files) |f| {
+        const at: u32 = @intCast(out.written().len);
+        const size: u32 = @intCast(f[1].len);
+        const crc = std.hash.Crc32.hash(f[1]);
+        try w.writeAll(&std.zip.local_file_header_sig);
+        try c.writeAll(&std.zip.central_file_header_sig);
+        try c.writeInt(u16, 20, .little);
+        for ([_]*std.Io.Writer{ w, c }) |both| {
+            // Version, flags, method, time and date.
+            for ([_]u16{ 20, 0, 0, 0, 0 }) |v| try both.writeInt(u16, v, .little);
+            for ([_]u32{ crc, size, size }) |v| try both.writeInt(u32, v, .little);
+            try both.writeInt(u16, @intCast(f[0].len), .little);
+            try both.writeInt(u16, 0, .little);
+        }
+        // Comment, disk and attributes.
+        for ([_]u16{ 0, 0, 0, 0, 0 }) |v| try c.writeInt(u16, v, .little);
+        try c.writeInt(u32, at, .little);
+        try w.writeAll(f[0]);
+        try w.writeAll(f[1]);
+        try c.writeAll(f[0]);
+    }
+    const start: u32 = @intCast(out.written().len);
+    try w.writeAll(central.written());
+    try w.writeAll(&std.zip.end_record_sig);
+    for ([_]u16{ 0, 0, @intCast(files.len), @intCast(files.len) }) |v| try w.writeInt(u16, v, .little);
+    for ([_]u32{ @intCast(central.written().len), start }) |v| try w.writeInt(u32, v, .little);
+    try w.writeInt(u16, 0, .little);
+    return out.toOwnedSlice();
+}
+
+test "the Windows package is unpacked without another program" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var dir: TestFolder = undefined;
+    try dir.init();
+    defer dir.deinit();
+    const zip = try storedZip(alloc, &.{ .{ "LICENSE", "MIT" }, .{ "zarp.exe", "program" } });
+    defer alloc.free(zip);
+    try dir.put("package.zip", zip);
+    try dir.put("cut.zip", zip[0 .. zip.len / 2]);
+    try dir.tmp.dir.createDirPath(io, "into");
+    const into = try std.fs.path.join(alloc, &.{ dir.path(), "into" });
+    defer alloc.free(into);
+    const whole = try std.fs.path.join(alloc, &.{ dir.path(), "package.zip" });
+    defer alloc.free(whole);
+    const cut = try std.fs.path.join(alloc, &.{ dir.path(), "cut.zip" });
+    defer alloc.free(cut);
+
+    try std.testing.expect(!self_install.unzip(io, cut, into));
+    try std.testing.expect(self_install.unzip(io, whole, into));
+    try std.testing.expect(dir.is("into/zarp.exe", "program") and dir.is("into/LICENSE", "MIT"));
 }

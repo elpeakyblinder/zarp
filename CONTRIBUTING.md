@@ -62,6 +62,8 @@ zig build -Doptimize=ReleaseSafe
 | `src/text.zig` | UTF-8 decoding, character clusters and emoji rules |
 | `src/git_info.zig` | Zero-spawn `.git/HEAD` (and worktree) branch detector + OSC 7 URI normalizer |
 | `src/config.zig` | Theme tokens, 7-color group/tab palettes, config directory resolution |
+| `src/updater.zig` | Update check, signed download (`src/release_key.pub`) and the update chip |
+| `src/self_install.zig` | Puts a new version in the place of the running one and starts it |
 | `shell-integration/` | Embedded `zarp.ps1` (PowerShell) and `zarp.zsh` (Zsh) integration scripts |
 
 ## Pull Request Workflow

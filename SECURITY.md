@@ -7,6 +7,7 @@ Because **Zarp** is a terminal emulator that parses untrusted VT/OSC/Kitty escap
 - Escape-sequence injection or arbitrary command execution via crafted terminal output (OSC, DCS, Kitty Graphics, clipboard, or shell integration scripts).
 - Memory safety issues, buffer overflows, or crashes triggered by malformed PTY streams or image payloads.
 - Path traversal or unsafe writes in workspace/history persistence (`workspace.json`, `history.tsv`).
+- An update that Zarp installs without the signature of the release key (`src/updater.zig`, `src/self_install.zig`).
 
 **Please do not open a public GitHub issue for security vulnerabilities.**
 

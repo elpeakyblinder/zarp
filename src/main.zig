@@ -13,6 +13,7 @@ const notify_mod = @import("notify.zig");
 const sanitize = @import("sanitize.zig");
 const image_preview = @import("image_preview.zig");
 const mouse = @import("mouse.zig");
+const self_install = @import("self_install.zig");
 const updater = @import("updater.zig");
 const zarp_build = @import("zarp_build");
 
@@ -189,16 +190,21 @@ var g_update_dir_len: usize = 0;
 var g_update_record: [600]u8 = undefined;
 var g_update_record_len: usize = 0;
 
-const UpdateJob = enum { check, download, reveal };
+/// How often a Zarp that stays open asks GitHub for a newer release.
+const update_check_ms = 60 * 60 * 1000;
+
+const UpdateJob = enum { clean_and_check, check, download, install, reveal };
 
 fn updateWorker(io: std.Io, job: UpdateJob) void {
+    const dir = g_update_dir[0..g_update_dir_len];
+    const record = g_update_record[0..g_update_record_len];
     switch (job) {
-        .check => if (updater.parseVersion(zarp_build.version)) |current| {
-            // A package of this version or an older one was installed already: remove it.
-            updater.cleanDownloads(io, g_update_record[0..g_update_record_len], current);
+        .clean_and_check, .check => if (updater.parseVersion(zarp_build.version)) |current| {
+            if (job == .clean_and_check) updater.clean(io, record, current);
             updater.check(io, &g_update, current);
         },
-        .download => updater.download(io, &g_update, g_update_dir[0..g_update_dir_len], g_update_record[0..g_update_record_len]),
+        .download => updater.download(io, &g_update, dir, record),
+        .install => updater.install(io, &g_update, dir, record),
         .reveal => updater.reveal(io, &g_update),
     }
     g_update.busy.store(false, .release);
@@ -212,41 +218,53 @@ fn updateWorker(io: std.Io, job: UpdateJob) void {
 /// Starts a job of the updater on a worker thread, unless one runs already.
 fn startUpdateJob(io: std.Io, job: UpdateJob) bool {
     if (g_update.busy.swap(true, .acq_rel)) return false;
+    const before = g_update.get();
+    switch (job) {
+        .download => g_update.setPhase(.downloading),
+        .install => g_update.setPhase(.installing),
+        else => {},
+    }
     if (std.Thread.spawn(.{ .stack_size = config.worker_stack_size }, updateWorker, .{ io, job })) |thread| {
         thread.detach();
         return true;
     } else |_| {
+        g_update.status.store(before, .release);
         g_update.busy.store(false, .release);
         return false;
     }
 }
 
-/// What the user clicked the chip for: download the release, or show the downloaded package.
+/// What the user clicked the chip for: download the release, install it, or show the package that
+/// they have to install.
 fn onUpdateChipClick(io: std.Io) void {
-    switch (g_update.phase.load(.acquire)) {
-        .available, .failed => {
-            if (g_update_dir_len == 0) return;
-            g_update.phase.store(.downloading, .release);
-            if (!startUpdateJob(io, .download)) g_update.phase.store(.failed, .release);
-        },
-        .ready => _ = startUpdateJob(io, .reveal),
-        .idle, .downloading => {},
+    switch (g_update.get().phase) {
+        .available, .failed => _ = startUpdateJob(io, .download),
+        .ready => _ = startUpdateJob(io, .install),
+        .manual => _ = startUpdateJob(io, .reveal),
+        .idle, .downloading, .installing, .installed => {},
     }
 }
 
 /// Writes the chip of the updater for the renderer. Returns whether it changed.
 fn syncUpdateChip(rend: *renderer_mod.Renderer) bool {
-    const phase = g_update.phase.load(.acquire);
+    const status = g_update.get();
     var buf: [48]u8 = undefined;
-    const tag = g_update.tagSlice();
-    const label: []const u8 = switch (phase) {
+    var tag_buf: [24]u8 = undefined;
+    const tag = status.version.tag(&tag_buf);
+    const label: []const u8 = switch (status.phase) {
         .idle => "",
         .available => std.fmt.bufPrint(&buf, "Update {s}", .{tag}) catch "",
         .downloading => std.fmt.bufPrint(&buf, "Downloading {s}...", .{tag}) catch "",
-        .ready => std.fmt.bufPrint(&buf, "Install {s}", .{tag}) catch "",
+        // It ends what runs in the tabs: the label says that before the click.
+        .ready => std.fmt.bufPrint(&buf, "Install {s} and restart", .{tag}) catch "",
+        .manual => std.fmt.bufPrint(&buf, "Install {s}", .{tag}) catch "",
+        .installing, .installed => std.fmt.bufPrint(&buf, "Installing {s}...", .{tag}) catch "",
         .failed => "Update failed - retry",
     };
-    const clickable = phase != .idle and phase != .downloading;
+    const clickable = switch (status.phase) {
+        .available, .ready, .manual, .failed => true,
+        .idle, .downloading, .installing, .installed => false,
+    };
     if (clickable == rend.update_clickable and std.mem.eql(u8, label, rend.update_label_buf[0..rend.update_label_len])) return false;
     @memcpy(rend.update_label_buf[0..label.len], label);
     rend.update_label_len = label.len;
@@ -390,7 +408,18 @@ fn pollImagePreview(rend: *renderer_mod.Renderer, io: std.Io) bool {
     return true;
 }
 
+/// Answers `zarp --version`. The updater asks this of a new version before the user can install it.
+fn answerVersion(init: std.process.Init) bool {
+    var args = init.minimal.args.iterateAllocator(init.gpa) catch return false;
+    defer args.deinit();
+    _ = args.skip();
+    if (!std.mem.eql(u8, args.next() orelse return false, "--version")) return false;
+    std.Io.File.stdout().writeStreamingAll(init.io, self_install.version_prefix ++ zarp_build.version ++ "\n") catch {};
+    return true;
+}
+
 pub fn main(init: std.process.Init) !void {
+    if (answerVersion(init)) return;
     const gpa = init.gpa;
     const io = init.io;
 
@@ -441,10 +470,14 @@ pub fn main(init: std.process.Init) !void {
     var rend = try renderer_mod.Renderer.init(gpa, sdl_renderer);
     defer rend.deinit();
 
+    // After an update: the workspace below saved its tabs and let go of them, and this window is
+    // still there, so the new version opens them and comes to the front.
+    defer updater.finish(io, &g_update);
+
     var ws = try workspace_mod.Workspace.init(io, gpa, init.environ_map, &onPtyWakeup);
 
-    // Updates: a release build asks GitHub once at start and once a day, on a worker thread.
-    // `ZARP_NO_UPDATE_CHECK` turns it off. The package goes to the Downloads folder.
+    // Updates: a release build asks GitHub at start and then every hour, on a worker thread.
+    // `ZARP_NO_UPDATE_CHECK` turns it off.
     const update_checks = updater.parseVersion(zarp_build.version) != null and init.environ_map.get("ZARP_NO_UPDATE_CHECK") == null;
     if (std.fmt.bufPrint(&g_update_dir, "{s}" ++ std.fs.path.sep_str ++ "Downloads", .{config.AppConfig.homeDir(init.environ_map)})) |dir| {
         g_update_dir_len = dir.len;
@@ -456,7 +489,9 @@ pub fn main(init: std.process.Init) !void {
         } else |_| {}
     } else |_| {}
     var last_update_check_ms: i64 = session_mod.nowMs(io);
-    if (update_checks) _ = startUpdateJob(io, .check);
+    // Only the Zarp that has the tabs removes the files of old updates: another one may be in the
+    // middle of an update.
+    if (update_checks) _ = startUpdateJob(io, if (ws.owns_state) .clean_and_check else .check);
 
     if (image_preview.tempRoot(init.environ_map, &g_img.temp)) |root| g_img.temp_len = root.len;
     if (std.fmt.bufPrint(&g_img.projects, "{s}" ++ std.fs.path.sep_str ++ ".claude" ++ std.fs.path.sep_str ++ "projects", .{config.AppConfig.homeDir(init.environ_map)})) |dir| {
@@ -653,11 +688,11 @@ pub fn main(init: std.process.Init) !void {
         // while one does and the sidebar shows.
         if (pollImagePreview(&rend, io)) needs_redraw = true;
 
-        if (update_checks and now2 - last_update_check_ms >= 24 * 60 * 60 * 1000 and g_update.phase.load(.acquire) == .idle) {
+        if (update_checks and now2 - last_update_check_ms >= update_check_ms and startUpdateJob(io, .check)) {
             last_update_check_ms = now2;
-            _ = startUpdateJob(io, .check);
         }
         if (syncUpdateChip(&rend)) needs_redraw = true;
+        if (g_update.get().phase == .installed) break;
         syncFocusReports(&ws, window, io, &focused_session_id);
 
         status_anim = ws.cfg.sidebar_visible and !was_hidden and anyTabAnimates(&ws);
